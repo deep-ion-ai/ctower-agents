@@ -15,6 +15,7 @@ import {
   sortChecks,
   useThreadPicks,
 } from "./pr-feedback";
+import { SendToAgent } from "./SendToAgent";
 
 /** Log de um job pedido nesta tela: só na memória do componente, nunca gravado. */
 type LogView = { state: "loading" } | { state: "ok"; log: HubCheckLog } | { state: "error"; error: string };
@@ -25,7 +26,8 @@ type LogView = { state: "loading" } | { state: "ok"; log: HubCheckLog } | { stat
  * a situação (o falho com "Ver log", que busca na hora o fim do log do job
  * pelo `hub.workitem.check_log` e o mostra sem gravar), e as threads não
  * resolvidas agrupadas por arquivo, cada uma com a caixa de seleção do envio
- * ao agente (as de autor externo começam desmarcadas). Também na web: sem o
+ * ao agente (as de autor externo começam desmarcadas), e no fim o "Enviar ao
+ * agente" (#132) com os checks falhos e as threads marcadas. Também na web: sem o
  * hub capaz de buscar o log, "Ver log" vira o link da página do check.
  *
  * `refresh`: muda quando algo do item mudou (relê). `hideEmpty`: sem PR com
@@ -356,6 +358,8 @@ export function PrFeedbackView({
           </section>
         );
       })}
+      {/* Um pedido só, com o que está marcado em todos os PRs abertos (#132). */}
+      <SendToAgent owner={owner} repo={repo} number={number} project={project} data={data} />
     </div>,
   );
 }

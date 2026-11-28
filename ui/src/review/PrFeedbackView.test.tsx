@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test } from "vitest";
 import { FakeDaemonApi } from "../api/fake";
 import type { HubCheckLog, HubPrFeedback, PrCheck, PrRow, ReviewThread } from "../protocol/hub-gen";
+import { NavProvider } from "../state/nav";
 import { TowerProvider } from "../state/tower";
 import { dashboard, HUB_DASHBOARD, hubInfo } from "../test/fixtures";
 import {
@@ -101,7 +102,9 @@ function setup(
     .onHub("hub.workitem.check_log", opts.log ?? LOG);
   render(
     <TowerProvider api={api}>
-      <PrFeedbackView owner="acme" repo="acme-web" number={12} project={PROJECT} />
+      <NavProvider>
+        <PrFeedbackView owner="acme" repo="acme-web" number={12} project={PROJECT} />
+      </NavProvider>
     </TowerProvider>,
   );
   return { api, user: userEvent.setup() };

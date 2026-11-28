@@ -25,3 +25,8 @@
 .pf-details > summary { cursor: pointer; font-size: 12px; color: var(--link); }
 .pf-details[open] > summary { margin-bottom: 8px; }
 .hub-card-list li.pf-li { flex-wrap: wrap; }
+/* "Enviar ao agente" (#132): o botão e, aberto, o pedido para revisar e o destino. */
+.pf-send { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding-top: 8px; border-top: 1px solid var(--border); }
+.pf-send p { margin: 0; }
+.pf-send-text { width: 100%; box-sizing: border-box; min-height: 12em; max-height: 50vh; resize: vertical; font-size: 12px; line-height: 1.45; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); }
+.pf-send .pf-file { display: flex; flex-direction: column; gap: 6px; }

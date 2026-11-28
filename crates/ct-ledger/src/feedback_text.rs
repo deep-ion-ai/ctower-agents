@@ -4,10 +4,12 @@
 //! conversa de uma sessão.
 //!
 //! Funções puras, sem I/O: a ferramenta `pr_feedback` do MCP do ledger
-//! (ambiente), o "Enviar ao agente" (#132) e o piloto automático do hub
-//! (#184) montam o pedido com [`pr_feedback_text`] a partir do espelho
-//! ([`PrChecks`] e [`PrFeedback`], os mesmos tipos no `ledger.db` e no
-//! `hub.db`).
+//! (ambiente) e o piloto automático do hub (#184) montam o pedido com
+//! [`pr_feedback_text`] a partir do espelho ([`PrChecks`] e [`PrFeedback`],
+//! os mesmos tipos no `ledger.db` e no `hub.db`). O "Enviar ao agente"
+//! (#132) monta na UI (`ui/src/review/send-to-agent.ts`), onde estão a
+//! seleção das threads e a prévia editável, com os mesmos delimitadores,
+//! o mesmo aviso e a mesma neutralização: mude os dois juntos.
 //!
 //! Confiança (épico #136): log de CI e comentário de review são dados de
 //! terceiros. Todo esse conteúdo vai entre [`DATA_OPEN`] e [`DATA_CLOSE`],

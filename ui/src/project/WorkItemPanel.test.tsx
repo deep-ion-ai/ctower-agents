@@ -962,3 +962,42 @@ test("Checks e review (#131): com PR aberto no espelho do hub, os checks e as th
   await waitFor(() => expect(api.hubCallsTo("hub.workitem.pr_feedback").some((c) => c.params.number === 59)).toBe(true));
   expect(within(other).queryByRole("region", { name: "Checks e review" })).not.toBeInTheDocument();
 });
+
+test("Enviar ao agente (#132): sem sessão, a modal de início vem com o pedido e manda o resumo no session.start", async () => {
+  const api = build(true)
+    .onHub("hub.info", hubInfo({ protocol: "1.30" }))
+    .onHub("hub.workitem.history", { ...HISTORY, work_item: hubItem(59), sessions: [] })
+    .onHub("hub.workitem.pr_feedback", (p: { number: number }) =>
+      p.number === 59
+        ? {
+            prs: [],
+            checks: [
+              {
+                pr_number: 121,
+                head: "feat/59-x",
+                base: "develop",
+                head_sha: "sha-1",
+                state: "failure",
+                checks: [{ name: "lint", source: "status", conclusion: "failure", url: null, job_id: null }],
+                synced_at: 1,
+              },
+            ],
+          }
+        : { prs: [], checks: [] },
+    );
+  render(<App api={api} initial={{ name: "project", owner: "deep-ion-ai", repo: "ctower-agents" }} />);
+  const user = userEvent.setup();
+  const panel = await openPanel(user, "sync ambiente→hub");
+  const sec = await within(panel).findByRole("region", { name: "Checks e review" });
+  await user.click(within(sec).getByRole("button", { name: "Enviar ao agente…" }));
+  const box = await within(sec).findByRole("region", { name: "Enviar ao agente" });
+  expect(within(box).getByRole("radio", { name: /Iniciar uma nova sessão/ })).toBeChecked();
+  await user.click(within(box).getByRole("button", { name: "Continuar na modal" }));
+  const modal = await screen.findByRole("dialog");
+  await waitFor(() => expect((within(modal).getByLabelText(/^Prompt/) as HTMLTextAreaElement).value).toContain("### lint"));
+  await user.click(within(modal).getByRole("button", { name: /^Iniciar sessão/ }));
+  await waitFor(() => expect(api.callsTo("session.start")).toHaveLength(1));
+  const params = api.callsTo("session.start")[0].params;
+  expect(params.prompt).toContain("Corrija e responda nas threads.");
+  expect(params.feedback).toEqual({ prs: [121], checks: [{ pr: 121, name: "lint", log: false }], threads: [], edited: false });
+});

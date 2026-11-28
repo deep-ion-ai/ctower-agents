@@ -17,6 +17,7 @@ use ct_cleanup::EpicWorktree;
 use ct_core::{DecisionOrigin, SessionMode, WorkItemKind, CLAUDE_EFFORTS, CLAUDE_MODELS};
 use ct_http::rpc::{i64_param, invalid, str_param, RpcResult};
 use ct_ledger::{Decision, Ledger, Project};
+use ct_sessions::feedback::{FeedbackSent, FeedbackVia};
 use ct_sessions::transcript_view::TAIL_MAX_ENTRIES;
 use ct_sessions::{AgentOptions, GestorScope, PtySize, Sessions, SessionsError, StartRequest};
 use futures_util::{SinkExt, StreamExt};
@@ -226,6 +227,36 @@ fn size_param(p: &Value) -> Result<Option<PtySize>, (i64, String)> {
             cols: dim_param(p, "cols")?,
             rows: dim_param(p, "rows")?,
         })),
+    }
+}
+
+/// Resumo do envio ao agente (#132): `key` ausente ou `null` = nenhum.
+fn feedback_param(p: &Value, key: &str) -> Result<Option<FeedbackSent>, (i64, String)> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let f: FeedbackSent = serde_json::from_value(v.clone())
+                .map_err(|e| invalid(format!("{key} inválido: {e}")))?;
+            f.validate().map_err(|e| invalid(e.to_string()))?;
+            Ok(Some(f))
+        }
+    }
+}
+
+/// Grava o envio ao agente na sessão que recebeu o pedido como prompt
+/// (retomada ou nova). A sessão já subiu: uma falha aqui só vai ao log.
+fn note_feedback(
+    s: &Sessions,
+    sess: &ct_ledger::Session,
+    via: FeedbackVia,
+    bytes: usize,
+    f: &FeedbackSent,
+) {
+    if let Err(e) = s.note_feedback(sess, via, bytes, f) {
+        tracing::warn!(
+            "envio ao agente na sessão {}: evento não gravado: {e}",
+            sess.id
+        );
     }
 }
 
@@ -657,6 +688,11 @@ impl Conn {
                 };
                 let size = size_param(p)?;
                 let agent = agent_param(p)?;
+                // Envio ao agente (#132) numa sessão nova: o pedido vai no `prompt`.
+                let feedback = feedback_param(p, "feedback")?;
+                if feedback.is_some() && (autonomous || epic_base.is_some()) {
+                    return Err(invalid("feedback não vai com autonomous nem com epic_run"));
+                }
                 let kind = match p.get("kind").and_then(Value::as_str) {
                     None => None,
                     Some("epic") => Some(WorkItemKind::Epic),
@@ -731,7 +767,15 @@ impl Conn {
                     })
                     .await?
                 } else {
-                    blocking(&sessions, move |s| s.start(req)).await?
+                    blocking(&sessions, move |s| {
+                        let bytes = req.prompt.len();
+                        let sess = s.start(req)?;
+                        if let Some(f) = &feedback {
+                            note_feedback(s, &sess, FeedbackVia::Start, bytes, f);
+                        }
+                        Ok(sess)
+                    })
+                    .await?
                 };
                 Ok(json!(v))
             }
@@ -1083,8 +1127,30 @@ impl Conn {
                 let id = str_param(p, "session_id")?.to_string();
                 let prompt = p.get("prompt").and_then(Value::as_str).map(String::from);
                 let rc = remote_control_param(p)?;
-                let v = blocking(&sessions, move |s| s.resume(&id, prompt.as_deref(), rc)).await?;
+                // Envio ao agente (#132): o pedido é o `prompt`.
+                let feedback = feedback_param(p, "feedback")?;
+                if feedback.is_some() && prompt.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                    return Err(invalid("feedback pede o prompt com o pedido"));
+                }
+                let v = blocking(&sessions, move |s| {
+                    let sess = s.resume(&id, prompt.as_deref(), rc)?;
+                    if let (Some(f), Some(t)) = (&feedback, &prompt) {
+                        note_feedback(s, &sess, FeedbackVia::Resume, t.len(), f);
+                    }
+                    Ok(sess)
+                })
+                .await?;
                 Ok(json!(v))
+            }
+            // Envio ao agente (#132): o pedido colado na sessão viva, com o
+            // evento `pr_feedback_sent` (só o resumo, nunca o texto).
+            "session.feedback" => {
+                let id = str_param(p, "session_id")?.to_string();
+                let text = str_param(p, "text")?.to_string();
+                let sent = feedback_param(p, "sent")?
+                    .ok_or_else(|| invalid("parâmetro obrigatório: sent"))?;
+                blocking(&sessions, move |s| s.send_feedback(&id, &text, &sent)).await?;
+                Ok(json!({ "sent": true }))
             }
             // Sessão parada pelo limite real do plano (#183): o agendador do
             // hub a retoma depois do reset escrevendo um texto fixo no PTY
@@ -3569,6 +3635,152 @@ mod tests {
             .to_string();
         assert_ne!(new, s.id);
         ui.call("session.kill", json!({ "session_id": new })).await;
+    }
+
+    /// Envio ao agente (#132): na sessão nova (`session.start` com
+    /// `feedback`), na viva (`session.feedback`) e na retomada
+    /// (`session.resume` com `feedback`); cada um grava `pr_feedback_sent`
+    /// com a via e o resumo, sem o texto.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn envio_ao_agente_grava_o_evento_nas_tres_vias() {
+        let srv = Srv::linked(FakeClaude::sleep(30));
+        let url = spawn_server(&srv).await;
+        let mut ui = Ui::new(&url).await;
+        let pid = srv.env.project_id;
+        let fb = json!({
+            "prs": [7],
+            "checks": [{ "pr": 7, "name": "ci / test", "log": true }],
+            "threads": [{ "id": "T1", "pr": 7, "path": "src/a.rs", "line": 3, "author": "fulano" }],
+            "edited": false
+        });
+        // Resumo vazio: recusado antes de iniciar.
+        let v = ui
+            .call(
+                "session.start",
+                json!({ "project_id": pid, "gh_number": 9, "title": "t", "prompt": "x",
+                        "feedback": { "prs": [7] } }),
+            )
+            .await;
+        assert_eq!(v["error"]["code"], -32602, "{v}");
+        let v = ui
+            .call(
+                "session.start",
+                json!({ "project_id": pid, "gh_number": 9, "title": "t",
+                        "prompt": "corrija o log-secreto", "feedback": fb }),
+            )
+            .await;
+        let s1 = v["result"]["id"]
+            .as_str()
+            .expect("session.start")
+            .to_string();
+        let wi = v["result"]["work_item_id"].as_i64().unwrap();
+        let events = |srv: &Srv| {
+            srv.env
+                .sessions
+                .ledger()
+                .list_events_of_kind(wi, ct_sessions::feedback::PR_FEEDBACK_SENT)
+                .map(|mut v| {
+                    v.sort_by_key(|e| e.id);
+                    v
+                })
+                .unwrap()
+        };
+        let ev = events(&srv);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].payload["via"], "start");
+        assert_eq!(ev[0].payload["summary"], "PR #7 · 1 check · 1 thread");
+        assert!(!ev[0].payload.to_string().contains("log-secreto"));
+
+        // Sessão viva: colado no PTY.
+        let v = ui
+            .call(
+                "session.feedback",
+                json!({ "session_id": s1, "text": "corrija" }),
+            )
+            .await;
+        assert_eq!(v["error"]["code"], -32602, "sem sent: {v}");
+        let v = ui
+            .call(
+                "session.feedback",
+                json!({ "session_id": s1, "text": "corrija", "sent": fb }),
+            )
+            .await;
+        assert_eq!(v["result"]["sent"], true, "{v}");
+        let ev = events(&srv);
+        assert_eq!(ev.len(), 2);
+        assert_eq!(ev[1].payload["via"], "input");
+        assert_eq!(ev[1].session_id.as_deref(), Some(s1.as_str()));
+
+        // Encerrada: o feedback recusa; o resume leva o pedido no prompt.
+        let transcript = srv.env.tmp.path().join("t.jsonl");
+        std::fs::write(&transcript, "{}\n").unwrap();
+        let tool_id = srv
+            .env
+            .sessions
+            .ledger()
+            .get_session(&s1)
+            .unwrap()
+            .tool_session_id;
+        let (st, _) = srv
+            .post(
+                "/hooks",
+                Some(HOOK),
+                &[],
+                json!({ "session": s1, "event": "SessionStart", "ts": 1,
+                        "payload": { "session_id": tool_id, "transcript_path": transcript } }),
+            )
+            .await;
+        assert_eq!(st, axum::http::StatusCode::ACCEPTED);
+        ui.call("session.kill", json!({ "session_id": s1 })).await;
+        let deadline = std::time::Instant::now() + T;
+        while srv
+            .env
+            .sessions
+            .ledger()
+            .get_session(&s1)
+            .unwrap()
+            .state
+            .is_live()
+        {
+            assert!(std::time::Instant::now() < deadline, "sessão não saiu");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let v = ui
+            .call(
+                "session.feedback",
+                json!({ "session_id": s1, "text": "corrija", "sent": fb }),
+            )
+            .await;
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("não está rodando"),
+            "{v}"
+        );
+        let v = ui
+            .call(
+                "session.resume",
+                json!({ "session_id": s1, "feedback": fb }),
+            )
+            .await;
+        assert_eq!(v["error"]["code"], -32602, "sem prompt: {v}");
+        let v = ui
+            .call(
+                "session.resume",
+                json!({ "session_id": s1, "prompt": "corrija", "feedback": fb }),
+            )
+            .await;
+        let s2 = v["result"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{v}"))
+            .to_string();
+        let ev = events(&srv);
+        assert_eq!(ev.len(), 3);
+        assert_eq!(ev[2].payload["via"], "resume");
+        assert_eq!(ev[2].payload["text_bytes"], 7);
+        assert_eq!(ev[2].session_id.as_deref(), Some(s2.as_str()));
+        ui.call("session.kill", json!({ "session_id": s2 })).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
