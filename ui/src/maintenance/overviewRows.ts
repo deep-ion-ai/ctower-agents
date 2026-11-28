@@ -120,8 +120,11 @@ export function useMaintenanceOverview(): { rows: MaintenanceEnvRow[]; pending: 
 
 /** Por que a linha não tem números: o "—" e a dica de cada caso. */
 export type ResourceMissing =
-  /** Versão sem o retrato ou sem `env.resources`/`hub.resources.get`. */
+  /** Versão sem `env.resources`/`hub.resources.get`. */
   | "outdated"
+  /** O hub não tem o retrato do ambiente: versão anterior, envio desligado
+   * (`report_interval_minutes = 0`) ou primeiro envio ainda a caminho. */
+  | "no-report"
   /** O hub não conhece este ambiente (ou ainda não respondeu). */
   | "no-hub-data"
   /** Leitura direta: o ambiente não responde. */
@@ -208,7 +211,7 @@ export function resourceRows(i: ResourceRowsInput): ResourceRow[] {
     const snap = r.hub?.resources;
     const reading: MachineReading = snap
       ? { machine: snap.machine, at: snap.reported_at }
-      : { missing: r.hub ? "outdated" : "no-hub-data" };
+      : { missing: r.hub ? "no-report" : "no-hub-data" };
     return resourceRow({ key: r.key, name: r.name, kind: "env", uiEnv: r.uiEnv }, reading, "worktrees", t);
   });
   out.push(resourceRow({ key: "hub", name: "Hub", kind: "hub" }, i.hub ?? {}, "data", t));

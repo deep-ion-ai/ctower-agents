@@ -211,7 +211,7 @@ test("Recursos: ambientes pelo retrato do hub e o hub, com o tom de alerta e a i
 
   const mac = resRow("mac-mini");
   expect(within(mac).getAllByText("—").length).toBeGreaterThan(0);
-  expect(within(mac).getByText("atualize para ver os recursos")).toBeInTheDocument();
+  expect(within(mac).getByText("sem retrato no hub: ambiente anterior ou envio desligado")).toBeInTheDocument();
 
   const hub = await waitFor(() => {
     const r = resRow("Hub");

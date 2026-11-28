@@ -35,6 +35,7 @@ import {
 /** Dica do "—" de cada caso. */
 const MISSING_TEXT: Record<ResourceMissing, string> = {
   outdated: "atualize para ver os recursos",
+  "no-report": "sem retrato no hub: ambiente anterior ou envio desligado",
   "no-hub-data": "o hub não conhece este ambiente",
   offline: "sem resposta agora",
   loading: "lendo…",

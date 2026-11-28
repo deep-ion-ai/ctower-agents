@@ -162,9 +162,12 @@ pub struct DiskSpace {
 /// `roles` traz o caminho de cada papel, já absoluto e canônico. O ponto de
 /// montagem de um caminho é o mais longo de `disks` que é prefixo dele (por
 /// componentes). `same_device` confirma que o caminho está mesmo naquele
-/// disco: um caminho num sistema de arquivos que não aparece em `disks` (NFS,
-/// tmpfs) casaria com a raiz, e aí o papel fica de fora em vez de ser
-/// atribuído ao volume errado.
+/// disco. Se não está, vale o primeiro de `disks` no mesmo dispositivo do
+/// caminho: no macOS, `/Users/…` fica no volume de dados (montado em
+/// `/System/Volumes/Data` e visto pela raiz por um firmlink), não no volume
+/// de sistema montado em `/`. Sem nenhum, o caminho está num sistema de
+/// arquivos que não aparece em `disks` (NFS, tmpfs) e o papel fica de fora
+/// em vez de ser atribuído ao volume errado.
 ///
 /// Dois papéis no mesmo ponto de montagem viram um volume só. Os volumes saem
 /// na ordem em que o primeiro papel de cada um aparece em `roles`; se `disks`
@@ -176,7 +179,7 @@ pub fn resolve_volumes(
 ) -> Vec<Volume> {
     let mut volumes: Vec<Volume> = Vec::new();
     for (role, path) in roles {
-        let Some(disk) = disks
+        let Some(by_prefix) = disks
             .iter()
             .filter(|d| path.starts_with(&d.mount))
             // `max_by_key` fica com o último empate; o primeiro deve vencer.
@@ -185,9 +188,13 @@ pub fn resolve_volumes(
         else {
             continue;
         };
-        if !same_device(path, &disk.mount) {
+        let disk = if same_device(path, &by_prefix.mount) {
+            by_prefix
+        } else if let Some(d) = disks.iter().find(|d| same_device(path, &d.mount)) {
+            d
+        } else {
             continue;
-        }
+        };
         let mount = disk.mount.to_string_lossy().into_owned();
         match volumes.iter_mut().find(|v| v.mount == mount) {
             Some(v) => {

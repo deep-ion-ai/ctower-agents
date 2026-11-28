@@ -864,8 +864,10 @@ impl Hub {
 
     /// `disco_baixo` e `memoria_alta` (#380): do último retrato de cada
     /// ambiente e da máquina do hub (`hub`, lida agora). Um retrato recebido
-    /// há mais de `env_silent_hours` (relógio do hub) não gera sinal: o
-    /// `ambiente_mudo` cobre o ambiente que parou de enviar.
+    /// há mais de `env_silent_critical_hours` (relógio do hub) não gera
+    /// sinal. A janela não é a `env_silent_hours`: o `ambiente_mudo` só cobre
+    /// o ambiente com pendências, e o retrato pode vir a cada
+    /// `report_interval_minutes` do ambiente, acima de uma hora.
     fn resource_signals(
         &self,
         t: &HealthThresholds,
@@ -875,7 +877,7 @@ impl Hub {
     ) -> Result<()> {
         for e in self.list_envs()? {
             let Some(r) = e.resources else { continue };
-            if now - r.reported_at > hours(t.env_silent_hours) {
+            if now - r.reported_at > hours(t.env_silent_critical_hours) {
                 continue;
             }
             machine_signals(t, &r.machine, Some(&e.name), r.reported_at, out);
@@ -1823,8 +1825,9 @@ mod tests {
         assert_eq!(res(&r), vec![(MemoriaAlta, Aviso, wsl, "97% usada".into())]);
     }
 
-    /// #380: um retrato recebido há mais de `env_silent_hours` não gera
-    /// sinal; ambiente sem retrato também não.
+    /// #380: um retrato recebido há mais de `env_silent_critical_hours` não
+    /// gera sinal; ambiente sem retrato também não. Um retrato de mais de
+    /// `env_silent_hours` ainda vale (o ambiente pode enviar a cada 2 h).
     #[test]
     fn retrato_velho_nao_gera_sinal() {
         use ct_resources::VolumeRole::*;
@@ -1833,12 +1836,14 @@ mod tests {
         let d = HealthFilter::default();
         assert!(res(&h.health_with(&t, 0, &d)).is_empty());
         let m = || machine(99, 100, &[("/", 100, 1024, &[Root])]);
-        report(&h, m(), HOUR_MS);
+        report(&h, m(), 2 * HOUR_MS);
         assert_eq!(res(&h.health_with(&t, 0, &d)).len(), 2);
-        report(&h, m(), HOUR_MS + 1);
+        report(&h, m(), 24 * HOUR_MS);
+        assert_eq!(res(&h.health_with(&t, 0, &d)).len(), 2);
+        report(&h, m(), 24 * HOUR_MS + 1);
         assert!(res(&h.health_with(&t, 0, &d)).is_empty());
         let t = HealthThresholds {
-            env_silent_hours: 2,
+            env_silent_critical_hours: 25,
             ..Default::default()
         };
         assert_eq!(res(&h.health_with(&t, 0, &d)).len(), 2);

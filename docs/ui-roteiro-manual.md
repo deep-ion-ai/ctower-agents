@@ -476,7 +476,7 @@ Pré-requisito: o hub na versão com o `hub.resources.get` (hub 1.32), um ambien
 
 1. Abra **Manutenção › Visão geral** (ou, na paleta, `recursos` ou `disco`). **Esperado:** a tabela **Recursos**, com uma linha por ambiente e uma para o **Hub**: o disco livre do volume dos worktrees (no hub, o do `hub.db`), com o ponto de montagem; a memória usada em %; o load do último minuto (com o de 5 e 15 min abaixo); e a idade do retrato ("há 3 min"). Nenhum ambiente é chamado: os números vêm do hub.
 2. Um disco abaixo de 15% ou de 20 GB livres aparece com "· aviso" e, abaixo de 5% ou de 5 GB, com "· crítico"; a memória, a partir de 90% e de 97%. A linha ganha a marca da cor do pior tom.
-3. O ambiente numa versão anterior aparece com "—" e "atualize para ver os recursos". Com o hub numa versão anterior, a linha do Hub diz "atualize o hub para ver os recursos".
+3. O ambiente numa versão anterior (ou com `[resources].report_interval_minutes = 0`) aparece com "—" e "sem retrato no hub: ambiente anterior ou envio desligado"; sem hub, lido direto, com "atualize para ver os recursos". Com o hub numa versão anterior, a linha do Hub diz "atualize o hub para ver os recursos".
 4. Clique numa linha de ambiente. **Esperado:** abre "<ambiente> · Recursos". Clique na linha do Hub. **Esperado:** abre **Hub › Recursos**.
 5. **Hub › Recursos** (grupo Operação, ou `recursos hub` na paleta) mostra os cartões Sistema, CPU, Memória e Discos da máquina do `cthubd`, com o papel **dados** no volume do `hub.db`, e se atualiza a cada 5 s enquanto está na tela.
 6. Desligue o hub (ou abra o app sem hub). **Esperado:** a tabela da Manutenção mostra só os ambientes conectados direto, lidos agora pelo `env.resources`, sem a linha do Hub e com "Sem hub conectado: …".

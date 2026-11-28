@@ -146,6 +146,25 @@ fn papel_noutro_dispositivo_nao_cai_na_raiz() {
 }
 
 #[test]
+fn papel_no_volume_de_dados_do_macos() {
+    // No macOS, `/Users` é um firmlink para o volume de dados, montado em
+    // `/System/Volumes/Data`: pelo prefixo cairia em `/` (o volume de
+    // sistema), mas o dispositivo é o do volume de dados.
+    let disks = [disk("/", 500, 400), disk("/System/Volumes/Data", 500, 100)];
+    let roles = [
+        role(VolumeRole::Worktrees, "/Users/fulano/worktrees"),
+        role(VolumeRole::Root, "/"),
+    ];
+    let data_dev = |p: &Path| p.starts_with("/Users") || p.starts_with("/System/Volumes/Data");
+    let v = resolve_volumes(&roles, &disks, |p, m| data_dev(p) == data_dev(m));
+    assert_eq!(v.len(), 2);
+    assert_eq!(v[0].mount, "/System/Volumes/Data");
+    assert_eq!(v[0].roles, vec![VolumeRole::Worktrees]);
+    assert_eq!(v[1].mount, "/");
+    assert_eq!(v[1].roles, vec![VolumeRole::Root]);
+}
+
+#[test]
 fn sem_papeis_ou_sem_discos_nao_ha_volumes() {
     assert!(resolve_volumes(&[], &[disk("/", 1, 1)], any_device).is_empty());
     assert!(resolve_volumes(&[role(VolumeRole::Root, "/")], &[], any_device).is_empty());

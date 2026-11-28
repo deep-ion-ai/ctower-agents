@@ -90,7 +90,7 @@ test("recursos com o hub: cada ambiente pelo retrato do hub, sem o retrato '—'
   expect(rows.map((r) => [r.key, r.kind, r.uiEnv, r.disk?.mount, r.at, r.missing, r.diskTone, r.memoryTone])).toEqual([
     // /home com 3 GB livres de 100: crítico.
     ["wsl", "env", "wsl", "/home", 1000, undefined, "critico", "ok"],
-    ["mac", "env", "mac", undefined, undefined, "outdated", "ok", "ok"],
+    ["mac", "env", "mac", undefined, undefined, "no-report", "ok", "ok"],
     ["hub:d-note", "env", undefined, "/home", 2000, undefined, "critico", "ok"],
     // Hub: o volume do hub.db (papel data) e a memória em 92% (aviso).
     ["hub", "hub", undefined, "/srv", 3000, undefined, "ok", "aviso"],
