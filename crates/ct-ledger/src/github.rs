@@ -885,6 +885,11 @@ impl Ledger {
         self.gh().prs_for_work_item(work_item_id)
     }
 
+    /// O PR `number` do projeto no cache; `None` = fora do espelho.
+    pub fn get_pr(&self, project_id: i64, number: i64) -> Result<Option<PrRow>> {
+        self.gh().get_pr(project_id, number)
+    }
+
     /// PRs abertos do projeto no cache (head e base ficam fora da limpeza
     /// das branches, #286).
     pub fn open_prs(&self, project_id: i64) -> Result<Vec<PrRow>> {

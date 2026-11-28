@@ -697,6 +697,9 @@ impl Conn {
                 if feedback.is_some() && (autonomous || epic_base.is_some()) {
                     return Err(invalid("feedback não vai com autonomous nem com epic_run"));
                 }
+                if feedback.is_some() && prompt.trim().is_empty() {
+                    return Err(invalid("feedback pede o prompt com o pedido"));
+                }
                 let kind = match p.get("kind").and_then(Value::as_str) {
                     None => None,
                     Some("epic") => Some(WorkItemKind::Epic),

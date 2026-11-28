@@ -64,14 +64,40 @@ pub fn job_check(v: &Value) -> Option<PrCheck> {
 }
 
 /// O pipeline do head do MR: o mais novo (maior id) da lista do
-/// `merge_requests/:iid/pipelines` com o `sha` do MR. `None` = nenhum
-/// pipeline para esse SHA ainda.
-pub fn pick_pipeline(pipelines: &[Value], sha: &str) -> Option<i64> {
-    pipelines
+/// `merge_requests/:iid/pipelines` com o `sha` do MR. Sem nenhum com esse
+/// SHA, o mais novo de merged results ou merge train
+/// (`refs/merge-requests/:iid/merge` ou `/train`), que roda num commit de
+/// merge com outro SHA, desde que mais novo que qualquer pipeline do
+/// branch (senão é de um head anterior). `None` = nenhum pipeline do head
+/// ainda.
+pub fn pick_pipeline(pipelines: &[Value], iid: i64, sha: &str) -> Option<i64> {
+    let id = |p: &Value| p.get("id").and_then(Value::as_i64);
+    let of_head = pipelines
         .iter()
         .filter(|p| p.get("sha").and_then(Value::as_str) == Some(sha))
-        .filter_map(|p| p.get("id").and_then(Value::as_i64))
-        .max()
+        .filter_map(id)
+        .max();
+    if of_head.is_some() {
+        return of_head;
+    }
+    let merge = format!("refs/merge-requests/{iid}/merge");
+    let train = format!("refs/merge-requests/{iid}/train");
+    let is_merge = |p: &Value| {
+        p.get("ref")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r == merge || r == train)
+    };
+    let newest_merge = pipelines
+        .iter()
+        .filter(|p| is_merge(p))
+        .filter_map(id)
+        .max()?;
+    let newest_branch = pipelines
+        .iter()
+        .filter(|p| !is_merge(p))
+        .filter_map(id)
+        .max();
+    (newest_branch < Some(newest_merge)).then_some(newest_merge)
 }
 
 /// Nível de acesso no projeto → associação no vocabulário do GitHub;
@@ -124,15 +150,9 @@ pub fn discussion_author_id(v: &Value) -> Option<i64> {
 /// Discussão da API (`merge_requests/:iid/discussions`) → thread do
 /// espelho, pela primeira nota. Só as não resolvidas; `None` para as
 /// resolvidas, as de sistema e as que não são resolvíveis (comentário
-/// solto). `mr_url` é o `web_url` do MR (o link vai à nota); `head_sha`, o
-/// SHA do MR agora (a nota num diff de outro head fica `outdated`);
+/// solto). `mr_url` é o `web_url` do MR (o link vai à nota);
 /// `association`, a do autor ([`access_association`]).
-pub fn discussion_thread(
-    v: &Value,
-    mr_url: &str,
-    head_sha: Option<&str>,
-    association: &str,
-) -> Option<ReviewThread> {
+pub fn discussion_thread(v: &Value, mr_url: &str, association: &str) -> Option<ReviewThread> {
     if !discussion_unresolved(v) {
         return None;
     }
@@ -152,16 +172,14 @@ pub fn discussion_thread(
             .and_then(Value::as_i64)
             .or_else(|| p.get("old_line").and_then(Value::as_i64))
     });
-    let outdated = match (pos.and_then(|p| str_at(p, "/head_sha")), head_sha) {
-        (Some(at), Some(now)) => at != now,
-        _ => false,
-    };
     let note_id = first.get("id").and_then(Value::as_i64);
     Some(ReviewThread {
         id: v.get("id")?.as_str()?.to_string(),
         path,
         line,
-        outdated,
+        // O `position.head_sha` da nota muda a cada push, mesmo sem mexer
+        // nas linhas comentadas: não diz se o trecho mudou (#134).
+        outdated: false,
         author: str_at(first, "/author/username")
             .unwrap_or("ghost")
             .to_string(),
@@ -225,9 +243,14 @@ pub fn tail_lines(s: &str, max: usize) -> String {
         start += 1;
     }
     let cut = &s[start..];
+    // O corte já começa numa linha: nada a pular.
+    if s.as_bytes()[start - 1] == b'\n' {
+        return cut.to_string();
+    }
     match cut.find('\n') {
-        Some(nl) => cut[nl + 1..].to_string(),
-        None => cut.to_string(),
+        Some(nl) if nl + 1 < cut.len() => cut[nl + 1..].to_string(),
+        // A última linha sozinha passa do teto: fica o fim dela.
+        _ => cut.to_string(),
     }
 }
 
@@ -264,7 +287,7 @@ impl Glab {
             token,
             &format!("projects/{p}/merge_requests/{iid}/pipelines"),
         )?;
-        let Some(pipeline) = pick_pipeline(&pipelines, sha) else {
+        let Some(pipeline) = pick_pipeline(&pipelines, iid, sha) else {
             return Ok(Vec::new());
         };
         let mut jobs = self.list(token, &format!("projects/{p}/pipelines/{pipeline}/jobs"))?;
@@ -299,7 +322,7 @@ impl Glab {
     }
 
     /// Discussões não resolvidas e revisores que pediram mudanças no MR
-    /// `iid`. `mr_url` e `head_sha` são os do MR agora. Um GitLab sem o
+    /// `iid`. `mr_url` é o `web_url` do MR. Um GitLab sem o
     /// estado do revisor (404 no `reviewers`) dá só as discussões.
     pub fn mr_reviews(
         &self,
@@ -307,7 +330,6 @@ impl Glab {
         path: &str,
         iid: i64,
         mr_url: &str,
-        head_sha: Option<&str>,
         cache: &mut Associations,
     ) -> Result<MrReviews, GitlabError> {
         let p = encode(path);
@@ -322,7 +344,7 @@ impl Glab {
                 None => "NONE",
             };
             out.threads
-                .extend(discussion_thread(d, mr_url, head_sha, association));
+                .extend(discussion_thread(d, mr_url, association));
         }
         out.threads.sort_by_key(|t| t.created_at);
         let reviewers = match self.api(
@@ -414,8 +436,21 @@ mod tests {
             json!({ "id": 12, "sha": "bbb" }),
             json!({ "id": 11, "sha": "bbb" }),
         ];
-        assert_eq!(pick_pipeline(&ps, "bbb"), Some(12));
-        assert_eq!(pick_pipeline(&ps, "ccc"), None);
+        assert_eq!(pick_pipeline(&ps, 7, "bbb"), Some(12));
+        assert_eq!(pick_pipeline(&ps, 7, "ccc"), None);
+        // Merged results: o pipeline roda no commit de merge, com outro SHA.
+        let mr = [
+            json!({ "id": 10, "sha": "aaa", "ref": "feat/x" }),
+            json!({ "id": 13, "sha": "m1", "ref": "refs/merge-requests/7/merge" }),
+        ];
+        assert_eq!(pick_pipeline(&mr, 7, "bbb"), Some(13));
+        assert_eq!(pick_pipeline(&mr, 8, "bbb"), None);
+        // O de merge mais velho que o do branch é de um head anterior.
+        let velho = [
+            json!({ "id": 13, "sha": "m1", "ref": "refs/merge-requests/7/merge" }),
+            json!({ "id": 14, "sha": "aaa", "ref": "feat/x" }),
+        ];
+        assert_eq!(pick_pipeline(&velho, 7, "bbb"), None);
         assert_eq!(access_association(Some(50)), "OWNER");
         assert_eq!(access_association(Some(40)), "MEMBER");
         assert_eq!(access_association(Some(30)), "COLLABORATOR");
@@ -428,7 +463,7 @@ mod tests {
     #[test]
     fn discussao_vira_thread() {
         let d = api_discussion("d1", 501, 7, "fulano", Some(("src/a.rs", 12)), "aaa", false);
-        let t = discussion_thread(&d, MR_URL, Some("aaa"), "MEMBER").unwrap();
+        let t = discussion_thread(&d, MR_URL, "MEMBER").unwrap();
         assert_eq!(t.id, "d1");
         assert_eq!((t.path.as_str(), t.line), ("src/a.rs", Some(12)));
         assert!(!t.outdated && !t.external);
@@ -436,18 +471,19 @@ mod tests {
         assert_eq!(t.url, format!("{MR_URL}#note_501"));
         assert_eq!(t.replies, 0);
         assert!(t.created_at > 0);
-        // Head novo: a nota é de um diff anterior.
-        let t = discussion_thread(&d, MR_URL, Some("bbb"), "NONE").unwrap();
-        assert!(t.outdated && t.external);
+        // Head novo: o `position.head_sha` da nota não diz se o trecho
+        // mudou, então a thread não fica `outdated`.
+        let t = discussion_thread(&d, MR_URL, "NONE").unwrap();
+        assert!(!t.outdated && t.external);
         // Resolvida, ou só comentário solto (não resolvível): fora.
         let r = api_discussion("d2", 502, 7, "fulano", None, "aaa", true);
-        assert!(discussion_thread(&r, MR_URL, None, "MEMBER").is_none());
+        assert!(discussion_thread(&r, MR_URL, "MEMBER").is_none());
         let mut solto = api_discussion("d3", 503, 7, "fulano", None, "aaa", false);
         solto["notes"][0]["resolvable"] = json!(false);
-        assert!(discussion_thread(&solto, MR_URL, None, "MEMBER").is_none());
+        assert!(discussion_thread(&solto, MR_URL, "MEMBER").is_none());
         // Discussão geral do MR (sem arquivo): caminho vazio, sem linha.
         let g = api_discussion("d4", 504, 7, "fulano", None, "aaa", false);
-        let t = discussion_thread(&g, MR_URL, Some("bbb"), "MEMBER").unwrap();
+        let t = discussion_thread(&g, MR_URL, "MEMBER").unwrap();
         assert_eq!((t.path.as_str(), t.line, t.outdated), ("", None, false));
     }
 
@@ -458,7 +494,10 @@ mod tests {
         assert!(parse_pages("").unwrap().is_empty());
         assert!(parse_pages("{}").is_err());
         assert_eq!(tail_lines("a\nb\nc\n", 100), "a\nb\nc\n");
-        assert_eq!(tail_lines("aaaa\nbb\ncc\n", 6), "cc\n");
+        assert_eq!(tail_lines("aaaa\nbb\ncc\n", 6), "bb\ncc\n");
+        assert_eq!(tail_lines("aaaa\nbb\ncc\n", 5), "cc\n");
+        assert_eq!(tail_lines("aa\nbb\n", 3), "bb\n");
+        assert_eq!(tail_lines("a\nbbbbbbbb\n", 4), "bbb\n");
         assert_eq!(tail_lines("ééé", 3), "é");
     }
 
@@ -511,9 +550,7 @@ mod tests {
             ],
         );
         let mut cache = Associations::new();
-        let r = g
-            .mr_reviews(&t, PATH, 3, MR_URL, Some("bbb"), &mut cache)
-            .unwrap();
+        let r = g.mr_reviews(&t, PATH, 3, MR_URL, &mut cache).unwrap();
         assert_eq!(r.threads.len(), 2);
         let ext: Vec<_> = r
             .threads

@@ -1117,12 +1117,24 @@ impl JiraGitlabSync {
         if targets.is_empty() {
             return Ok(());
         }
+        let mut urls = HashMap::new();
+        for t in &targets {
+            let url = match prs.iter().find(|p| p.number == t.number) {
+                Some(p) => Some(p.url.clone()),
+                None => self
+                    .handle
+                    .ledger()
+                    .get_pr(project.id, t.number)?
+                    .map(|p| p.url),
+            };
+            urls.extend(url.map(|u| (t.number, u)));
+        }
         let reviews = fetch_mr_reviews(
             &self.gitlab_cli(conns),
             token,
             &project_path(project, gl),
             &targets,
-            prs,
+            &urls,
         );
         if !reviews.is_empty() {
             self.handle
@@ -1621,9 +1633,13 @@ fn fetch_mrs(
 
 /// Checks do head dos MRs abertos (#134): os jobs do pipeline mais novo do
 /// SHA do MR, como os check runs do GitHub. O MR com o mesmo SHA e todos os
-/// checks concluídos não é relido; a falha num MR não derruba o ciclo (fica
-/// o que estava gravado). Os MRs que não estão em `open` perdem os checks
-/// no `apply_github`.
+/// checks concluídos com sucesso não é relido; o que falhou é relido (o job
+/// pode ser reexecutado no mesmo commit, e o GitLab não tem ETag aqui). Só
+/// vai em `updates` o que mudou desde o gravado, para não regravar nem
+/// subir ao hub o mesmo MR a cada ciclo (pipeline rodando ou MR sem
+/// pipeline). A falha num MR não derruba o ciclo (fica o que estava
+/// gravado). Os MRs que não estão em `open` perdem os checks no
+/// `apply_github`.
 fn fetch_mr_checks(
     cli: &Glab,
     token: &Secret,
@@ -1637,13 +1653,12 @@ fn fetch_mr_checks(
         let Some(sha) = pr.head_sha.as_deref() else {
             continue;
         };
-        if prev
-            .get(&pr.number)
-            .is_some_and(|c| c.head_sha == sha && c.completed())
-        {
+        let same_head = prev.get(&pr.number).filter(|c| c.head_sha == sha);
+        if same_head.is_some_and(|c| c.completed() && c.failed().next().is_none()) {
             continue;
         }
         match cli.mr_checks(token, path, pr.number, sha) {
+            Ok(checks) if same_head.is_some_and(|c| c.checks == checks) => {}
             Ok(checks) => out.updates.push(PrChecksFetch {
                 pr_number: pr.number,
                 head: pr.head.clone(),
@@ -1658,23 +1673,22 @@ fn fetch_mr_checks(
     out
 }
 
-/// Discussões e revisores dos MRs `targets` (#134), com o `web_url` e o SHA
-/// do MR lido no ciclo. O nível de acesso de cada autor é consultado uma vez
-/// por ciclo. A falha num MR só fica no log.
+/// Discussões e revisores dos MRs `targets` (#134), com o `web_url` de cada
+/// MR (`urls`: o do espelho, que também tem os MRs dos work items que não
+/// são mais observados). O nível de acesso de cada autor é consultado uma
+/// vez por ciclo. A falha num MR só fica no log.
 fn fetch_mr_reviews(
     cli: &Glab,
     token: &Secret,
     path: &str,
     targets: &[ReviewTarget],
-    prs: &[PrRow],
+    urls: &HashMap<i64, String>,
 ) -> Vec<PrReviews> {
     let mut cache = Associations::new();
     let mut out = Vec::new();
     for t in targets {
-        let pr = prs.iter().find(|p| p.number == t.number);
-        let url = pr.map(|p| p.url.as_str()).unwrap_or_default();
-        let sha = pr.and_then(|p| p.head_sha.as_deref());
-        match cli.mr_reviews(token, path, t.number, url, sha, &mut cache) {
+        let url = urls.get(&t.number).map(String::as_str).unwrap_or_default();
+        match cli.mr_reviews(token, path, t.number, url, &mut cache) {
             Ok(r) => out.push(PrReviews {
                 number: t.number,
                 pr_updated_at: t.updated_at,
@@ -3212,7 +3226,55 @@ mod tests {
         );
         assert_eq!(g.j.sync.job_log_tail(pid, 99, 1024).unwrap(), None);
 
-        // Nada mudou e o pipeline concluiu: o ciclo não pergunta de novo.
+        // Nada mudou: as discussões não são relidas; o pipeline com job
+        // falho é (o job pode ser reexecutado no mesmo commit), mas o MR
+        // igual não volta ao outbox.
+        // A situação do sync (`tracker_status`) muda a cada ciclo; o MR não.
+        let mr_mirrors = || -> Vec<_> {
+            l().outbox_pending(1000)
+                .unwrap()
+                .into_iter()
+                .filter(|e| matches!(e.change, SyncChange::PrMirror(_)))
+                .collect()
+        };
+        let pending = mr_mirrors();
+        g.glab.clear_calls();
+        assert!(g.j.sync.sync_all().unwrap()[0].ok);
+        let calls = g.glab.calls();
+        assert!(calls.iter().any(|c| c.contains("/pipelines")), "{calls:?}");
+        assert!(
+            calls.iter().all(|c| !c.contains("/discussions")),
+            "{calls:?}"
+        );
+        assert_eq!(mr_mirrors(), pending);
+
+        // O job falho reexecutado passa: o check novo entra no espelho.
+        g.glab.set_jobs(
+            300,
+            &[
+                api_job(HOST, PATH, 31, "build", "success"),
+                api_job(HOST, PATH, 33, "test", "success"),
+            ],
+        );
+        assert!(g.j.sync.sync_all().unwrap()[0].ok);
+        let checks = l().pr_checks_for_work_item(wi).unwrap();
+        assert!(checks[0]
+            .checks
+            .iter()
+            .all(|c| c.conclusion.as_deref() == Some("success")));
+        let out = l().outbox_pending(1000).unwrap();
+        let m = out
+            .iter()
+            .rev()
+            .find_map(|e| match &e.change {
+                SyncChange::PrMirror(m) => Some(m),
+                _ => None,
+            })
+            .unwrap();
+        let mirrored = m.feedback.as_ref().unwrap().checks.as_ref().unwrap();
+        assert!(mirrored.checks.iter().any(|c| c.job_id == Some(33)));
+
+        // Tudo verde: o ciclo não pergunta de novo.
         g.glab.clear_calls();
         assert!(g.j.sync.sync_all().unwrap()[0].ok);
         let calls = g.glab.calls();
