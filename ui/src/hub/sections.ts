@@ -20,6 +20,8 @@ export type HubSection =
    */
   | "projects"
   | "envs"
+  /** A máquina do `cthubd` (#382): SO, CPU, memória e discos. */
+  | "resources"
   /** Conexões com GitHub, GitLab e Jira (#238): cadastro, teste e remoção (desktop). */
   | "connections"
   | "secrets"
@@ -43,6 +45,7 @@ export const HUB_SECTION_LABEL: Record<HubSection, string> = {
   projects: "Projetos e atribuições",
   connections: "Conexões",
   envs: "Ambientes",
+  resources: "Recursos",
   secrets: "Secrets e variáveis",
   recovery: "Chave de recuperação",
   "web-sessions": "Sessões web",
@@ -61,6 +64,7 @@ const KEYWORDS: Record<HubSection, string> = {
   projects: "cadastro atribuições repositórios projetos índice",
   connections: "conexões github gitlab jira token credencial teste conta gh login",
   envs: "ambientes envio pendências limpezas",
+  resources: "recursos máquina cthubd disco espaço memória ram cpu load uptime sistema",
   secrets: "variáveis env tokens chaves",
   recovery: "chave recuperação secrets verificar",
   "web-sessions": "navegador celular pwa cookie revogar sair acesso",
@@ -77,7 +81,7 @@ export interface HubGroup {
 
 /** Grupos do painel lateral, na ordem. */
 export const HUB_GROUPS: HubGroup[] = [
-  { label: "Operação", sections: ["overview", "proposals", "health", "quarantine"] },
+  { label: "Operação", sections: ["overview", "proposals", "health", "resources", "quarantine"] },
   // Projetos e atribuições saiu daqui na #18: cada projeto se configura na
   // aba Configurações dele, e o cadastro e a ordem ficam no índice de Projetos.
   { label: "Cadastro", sections: ["connections", "envs"] },

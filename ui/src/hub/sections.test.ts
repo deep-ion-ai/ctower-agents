@@ -15,7 +15,9 @@ test("grupos e seções: todas aparecem uma vez, na ordem do painel", () => {
   // Backup e snapshots ficam em Manutenção (#338): o Hub não tem mais o grupo.
   expect(HUB_GROUPS.map((g) => g.label)).toEqual(["Operação", "Cadastro", "Segurança", "Acesso", "Piloto automático", "Épicos"]);
   expect(new Set(HUB_SECTIONS).size).toBe(HUB_SECTIONS.length);
-  expect(HUB_SECTIONS).toHaveLength(13);
+  expect(HUB_SECTIONS).toHaveLength(14);
+  // A máquina do hub (#382) fica na Operação, depois da Saúde.
+  expect(HUB_GROUPS.find((g) => g.label === "Operação")?.sections).toEqual(["overview", "proposals", "health", "resources", "quarantine"]);
   // O token do GitHub do hub vem da conexão `github`, em Conexões (#263).
   expect(HUB_GROUPS.find((g) => g.label === "Segurança")?.sections).toEqual(["secrets", "recovery"]);
   // O painel (#185) fica ao lado do Orçamento, no grupo do piloto automático.

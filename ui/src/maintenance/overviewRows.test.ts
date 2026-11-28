@@ -1,7 +1,14 @@
 import { FakeDaemonApi } from "../api/fake";
 import type { EnvInfo } from "../protocol/gen";
-import { hubEnv } from "../test/fixtures";
-import { maintenancePendingCount, maintenanceRows, type MaintenanceInput } from "./overviewRows";
+import { envResources, hubEnv, hubMachine } from "../test/fixtures";
+import {
+  maintenancePendingCount,
+  maintenanceRows,
+  resourceRows,
+  volumeFor,
+  worstTone,
+  type MaintenanceInput,
+} from "./overviewRows";
 
 const WSL = FakeDaemonApi.wslEnv();
 const MAC = { ...FakeDaemonApi.wslEnv("mac"), name: "mac-mini" };
@@ -59,4 +66,67 @@ test("ambientes que só o hub conhece vão no fim, sem ambiente da UI", () => {
     ["hub:d-note", "notebook", undefined, true],
   ]);
   expect(maintenancePendingCount(rows, null)).toBe(2);
+});
+
+// Recursos (#382).
+const GB = 1024 ** 3;
+const snapshot = (reported_at: number) => ({ machine: envResources().machine, ct_usage: null, collected_at: 1, reported_at });
+
+test("recursos com o hub: cada ambiente pelo retrato do hub, sem o retrato '—' com o motivo, e o hub no fim", () => {
+  const rows = resourceRows({
+    rows: maintenanceRows(
+      input({
+        hubEnvs: [
+          hubEnv({ env_id: "d-wsl", resources: snapshot(1000) }),
+          // O hub conhece o mac, mas ele nunca mandou o retrato (versão anterior).
+          hubEnv({ env_id: "d-mac" }),
+          hubEnv({ env_id: "d-note", name: "notebook", resources: snapshot(2000) }),
+        ],
+      }),
+    ),
+    hubConnected: true,
+    hub: { machine: hubMachine(), at: 3000 },
+  });
+  expect(rows.map((r) => [r.key, r.kind, r.uiEnv, r.disk?.mount, r.at, r.missing, r.diskTone, r.memoryTone])).toEqual([
+    // /home com 3 GB livres de 100: crítico.
+    ["wsl", "env", "wsl", "/home", 1000, undefined, "critico", "ok"],
+    ["mac", "env", "mac", undefined, undefined, "outdated", "ok", "ok"],
+    ["hub:d-note", "env", undefined, "/home", 2000, undefined, "critico", "ok"],
+    // Hub: o volume do hub.db (papel data) e a memória em 92% (aviso).
+    ["hub", "hub", undefined, "/srv", 3000, undefined, "ok", "aviso"],
+  ]);
+});
+
+test("recursos com o hub: ambiente que o hub não conhece e hub ainda sem leitura", () => {
+  const rows = resourceRows({ rows: maintenanceRows(input({ hubEnvs: [] })), hubConnected: true });
+  expect(rows.map((r) => [r.key, r.missing])).toEqual([
+    ["wsl", "no-hub-data"],
+    ["mac", "no-hub-data"],
+    ["hub", "loading"],
+  ]);
+});
+
+test("recursos sem hub: só os ambientes conectados direto, pelo env.resources, sem a linha do hub", () => {
+  const rows = resourceRows({
+    rows: maintenanceRows(input({ status: { wsl: on("wsl"), mac: on("mac", false) }, hubEnvs: [] })),
+    hubConnected: false,
+    hub: { machine: hubMachine(), at: 1 },
+    direct: { wsl: { machine: envResources().machine, at: 500 }, mac: { machine: envResources().machine, at: 500 } },
+  });
+  expect(rows.map((r) => [r.key, r.at, r.disk?.mount])).toEqual([["wsl", 500, "/home"]]);
+  // Sem leitura ainda: "—" lendo.
+  const empty = resourceRows({ rows: maintenanceRows(input({ hubEnvs: [] })), hubConnected: false });
+  expect(empty.map((r) => [r.key, r.missing])).toEqual([
+    ["wsl", "loading"],
+    ["mac", "loading"],
+  ]);
+});
+
+test("volume da coluna: o do papel, senão a raiz; o pior tom da linha", () => {
+  const m = hubMachine({ volumes: [{ mount: "/", total: 10 * GB, free: 9 * GB, roles: ["root"] }] });
+  expect(volumeFor(m, "worktrees")?.mount).toBe("/");
+  expect(volumeFor(hubMachine({ volumes: [] }), "data")).toBeUndefined();
+  expect(worstTone("ok", "aviso")).toBe("aviso");
+  expect(worstTone("critico", "aviso")).toBe("critico");
+  expect(worstTone("ok", "ok")).toBe("ok");
 });

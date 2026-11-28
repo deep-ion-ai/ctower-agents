@@ -13,6 +13,7 @@ import { Icon } from "../shell/icons";
 import { plural } from "../shell/summary";
 import { shortcutLabel } from "../shell/layout";
 import { HubEnvs } from "./HubEnvs";
+import { HubResources } from "./HubResources";
 import { HubConnections } from "./ConnectionsPanel";
 import { HealthPanel, useHubHealth } from "./HubHealth";
 import { ProposalsPanel, useHubProposals } from "./HubProposals";
@@ -196,6 +197,8 @@ function Section({
       return <ProposalsPanel now={now} data={proposals} />;
     case "health":
       return <HealthPanel health={health} error={healthError} />;
+    case "resources":
+      return <HubResources />;
     case "quarantine":
       return <Quarantine now={now} onRegister={onRegister} />;
     case "projects":
