@@ -6136,7 +6136,7 @@ mod tests {
             ap.issue_view
         );
         let ov = hub
-            .agent_overview(&HealthThresholds::default(), 0, now_ms())
+            .agent_overview(&HealthThresholds::default(), 0, None, now_ms())
             .unwrap();
         let s = ov.projects.iter().find(|p| p.repo == "app").unwrap();
         assert_eq!(s.tracker, ct_core::TrackerKind::Jira);

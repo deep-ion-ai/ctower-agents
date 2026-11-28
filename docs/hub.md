@@ -120,9 +120,15 @@ p0_idle_hours = 24                   # P0 sem andamento; crítico em p0_idle_cri
 untriaged_info = 10                  # issues abertas sem prioridade no projeto (informativo)
 env_silent_hours = 1                 # ambiente com pendências sem enviar; crítico em env_silent_critical_hours (24)
 tracker_sync_minutes = 15            # projeto Jira sem sync do ambiente de sync; crítico em tracker_sync_critical_hours (24)
+disk_free_pct = 15                   # volume com menos que isso livre (%) ou que disk_free_gb (20 GB): disco baixo; o que disparar primeiro
+disk_free_gb = 20
+disk_free_critical_pct = 5           # crítico: menos que isso livre (%) ou que disk_free_critical_gb (5 GB)
+disk_free_critical_gb = 5
+memory_used_pct = 90                 # memória usada (% do total): memória alta; crítico em memory_used_critical_pct (97)
+memory_used_critical_pct = 97
 ```
 
-Os sinais são calculados a cada leitura, sem tabela própria (spec do gestor §5). O GitHub conta como sem sync depois de 3 × `gh_sync_interval_secs` sem sucesso ou com erro no último sync. Um projeto Jira (sincronizado pelo ambiente de sync, não pelo hub) dá `rastreador_sem_sync` quando não tem ambiente de sync, quando o último sync bem-sucedido relatado é mais velho que `tracker_sync_minutes` ou quando o último ciclo terminou com erro; o detalhe cita o ambiente e o erro.
+Os sinais são calculados a cada leitura, sem tabela própria (spec do gestor §5). O GitHub conta como sem sync depois de 3 × `gh_sync_interval_secs` sem sucesso ou com erro no último sync. Um projeto Jira (sincronizado pelo ambiente de sync, não pelo hub) dá `rastreador_sem_sync` quando não tem ambiente de sync, quando o último sync bem-sucedido relatado é mais velho que `tracker_sync_minutes` ou quando o último ciclo terminou com erro; o detalhe cita o ambiente e o erro. `disco_baixo` (um por volume, com os papéis que ele atende e quanto está livre) e `memoria_alta` vêm do último retrato dos recursos de cada ambiente e da máquina do próprio hub, lida a cada consulta (GB = 1024³ bytes); um retrato recebido há mais de `env_silent_hours` não gera sinal, porque o `ambiente_mudo` já cobre o ambiente que parou de enviar.
 
 **Requisitos do hub:** Rust (rustup) para compilar e **Node ≥ 20 com npm** para o bundle da UI web que o `cthubd` embute (`npm ci` e `npm run build:web` em `ui/`, que geram `ui/dist-web`). O `provision.sh --hub` instala o Node se faltar (NodeSource no Linux, `brew install node` no macOS) e, com `--skip-packages`, recusa seguir sem ele, antes de instalar qualquer coisa. Um `cargo build` sem `ui/dist-web` (desenvolvimento, `ci.yml`) embute uma página de aviso no lugar da UI; com `CTHUB_WEB_REQUIRED=1` (o `provision.sh`, o `cthubd update` e a release) a falta do bundle faz o build falhar.
 

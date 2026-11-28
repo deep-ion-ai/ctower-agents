@@ -22,6 +22,8 @@ export const KIND_TEXT: Record<HealthKind, string> = {
   ambiente_mudo: "ambiente sem enviar",
   github_sem_sync: "GitHub sem sync",
   rastreador_sem_sync: "Jira sem sync",
+  disco_baixo: "disco baixo",
+  memoria_alta: "memória alta",
 };
 
 export const SEVERITY_TEXT = { critico: "crítico", aviso: "aviso", info: "info" } as const;

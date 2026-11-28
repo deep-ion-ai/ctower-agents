@@ -31,6 +31,13 @@ impl HubResources {
     }
 }
 
+/// Lê a máquina do hub num `spawn_blocking` (fora do lock do `hub.db`);
+/// `None` sem coletor (testes).
+pub async fn read(r: Option<std::sync::Arc<HubResources>>) -> Option<MachineResources> {
+    let r = r?;
+    tokio::task::spawn_blocking(move || r.collect()).await.ok()
+}
+
 /// Os papéis dos volumes do hub; a raiz entra pelo coletor.
 fn roles(config: PathBuf, data: PathBuf, docs: Option<PathBuf>) -> Vec<(VolumeRole, PathBuf)> {
     let mut roles = vec![(VolumeRole::Config, config), (VolumeRole::Data, data)];

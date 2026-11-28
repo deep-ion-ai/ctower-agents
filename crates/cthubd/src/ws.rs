@@ -905,6 +905,15 @@ async fn call(st: &HubState, method: &str, p: Value, web_session: Option<&str>) 
                 .await
                 .map_err(|e| (-32603, e.to_string()))?
         }
+        // Saúde (#380): a máquina do hub é lida antes, fora do lock do
+        // `hub.db`, para os sinais `disco_baixo` e `memoria_alta` do hub.
+        "hub.health.get" => {
+            let machine = crate::resources::read(st.resources.clone()).await;
+            let st = st.clone();
+            tokio::task::spawn_blocking(move || health_call(&st, &p, machine))
+                .await
+                .map_err(|e| (-32603, e.to_string()))?
+        }
         m if m.starts_with("hub.backup.") => {
             // Rede e store de secrets: fora do `hub_call`, que segura o hub.
             let (st, method) = (st.clone(), method.to_string());
@@ -920,6 +929,33 @@ async fn call(st: &HubState, method: &str, p: Value, web_session: Option<&str>) 
         }
         _ => Err((-32601, format!("método desconhecido: {method}"))),
     }
+}
+
+/// `hub.health.get`, com a máquina do hub já lida (`machine`).
+fn health_call(
+    st: &HubState,
+    p: &Value,
+    machine: Option<ct_resources::MachineResources>,
+) -> RpcResult {
+    let project = match (opt_str(p, "owner"), opt_str(p, "repo")) {
+        (Some(o), Some(r)) => Some((o, r)),
+        (None, None) => None,
+        _ => return Err(invalid("owner e repo vão juntos")),
+    };
+    let min_severity = opt_str(p, "min_severity")
+        .map(|s| s.parse::<ct_hub_store::Severity>())
+        .transpose()
+        .map_err(invalid)?
+        .unwrap_or(ct_hub_store::Severity::Info);
+    let f = ct_hub_store::HealthFilter {
+        project,
+        min_severity,
+        hub_machine: machine,
+    };
+    let h = st.hub.lock();
+    Ok(json!(h
+        .health(&st.health, st.gh_sync_interval_secs, &f, ct_core::now_ms())
+        .map_err(|e| (-32000, e.to_string()))?))
 }
 
 /// `hub.update.get|check|start|rollback` (#421): o atualizador roda fora
@@ -1293,25 +1329,6 @@ fn hub_call_locked(st: &HubState, method: &str, p: &Value) -> RpcResult {
                 });
             let f = RankingFilter { project, priority };
             Ok(json!(h.ranking(&f, limit).map_err(e)?))
-        }
-        "hub.health.get" => {
-            let project = match (opt_str(p, "owner"), opt_str(p, "repo")) {
-                (Some(o), Some(r)) => Some((o, r)),
-                (None, None) => None,
-                _ => return Err(invalid("owner e repo vão juntos")),
-            };
-            let min_severity = opt_str(p, "min_severity")
-                .map(|s| s.parse::<ct_hub_store::Severity>())
-                .transpose()
-                .map_err(invalid)?
-                .unwrap_or(ct_hub_store::Severity::Info);
-            let f = ct_hub_store::HealthFilter {
-                project,
-                min_severity,
-            };
-            Ok(json!(h
-                .health(&st.health, st.gh_sync_interval_secs, &f, ct_core::now_ms())
-                .map_err(e)?))
         }
         "hub.proposals.list" => {
             let state = crate::agent::proposal_state(p.get("state").and_then(Value::as_str))
@@ -2829,6 +2846,28 @@ pub(crate) mod tests {
                 .filter_map(|r| r.as_str())
                 .collect();
             assert!(papeis.contains(&"root"), "{v}");
+        }
+
+        // #380: o `hub.health.get` lê a máquina do hub e dá `memoria_alta`
+        // sem ambiente (o hub) quando a usada passa do limiar (0% aqui).
+        st.health = Arc::new(ct_hub_store::HealthThresholds {
+            memory_used_pct: 0,
+            memory_used_critical_pct: 101,
+            ..Default::default()
+        });
+        for v in [
+            tests_call(&st, "hub.health.get").await,
+            tests_call_web(&st, "hub.health.get").await,
+        ] {
+            let s: Vec<&Value> = v["signals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| s["kind"] == "memoria_alta")
+                .collect();
+            assert_eq!(s.len(), 1, "{v}");
+            assert_eq!(s[0]["severity"], "aviso");
+            assert!(s[0]["env"].is_null(), "{v}");
         }
     }
 
