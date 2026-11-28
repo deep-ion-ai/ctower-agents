@@ -2328,6 +2328,8 @@ mod export {
         ct_hub_store::HubRulesProposal::export_all_to(&dir).unwrap();
         ct_hub_store::HubRulesProposals::export_all_to(&dir).unwrap();
         crate::update::HubUpdateStatus::export_all_to(&dir).unwrap();
+        // Recursos da máquina (#377).
+        ct_resources::MachineResources::export_all_to(&dir).unwrap();
         // Rastreador e forja (#347): os tipos soltos, além dos de `HubProject`.
         ct_core::TrackerKind::export_all_to(&dir).unwrap();
         ct_core::ForgeKind::export_all_to(&dir).unwrap();

@@ -9,6 +9,8 @@ ct-core.workspace = true
 ct-gh.workspace = true
 ct-git.workspace = true
 ct-proc.workspace = true
+# Recursos da máquina (#376).
+ct-resources.workspace = true
 ct-http.workspace = true
 ct-ledger.workspace = true
 ct-secrets.workspace = true
@@ -33,7 +35,7 @@ ts-rs = { workspace = true, optional = true }
 
 [features]
 # Exporta os tipos do protocolo para ui/src/protocol/gen (teste export_ts).
-ts = ["dep:ts-rs", "ct-core/ts", "ct-gh/ts", "ct-ledger/ts", "ct-sessions/ts", "ct-sync/ts", "ct-cleanup/ts", "ct-update/ts"]
+ts = ["dep:ts-rs", "ct-core/ts", "ct-gh/ts", "ct-ledger/ts", "ct-sessions/ts", "ct-sync/ts", "ct-cleanup/ts", "ct-update/ts", "ct-resources/ts"]
 
 [dev-dependencies]
 ct-hub-store.workspace = true
