@@ -7,9 +7,11 @@
 //! diferença entre duas amostras.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "collect")]
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "collect")]
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, ThreadKind};
 
 /// Um processo numa amostra.
@@ -111,6 +113,7 @@ impl ProcessTable {
 /// o compartilha o põe atrás de um `Mutex`, e [`sample`](Self::sample) lê o
 /// `/proc` inteiro (no Linux); num runtime assíncrono, chame-o em
 /// `spawn_blocking`.
+#[cfg(feature = "collect")]
 pub struct ProcessSampler {
     /// `None` se o `sysinfo` não tem suporte à plataforma.
     system: Option<System>,
@@ -120,12 +123,14 @@ pub struct ProcessSampler {
     last: ProcessTable,
 }
 
+#[cfg(feature = "collect")]
 impl Default for ProcessSampler {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "collect")]
 impl ProcessSampler {
     /// Já tira a primeira amostra: a CPU vale a partir da primeira chamada
     /// feita depois do intervalo mínimo.
@@ -180,6 +185,7 @@ impl ProcessSampler {
     }
 }
 
+#[cfg(feature = "collect")]
 fn refresh(system: &mut System) {
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
@@ -265,6 +271,7 @@ mod tests {
         assert_eq!(t.tree(10).unwrap().cpu_pct, Some(2.5));
     }
 
+    #[cfg(feature = "collect")]
     #[test]
     fn amostrador_ve_o_proprio_processo_e_os_filhos() {
         let mut child = std::process::Command::new("sleep")

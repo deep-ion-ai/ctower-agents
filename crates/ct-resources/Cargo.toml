@@ -7,10 +7,15 @@ license.workspace = true
 [dependencies]
 serde.workspace = true
 # Só CPU, memória e discos: sem rayon (multithread), rede, GPU, sensores e usuários.
-sysinfo = { workspace = true }
+sysinfo = { workspace = true, optional = true }
 ts-rs = { workspace = true, optional = true }
 
 [features]
+# Coleta pelo SO (sysinfo): `ResourceCollector` e `ProcessSampler`. Sem ela,
+# só os tipos e as funções puras, para quem só transporta o retrato (ct-http,
+# ct-hub-store e, por eles, o app desktop).
+default = ["collect"]
+collect = ["dep:sysinfo"]
 # Tipos TypeScript para a UI (ts-rs).
 ts = ["dep:ts-rs"]
 

@@ -18,13 +18,17 @@
 pub mod processes;
 pub mod usage;
 
-pub use processes::{ProcSample, ProcessSampler, ProcessTable, TreeUsage};
+#[cfg(feature = "collect")]
+pub use processes::ProcessSampler;
+pub use processes::{ProcSample, ProcessTable, TreeUsage};
 pub use usage::{CtUsage, UsagePaths};
 
 use std::path::{Path, PathBuf};
+#[cfg(feature = "collect")]
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "collect")]
 use sysinfo::{DiskRefreshKind, Disks, System, MINIMUM_CPU_UPDATE_INTERVAL};
 
 /// Retrato dos recursos da máquina.
@@ -49,6 +53,21 @@ pub struct MachineResources {
     /// A máquina vista é virtual (a VM do WSL): a memória e os discos são os
     /// da VM, não os do host. `None` = máquina sem essa ressalva.
     pub virtualized: Option<Virtualization>,
+}
+
+/// Retrato compacto que o ambiente envia ao hub (#379): a máquina e o uso
+/// do disco pelo Control Tower, sem os processos das sessões. O hub guarda o
+/// último por ambiente.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ResourcesSnapshot {
+    pub machine: MachineResources,
+    /// Última medição do disco ocupado pelo Control Tower; ausente antes da
+    /// primeira (ou com a medição desligada).
+    pub ct_usage: Option<CtUsage>,
+    /// Quando o retrato foi montado (ms desde a época, relógio do
+    /// ambiente): a idade do `ct_usage` é `collected_at - measured_at`.
+    pub collected_at: i64,
 }
 
 /// Load average de 1, 5 e 15 minutos.
@@ -115,6 +134,8 @@ pub enum VolumeRole {
     Config,
     /// A pasta dos docs dos projetos.
     Docs,
+    /// A pasta de dados do hub, com o `hub.db` (#379).
+    Data,
     /// A raiz do sistema.
     Root,
 }
@@ -201,6 +222,7 @@ pub fn virtualization_from_kernel(kernel: &str) -> Option<Virtualization> {
 /// chamada. Não é `Sync` por design: quem o compartilha entre tarefas o põe
 /// atrás de um `Mutex`. [`collect`](Self::collect) faz I/O de arquivo e
 /// `statvfs` dos discos; num runtime assíncrono, chame-o em `spawn_blocking`.
+#[cfg(feature = "collect")]
 pub struct ResourceCollector {
     /// `None` se o `sysinfo` não tem suporte à plataforma: CPU e memória
     /// saem zeradas em vez de derrubar o daemon.
@@ -213,6 +235,7 @@ pub struct ResourceCollector {
     cpu_usage: Option<f32>,
 }
 
+#[cfg(feature = "collect")]
 impl ResourceCollector {
     /// Coletor dos papéis dados. A raiz do sistema entra como
     /// [`VolumeRole::Root`] se não vier em `roles`.
@@ -321,10 +344,12 @@ impl ResourceCollector {
 
 /// O intervalo mínimo entre amostras de CPU: o do `sysinfo`, com piso para
 /// a média não sair de uma janela curta demais.
+#[cfg(feature = "collect")]
 pub(crate) fn cpu_interval() -> Duration {
     MINIMUM_CPU_UPDATE_INTERVAL.max(Duration::from_millis(200))
 }
 
+#[cfg(feature = "collect")]
 fn memory_info(s: &System) -> MemoryInfo {
     MemoryInfo {
         total: s.total_memory(),
@@ -337,6 +362,7 @@ fn memory_info(s: &System) -> MemoryInfo {
     }
 }
 
+#[cfg(feature = "collect")]
 fn load_avg() -> Option<LoadAvg> {
     if !cfg!(unix) {
         return None;
@@ -348,6 +374,7 @@ fn load_avg() -> Option<LoadAvg> {
     })
 }
 
+#[cfg(feature = "collect")]
 fn root_dir() -> PathBuf {
     PathBuf::from(std::path::MAIN_SEPARATOR_STR)
 }
@@ -355,11 +382,12 @@ fn root_dir() -> PathBuf {
 /// O caminho canônico do próprio caminho ou, se ele ainda não existe (a pasta
 /// de worktrees antes da primeira sessão), do ancestral mais próximo que
 /// existe: é nele que o caminho vai ser criado.
+#[cfg(feature = "collect")]
 fn canonical_existing(path: &Path) -> Option<PathBuf> {
     path.ancestors().find_map(|p| p.canonicalize().ok())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "collect"))]
 fn same_device(path: &Path, mount: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (std::fs::metadata(path), std::fs::metadata(mount)) {
@@ -369,7 +397,7 @@ fn same_device(path: &Path, mount: &Path) -> bool {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), feature = "collect"))]
 fn same_device(_path: &Path, _mount: &Path) -> bool {
     true
 }

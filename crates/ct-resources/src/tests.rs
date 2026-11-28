@@ -221,6 +221,7 @@ fn formato_json() {
     assert_eq!(back, r);
 }
 
+#[cfg(feature = "collect")]
 #[test]
 fn caminho_inexistente_usa_o_ancestral_que_existe() {
     let dir = tempfile::tempdir().unwrap();
@@ -232,6 +233,7 @@ fn caminho_inexistente_usa_o_ancestral_que_existe() {
 }
 
 /// Leitura real da máquina que roda o teste (Linux, WSL ou macOS).
+#[cfg(feature = "collect")]
 #[test]
 fn coleta_real_preenche_a_maquina() {
     let dir = tempfile::tempdir().unwrap();
@@ -266,4 +268,31 @@ fn coleta_real_preenche_a_maquina() {
     let r = c.collect();
     let usage = r.cpu.usage_pct.expect("uso de CPU na segunda amostra");
     assert!((0.0..=100.0).contains(&usage));
+}
+
+/// O papel da pasta de dados do hub (#379) e o retrato enviado ao hub.
+#[test]
+fn papel_data_e_retrato_em_json() {
+    assert_eq!(
+        serde_json::to_value(VolumeRole::Data).unwrap(),
+        serde_json::json!("data")
+    );
+    let j = serde_json::json!({
+        "machine": {
+            "os": "", "kernel": "", "arch": "", "hostname": "", "uptime_secs": 0,
+            "load_avg": null, "cpu": {"cores": 1, "usage_pct": null},
+            "memory": {"total": 0, "used": 0, "available": 0, "swap": {"total": 0, "used": 0}},
+            "volumes": [{"mount": "/", "total": 1, "free": 1, "roles": ["data", "root"]}],
+            "virtualized": null
+        },
+        "ct_usage": null,
+        "collected_at": 7
+    });
+    let r: ResourcesSnapshot = serde_json::from_value(j.clone()).unwrap();
+    assert_eq!(r.collected_at, 7);
+    assert_eq!(
+        r.machine.volumes[0].roles,
+        vec![VolumeRole::Data, VolumeRole::Root]
+    );
+    assert_eq!(serde_json::to_value(&r).unwrap(), j);
 }

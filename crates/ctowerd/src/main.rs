@@ -199,16 +199,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if cfg.retention_days == 0 {
         tracing::info!("poda dos work items inativos desligada (retention_days = 0)");
     }
+    // Recursos da máquina (#378): o disco ocupado pelo Control Tower é
+    // medido em segundo plano; a leitura (`env.resources`) não varre nada.
+    let resources = Arc::new(Resources::new(sessions.clone()));
+    if cfg.resources.report_interval_minutes == 0 {
+        tracing::info!(
+            "retrato dos recursos para o hub desligado (resources.report_interval_minutes = 0)"
+        );
+    }
     let hub_sender = target.map(|t| {
-        Arc::new(
-            HubSender::new(sessions.clone(), t, HUB_TIMEOUT)
-                .with_config(config)
-                .with_retention_days(cfg.retention_days)
-                .with_plan({
-                    let s = sessions.clone();
-                    Arc::new(move || ct_server::plan::report(&s, ct_core::now_ms()))
-                }),
-        )
+        let mut sender = HubSender::new(sessions.clone(), t, HUB_TIMEOUT)
+            .with_config(config)
+            .with_retention_days(cfg.retention_days)
+            .with_plan({
+                let s = sessions.clone();
+                Arc::new(move || ct_server::plan::report(&s, ct_core::now_ms()))
+            });
+        // Retrato dos recursos no hub (#379), num intervalo próprio.
+        if cfg.resources.report_interval_minutes > 0 {
+            sender = sender.with_resources(
+                Arc::clone(&resources) as Arc<dyn ct_server::hub_sync::ResourcesSource>,
+                Duration::from_secs(cfg.resources.report_interval_minutes.saturating_mul(60)),
+            );
+        }
+        Arc::new(sender)
     });
     if let Some(s) = &hub_sender {
         // Pull antes do envio: o relato da aplicação já vai no primeiro lote.
@@ -280,9 +294,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Recursos da máquina (#378): o disco ocupado pelo Control Tower é
-    // medido em segundo plano; a leitura (`env.resources`) não varre nada.
-    let resources = Arc::new(Resources::new(sessions.clone()));
     if cfg.resources.usage_interval_minutes > 0 {
         spawn_resources_usage(
             Arc::clone(&resources),

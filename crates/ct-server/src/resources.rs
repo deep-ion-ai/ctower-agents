@@ -13,7 +13,8 @@
 //!   daemon sai sem números.
 
 use ct_resources::{
-    CtUsage, MachineResources, ProcessSampler, ResourceCollector, TreeUsage, UsagePaths, VolumeRole,
+    CtUsage, MachineResources, ProcessSampler, ResourceCollector, ResourcesSnapshot, TreeUsage,
+    UsagePaths, VolumeRole,
 };
 use ct_sessions::{Sessions, SessionsError};
 use serde::Serialize;
@@ -93,13 +94,26 @@ impl Resources {
         *self.usage.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Lê a máquina e os processos agora, sem varrer o disco. Bloqueante.
-    pub fn read(&self) -> Result<EnvResources, SessionsError> {
-        let machine = self
-            .machine
+    /// O retrato compacto para o hub (#379): a máquina agora e o último uso
+    /// medido, sem os processos. Bloqueante (`statvfs` dos volumes).
+    pub fn snapshot(&self) -> ResourcesSnapshot {
+        ResourcesSnapshot {
+            machine: self.collect_machine(),
+            ct_usage: self.usage(),
+            collected_at: ct_core::now_ms(),
+        }
+    }
+
+    fn collect_machine(&self) -> MachineResources {
+        self.machine
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .collect();
+            .collect()
+    }
+
+    /// Lê a máquina e os processos agora, sem varrer o disco. Bloqueante.
+    pub fn read(&self) -> Result<EnvResources, SessionsError> {
+        let machine = self.collect_machine();
         let sessions = self.session_rows()?;
         Ok(EnvResources {
             machine,

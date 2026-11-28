@@ -9,6 +9,8 @@ license.workspace = true
 [dependencies]
 ct-core.workspace = true
 ct-ledger.workspace = true
+# Só os tipos do retrato dos recursos (#379), sem a coleta (sysinfo).
+ct-resources.workspace = true
 axum.workspace = true
 tokio.workspace = true
 serde.workspace = true
