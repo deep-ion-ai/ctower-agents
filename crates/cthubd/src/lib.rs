@@ -125,7 +125,11 @@ use tokio::sync::broadcast;
 /// dos checks e execuções de épico ativas com o progresso e o motivo de
 /// parada, de todos os projetos; também na web) e o push
 /// `hub.control_room.changed` (`ControlRoomChanged`).
-pub const PROTOCOL_VERSION: &str = "1.29";
+/// 1.30 (#131): `checks` (os do head dos PRs abertos) em
+/// `hub.workitem.pr_feedback` (`HubPrFeedback`), que passa a valer também
+/// na web, e `hub.workitem.check_log` (fim do log de um job do Actions,
+/// lido na hora, também na web).
+pub const PROTOCOL_VERSION: &str = "1.30";
 
 /// Push `hub.control_room.changed` (#354): os PRs/MRs abertos, os checks
 /// ou uma execução de épico mudaram; a UI relê `hub.control_room.projects`.
