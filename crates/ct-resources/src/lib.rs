@@ -10,6 +10,16 @@
 //!
 //! A resolução dos papéis dos volumes ([`resolve_volumes`]) é pura e recebe
 //! os pontos de montagem prontos; o coletor só junta o I/O em volta dela.
+//!
+//! Também aqui (#378): a soma da árvore de processos de uma sessão
+//! ([`processes`]) e a medição do disco ocupado pelo Control Tower
+//! ([`usage`]).
+
+pub mod processes;
+pub mod usage;
+
+pub use processes::{ProcSample, ProcessSampler, ProcessTable, TreeUsage};
+pub use usage::{CtUsage, UsagePaths};
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -311,7 +321,7 @@ impl ResourceCollector {
 
 /// O intervalo mínimo entre amostras de CPU: o do `sysinfo`, com piso para
 /// a média não sair de uma janela curta demais.
-fn cpu_interval() -> Duration {
+pub(crate) fn cpu_interval() -> Duration {
     MINIMUM_CPU_UPDATE_INTERVAL.max(Duration::from_millis(200))
 }
 

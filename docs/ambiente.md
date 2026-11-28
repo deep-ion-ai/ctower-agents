@@ -60,6 +60,10 @@ end_idle_sessions_hours = 0         # encerra a sessão ociosa de issue concluí
 remove_agent_transcripts = true     # apaga os transcripts do Claude Code do worktree que saiu (com backup)
 target_idle_days = 14               # apaga só o target/ de worktree que fica, inativo há N dias; 0 desliga
 
+# Recursos da máquina (veja "Recursos da máquina" abaixo).
+[resources]
+usage_interval_minutes = 10         # medição do disco ocupado pelo Control Tower (também no boot); 0 desliga
+
 # Log em arquivo, que a tela Logs da UI lê (veja "Logs" abaixo).
 [logs]
 dir = ""                            # vazio = ~/.local/state/ctower/logs (~/Library/Logs/ctower no macOS)
@@ -177,6 +181,14 @@ Regra do reset: com `agora >= resets_at`, a janela já renovou; o percentual ant
 ## Diagnóstico
 
 Diagnóstico: `ctower status`; reiniciar com sessões vivas exige `ctower restart --force`.
+
+### Recursos da máquina
+
+`env.resources` (protocolo 2.30, atrás da capacidade `resources` do `env.info`; também pelo canal do hub, `hub.env.call`) devolve o estado físico do ambiente (épico #376), no tipo `EnvResources`:
+
+- `machine`: SO, kernel, arquitetura, hostname, uptime, load average, CPU (núcleos e uso em %), memória, swap e os volumes que o Control Tower usa (`MachineResources`). Cada volume traz os papéis (`worktrees`, `config`, `docs`, `root`), sem repetir o ponto de montagem. No WSL, `virtualized: "wsl"`: memória e discos são os da VM. Lido a cada chamada.
+- `ct_usage`: o disco ocupado pelo Control Tower, em bytes, por categorias que somam o total: `worktrees` (tudo sob `worktrees_root`, sem os `target/`), `target` (o `target/` na raiz de cada worktree) e `transcripts` (os backups em `<data>/transcripts` e as pastas de transcript do Claude Code das worktrees e do gestor). Conta o tamanho alocado no disco, como o `du`, sem seguir links. Medir varre as pastas, então o `ctowerd` mede em segundo plano logo depois do boot e a cada `[resources].usage_interval_minutes`; a chamada só devolve a última medição, com `measured_at` e `duration_ms`. Antes da primeira medição, ou com o intervalo em `0`, vem `null`. A idade é `collected_at - measured_at` (os dois no relógio do ambiente).
+- `sessions`: uma linha por sessão viva, com o id, o projeto, a issue (`issue`, a chave no rastreador), o agente e o estado, e a soma da árvore de processos a partir do PID da PTY (o agente e tudo o que ele abriu): `processes`, `cpu_pct` (em % de um núcleo, passa de 100 com mais de um núcleo ocupado; `null` até a segunda amostra) e `memory` (soma do RSS; páginas compartilhadas contam em cada processo). Sessão sem PTY neste `ctowerd` sai com `pid` e `usage` nulos.
 
 ## Logs
 

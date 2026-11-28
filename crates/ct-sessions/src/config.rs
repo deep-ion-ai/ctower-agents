@@ -108,6 +108,9 @@ pub struct DaemonConfig {
     /// Limpeza do ambiente após a conclusão do work item (`[cleanup]`,
     /// issue #287).
     pub cleanup: CleanupConfig,
+    /// Recursos da máquina (`[resources]`, #378): a medição do disco
+    /// ocupado pelo Control Tower.
+    pub resources: ResourcesConfig,
     /// Log em arquivo, que a tela Logs da UI lê (`[logs]`, #65).
     pub logs: ct_core::LogsConfig,
     /// Legado (#143): comandos de credencial do Jira e do GitLab só deste
@@ -167,6 +170,24 @@ impl Default for CleanupConfig {
     }
 }
 
+/// `[resources]` do `config.toml` (#378).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResourcesConfig {
+    /// Intervalo da medição do disco ocupado pelo Control Tower (worktrees,
+    /// `target/` e transcripts) em minutos; a primeira roda logo depois do
+    /// boot. `0` desliga: o `env.resources` sai sem `ct_usage`.
+    pub usage_interval_minutes: u64,
+}
+
+impl Default for ResourcesConfig {
+    fn default() -> Self {
+        ResourcesConfig {
+            usage_interval_minutes: 10,
+        }
+    }
+}
+
 impl Default for DaemonConfig {
     fn default() -> Self {
         DaemonConfig {
@@ -201,6 +222,7 @@ impl Default for DaemonConfig {
             update_ref: "main".into(),
             update_check_interval_hours: 6,
             cleanup: CleanupConfig::default(),
+            resources: ResourcesConfig::default(),
             logs: Default::default(),
             credentials: Default::default(),
             connections: Default::default(),
@@ -502,6 +524,20 @@ mod tests {
             ("develop", "/srv/ct")
         );
         assert_eq!(c.update_check_interval_hours, 0);
+    }
+
+    #[test]
+    fn secao_de_recursos() {
+        let d = tempfile::tempdir().unwrap();
+        let c = DaemonConfig::load(&dirs(d.path())).unwrap();
+        assert_eq!(c.resources.usage_interval_minutes, 10);
+        std::fs::write(
+            d.path().join("config.toml"),
+            "port = 1\n[resources]\nusage_interval_minutes = 0\n",
+        )
+        .unwrap();
+        let c = DaemonConfig::load(&dirs(d.path())).unwrap();
+        assert_eq!(c.resources.usage_interval_minutes, 0);
     }
 
     #[test]
