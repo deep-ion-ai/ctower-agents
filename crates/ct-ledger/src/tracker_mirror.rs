@@ -1,15 +1,17 @@
 //! Espelho do rastreador enviado ao hub pelo ambiente de sync de um projeto
 //! Jira (spec do Jira e GitLab §5.3, issues #349 e #350): `issue_mirror`
-//! com as issues que mudaram, `pr_mirror` com os MRs que mudaram e
+//! com as issues que mudaram, `pr_mirror` com os MRs que mudaram (com os
+//! checks do head e o review do MR, #134, que também o põem de novo no
+//! outbox quando mudam) e
 //! `tracker_status` ao fim de cada ciclo. Nada entra no
 //! outbox sem `sync_role = 1`: os outros ambientes atribuídos sincronizam
 //! só para uso local.
 
 use crate::{
-    IssueMirrorChange, IssueRow, Ledger, MirrorPr, PrMirrorChange, PrRow, Result, SyncChange,
-    TrackerStatusChange,
+    IssueMirrorChange, IssueRow, Ledger, MirrorFeedback, MirrorPr, PrMirrorChange, PrRow, Result,
+    SyncChange, TrackerStatusChange,
 };
-use ct_core::{now_ms, TrackerKind, TrackerReadiness};
+use ct_core::{now_ms, PrState, TrackerKind, TrackerReadiness};
 use rusqlite::OptionalExtension;
 
 impl Ledger {
@@ -82,10 +84,28 @@ impl Ledger {
         Ok(())
     }
 
+    /// Checks e review do MR no espelho deste ambiente (#134): os checks só
+    /// do MR aberto, como no `pr_checks`.
+    fn mirror_feedback(&self, project_id: i64, pr: &PrRow) -> Result<MirrorFeedback> {
+        let checks = match pr.state {
+            PrState::Open => self.gh().pr_checks(project_id, pr.number)?,
+            _ => None,
+        };
+        let f = self.gh().feedback_of(project_id, pr.clone())?;
+        Ok(MirrorFeedback {
+            checks,
+            reviews_read_at: f.read_at_updated,
+            threads: f.threads,
+            changes_requested: f.changes_requested,
+        })
+    }
+
     /// MR do espelho sem o `work_item_id` local: o hub acha o work item pelo
-    /// número dele (`gh_number`).
+    /// número dele (`gh_number`). Vai com os checks e o review do MR
+    /// (#134).
     pub(crate) fn enqueue_pr_row(&self, owner: &str, repo: &str, pr: &PrRow) -> Result<()> {
         let wi = self.get_work_item(pr.work_item_id)?;
+        let feedback = self.mirror_feedback(wi.project_id, pr)?;
         self.enqueue(&SyncChange::PrMirror(PrMirrorChange {
             owner: owner.to_string(),
             repo: repo.to_string(),
@@ -99,7 +119,31 @@ impl Ledger {
                 updated_at: pr.updated_at,
                 head_sha: pr.head_sha.clone(),
             },
+            feedback: Some(feedback),
         }))
+    }
+
+    /// Põe de novo no outbox os MRs `numbers` do projeto, com os checks e o
+    /// review de agora (#134): o feedback mudou sem o MR mudar. Só no
+    /// ambiente de sync; quem chama abre a transação. Devolve quantos
+    /// entraram.
+    pub(crate) fn enqueue_pr_numbers(&self, project_id: i64, numbers: &[i64]) -> Result<usize> {
+        if numbers.is_empty() || !self.mirrors_tracker(project_id)? {
+            return Ok(0);
+        }
+        let (owner, repo) = self.project_slug(project_id)?;
+        let mut n = 0;
+        let mut seen = std::collections::BTreeSet::new();
+        for &number in numbers {
+            if !seen.insert(number) {
+                continue;
+            }
+            if let Some(pr) = self.gh().get_pr(project_id, number)? {
+                self.enqueue_pr_row(&owner, &repo, &pr)?;
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 
     /// Põe no outbox o espelho completo do projeto (todas as issues e todos
@@ -301,6 +345,96 @@ mod tests {
                 assert_eq!(pr_mirrors(&l).len(), 1);
             }
         }
+    }
+
+    /// #134: o `pr_mirror` leva os checks e o review do MR, e entra de novo
+    /// quando eles mudam sem o MR mudar.
+    #[test]
+    fn checks_e_review_do_mr_vao_no_pr_mirror() {
+        use crate::{
+            CheckSource, ChecksRead, PrCheck, PrChecksFetch, PrChecksSnapshot, PrReviews,
+            ReviewThread,
+        };
+        let (l, p) = ledger_with_project();
+        set_role(&l, p.id, true, true);
+        let wi = l.ensure_work_item(p.id, 5, WorkItemKind::Issue).unwrap();
+        let check = |c: &str| PrCheck {
+            name: "test".into(),
+            source: CheckSource::CheckRun,
+            conclusion: Some(c.into()),
+            url: None,
+            job_id: Some(9),
+        };
+        let checks = |c: &str| PrChecksSnapshot {
+            open: vec![12],
+            updates: vec![PrChecksFetch {
+                pr_number: 12,
+                head: "P-5".into(),
+                base: "develop".into(),
+                head_sha: "abc".into(),
+                runs: Some(ChecksRead {
+                    checks: vec![check(c)],
+                    etag: None,
+                }),
+                statuses: None,
+            }],
+        };
+        let mut s = snap(p.id, vec![]);
+        s.prs = vec![mr(12, wi.id, PrState::Open)];
+        s.pr_checks = Some(checks("failure"));
+        l.outbox_ack(i64::MAX).unwrap();
+        l.apply_github(&s).unwrap();
+        let m = pr_mirrors(&l);
+        assert_eq!(m.len(), 1);
+        let f = m[0].feedback.as_ref().unwrap();
+        assert_eq!(f.checks.as_ref().unwrap().checks, vec![check("failure")]);
+        assert_eq!(f.reviews_read_at, None);
+
+        // Só os checks mudaram: o MR entra de novo, com os checks novos.
+        l.outbox_ack(i64::MAX).unwrap();
+        s.pr_checks = Some(checks("success"));
+        assert_eq!(l.apply_github(&s).unwrap().mirrored_prs, 0);
+        let m = pr_mirrors(&l);
+        assert_eq!(m.len(), 1);
+        let c = &m[0].feedback.as_ref().unwrap().checks;
+        assert_eq!(c.as_ref().unwrap().checks, vec![check("success")]);
+
+        // As discussões lidas também levam o MR ao outbox.
+        l.outbox_ack(i64::MAX).unwrap();
+        let thread = ReviewThread {
+            id: "d1".into(),
+            path: String::new(),
+            line: None,
+            outdated: false,
+            author: "fulano".into(),
+            author_association: "MEMBER".into(),
+            external: false,
+            body: "corrigir".into(),
+            url: "u".into(),
+            replies: 0,
+            created_at: 5,
+        };
+        let r = PrReviews {
+            number: 12,
+            pr_updated_at: 1,
+            threads: vec![thread.clone()],
+            changes_requested: vec![],
+        };
+        assert_eq!(l.apply_pr_reviews(p.id, &[r]).unwrap(), 1);
+        let m = pr_mirrors(&l);
+        let f = m[0].feedback.as_ref().unwrap();
+        assert_eq!(
+            (f.reviews_read_at, f.threads.clone()),
+            (Some(1), vec![thread])
+        );
+
+        // MR fora do `open` dos checks: os checks saem e o MR sobe sem eles.
+        l.outbox_ack(i64::MAX).unwrap();
+        s.pr_checks = Some(PrChecksSnapshot::default());
+        l.apply_github(&s).unwrap();
+        let m = pr_mirrors(&l);
+        assert_eq!(m.len(), 1);
+        assert!(m[0].feedback.as_ref().unwrap().checks.is_none());
     }
 
     #[test]

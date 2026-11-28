@@ -2,7 +2,7 @@
 //! 1.124.0 (`glab mr list --help`, `glab api --help`).
 
 use ct_core::provider::{ProviderDescriptor, GITLAB};
-use ct_proc::process::{cite, describe_status, has_token, run, RunError};
+use ct_proc::process::{cite, describe_status, has_token, run, run_limited, RunError};
 use ct_proc::Secret;
 use serde_json::Value;
 use std::process::Command;
@@ -93,6 +93,17 @@ impl Glab {
     }
 
     fn run(&self, token: Option<&Secret>, args: &[&str]) -> Result<String, GitlabError> {
+        self.run_with(token, args, None)
+    }
+
+    /// [`Self::run`] com o teto do `stdout` (`max_stdout`), para o log do
+    /// job: passou dele, o glab morre e sai [`GitlabError::Failed`].
+    fn run_with(
+        &self,
+        token: Option<&Secret>,
+        args: &[&str],
+        max_stdout: Option<usize>,
+    ) -> Result<String, GitlabError> {
         let mut c = Command::new(&self.bin);
         c.args(args)
             // Fora de qualquer clone: o glab não deduz host nem projeto do
@@ -110,7 +121,11 @@ impl Glab {
         if let Some(t) = token {
             c.env(GITLAB.token_env(), t.expose());
         }
-        let out = match run(c, self.deadline) {
+        let ran = match max_stdout {
+            Some(max) => run_limited(c, max, self.deadline),
+            None => run(c, self.deadline),
+        };
+        let out = match ran {
             Ok(o) => o,
             Err(RunError::NotFound) => return Err(GitlabError::NotFound(self.bin.clone())),
             Err(RunError::Timeout(d)) => return Err(GitlabError::Timeout(d.as_secs().max(1))),
@@ -126,13 +141,29 @@ impl Glab {
     }
 
     /// `glab api <endpoint> --hostname <host> [args]`.
-    fn api(&self, token: &Secret, endpoint: &str, extra: &[&str]) -> Result<String, GitlabError> {
+    pub(crate) fn api(
+        &self,
+        token: &Secret,
+        endpoint: &str,
+        extra: &[&str],
+    ) -> Result<String, GitlabError> {
+        self.api_with(token, endpoint, extra, None)
+    }
+
+    /// [`Self::api`] com o teto do `stdout`.
+    pub(crate) fn api_with(
+        &self,
+        token: &Secret,
+        endpoint: &str,
+        extra: &[&str],
+        max_stdout: Option<usize>,
+    ) -> Result<String, GitlabError> {
         let mut args = vec!["api", endpoint];
         if !self.host.is_empty() {
             args.extend(["--hostname", self.host.as_str()]);
         }
         args.extend(extra);
-        self.run(Some(token), &args)
+        self.run_with(Some(token), &args, max_stdout)
     }
 
     /// Versão do glab (`glab version`), sem o token.
@@ -247,7 +278,7 @@ impl Glab {
     }
 }
 
-fn parse_json(out: &str) -> Result<Value, GitlabError> {
+pub(crate) fn parse_json(out: &str) -> Result<Value, GitlabError> {
     serde_json::from_str(out.trim()).map_err(|e| GitlabError::Parse(e.to_string()))
 }
 

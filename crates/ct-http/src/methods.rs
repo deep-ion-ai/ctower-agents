@@ -118,6 +118,12 @@ pub const METHODS: &[MethodSpec] = &[
         scopes: UI_WEB_CHANNEL,
     },
     MethodSpec {
+        name: "tracker.check_log",
+        params: "{ project_id?: number | null; owner?: string | null; repo?: string | null; number: number; job_id: number; max_bytes?: number | null }",
+        result: "unknown",
+        scopes: UI_WEB_CHANNEL,
+    },
+    MethodSpec {
         name: "tracker.add_issue",
         params: "{ project_id?: number | null; owner?: string | null; repo?: string | null; key: string | number }",
         result: "TrackerIssueAdded",

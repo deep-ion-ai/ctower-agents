@@ -735,6 +735,7 @@ dependencies = [
  "ct-core",
  "ct-gh",
  "ct-git",
+ "ct-gitlab",
  "ct-http",
  "ct-hub-store",
  "ct-jira",

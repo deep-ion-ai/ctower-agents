@@ -8,6 +8,9 @@ import type { ChecksState, PrCheck, PrChecks, ReviewThread } from "../protocol/h
 /** Protocolo do hub com `checks` no `pr_feedback`, na web, e o `check_log` (#131). */
 export const PR_FEEDBACK_PROTOCOL = "1.30";
 
+/** Protocolo do hub que busca o log de um job do pipeline do MR do GitLab, pelo ambiente de sync (#134). */
+export const GITLAB_LOG_PROTOCOL = "1.31";
+
 /** Situação de um check, como no Rust (`PrCheck::state`). */
 export function checkState(c: Pick<PrCheck, "conclusion">): ChecksState {
   switch (c.conclusion) {

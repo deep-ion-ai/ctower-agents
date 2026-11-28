@@ -77,6 +77,16 @@ pub fn run(cmd: Command, deadline: Duration) -> Result<Output, RunError> {
     run_job(cmd, None, None, deadline)
 }
 
+/// [`run`] com limite do `stdout`: passou de `max_stdout` bytes, o grupo
+/// morre e sai [`RunError::OutputTooLarge`].
+pub fn run_limited(
+    cmd: Command,
+    max_stdout: usize,
+    deadline: Duration,
+) -> Result<Output, RunError> {
+    run_job(cmd, None, Some(max_stdout), deadline)
+}
+
 fn kill_group(group: libc::pid_t) {
     // SAFETY: só sinaliza o grupo criado por `setsid` em `run_job`.
     unsafe {

@@ -318,22 +318,56 @@ impl GhMirror<'_> {
         Ok(self.pr_checks(project_id, pr.number)?.map(|c| c.summary()))
     }
 
+    /// Grava os checks do PR como vieram (o espelho que o ambiente de sync
+    /// manda ao hub, #134), no lugar dos que havia.
+    pub fn put_pr_checks(&self, project_id: i64, c: &PrChecks) -> Result<()> {
+        let json = serde_json::to_string(&c.checks).expect("Vec<PrCheck> serializa");
+        self.0.execute(
+            "INSERT INTO pr_checks (project_id, pr_number, head, base, head_sha, state, checks,
+                                    synced_at, runs_etag, status_etag)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL)
+             ON CONFLICT (project_id, pr_number) DO UPDATE SET
+                head = excluded.head, base = excluded.base, head_sha = excluded.head_sha,
+                state = excluded.state, checks = excluded.checks,
+                synced_at = excluded.synced_at, runs_etag = NULL, status_etag = NULL",
+            params![
+                project_id,
+                c.pr_number,
+                c.head,
+                c.base,
+                c.head_sha,
+                checks_state(&c.checks).as_str(),
+                json,
+                c.synced_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Tira os checks do PR do espelho; `true` = havia.
+    pub fn delete_pr_checks(&self, project_id: i64, number: i64) -> Result<bool> {
+        Ok(self.0.execute(
+            "DELETE FROM pr_checks WHERE project_id = ?1 AND pr_number = ?2",
+            params![project_id, number],
+        )? > 0)
+    }
+
     /// Aplica os checks da rodada: tira os dos PRs que não estão mais em
     /// `open` e grava as leituras que mudaram. Uma fonte em `304` mantém os
     /// checks dela gravados para o mesmo SHA; um SHA novo começa do zero.
+    /// Devolve os PRs cujos checks saíram.
     pub fn apply_checks(
         &self,
         project_id: i64,
         s: &PrChecksSnapshot,
         synced_at: i64,
-    ) -> Result<()> {
+    ) -> Result<Vec<i64>> {
         let open: BTreeSet<i64> = s.open.iter().copied().collect();
+        let mut removed = Vec::new();
         for old in self.list_pr_checks(project_id)? {
             if !open.contains(&old.pr_number) {
-                self.0.execute(
-                    "DELETE FROM pr_checks WHERE project_id = ?1 AND pr_number = ?2",
-                    params![project_id, old.pr_number],
-                )?;
+                self.delete_pr_checks(project_id, old.pr_number)?;
+                removed.push(old.pr_number);
             }
         }
         for u in s.updates.iter().filter(|u| open.contains(&u.pr_number)) {
@@ -386,7 +420,7 @@ impl GhMirror<'_> {
                 ],
             )?;
         }
-        Ok(())
+        Ok(removed)
     }
 }
 

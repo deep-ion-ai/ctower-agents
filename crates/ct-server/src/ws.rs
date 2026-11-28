@@ -301,6 +301,10 @@ fn agent_param(p: &Value) -> Result<AgentOptions, (i64, String)> {
 }
 
 /// Executa `f` fora do runtime (ledger e processos são síncronos).
+/// Teto do fim do log de um job do GitLab pedido pelo hub
+/// (`tracker.check_log`, #134), o mesmo do log do GitHub no hub.
+const CHECK_LOG_BYTES: usize = 64 * 1024;
+
 async fn blocking<T: Send + 'static>(
     sessions: &Sessions,
     f: impl FnOnce(&Sessions) -> Result<T, SessionsError> + Send + 'static,
@@ -925,6 +929,53 @@ impl Conn {
                     .await
                     .map_err(|e| (-32603, e.to_string()))?
                     .map_err(from_sessions)
+            }
+            // "Ver log" de um job do pipeline do MR (#134), pedido pelo hub
+            // pelo canal (o hub não alcança o GitLab): o fim do log, lido
+            // agora pelo glab, só de um job que está nos checks do espelho
+            // de um MR aberto do item `number`. Nada é gravado.
+            "tracker.check_log" => {
+                let tracker = self
+                    .st
+                    .tracker
+                    .clone()
+                    .ok_or_else(|| (-32000, "leitura do Jira e do GitLab desativada".into()))?;
+                let project_id = project_param(&sessions, self.linked(), p).await?;
+                let number = i64_param(p, "number")?;
+                let job_id = i64_param(p, "job_id")?;
+                let max_bytes = p
+                    .get("max_bytes")
+                    .and_then(Value::as_u64)
+                    .map_or(CHECK_LOG_BYTES, |n| n as usize)
+                    .clamp(1024, CHECK_LOG_BYTES);
+                let (pr_number, check) = blocking(&sessions, move |s| {
+                    let l = s.ledger_read();
+                    let wi = l.find_work_item(project_id, number)?.ok_or_else(|| {
+                        SessionsError::Invalid(format!("item {number} sem work item"))
+                    })?;
+                    for c in l.pr_checks_for_work_item(wi.id)? {
+                        if let Some(x) = c.checks.into_iter().find(|x| x.job_id == Some(job_id)) {
+                            return Ok((c.pr_number, x));
+                        }
+                    }
+                    Err(SessionsError::Invalid(format!(
+                        "o job {job_id} não está nos checks dos MRs abertos do item {number}"
+                    )))
+                })
+                .await?;
+                let text = tokio::task::spawn_blocking(move || {
+                    tracker.job_log_tail(project_id, job_id, max_bytes)
+                })
+                .await
+                .map_err(|e| (-32603, e.to_string()))?
+                .map_err(from_sessions)?;
+                Ok(json!({
+                    "pr_number": pr_number,
+                    "job_id": job_id,
+                    "name": check.name,
+                    "url": check.url,
+                    "text": text,
+                }))
             }
             // "Adicionar issue pelo ID" (#148): a issue fora do JQL e os pais
             // dela entram no espelho deste ambiente. Pedido pelo hub
@@ -2968,6 +3019,111 @@ mod tests {
             "parent_issue_url": parent.map(|p| format!("https://api.github.com/repos/deep-ion-ai/demo/issues/{p}")),
             "sub_issues_summary": { "total": subs },
         })
+    }
+
+    /// #134: `tracker.check_log` (o "Ver log" do hub para um job do pipeline
+    /// do MR) lê o fim do log pelo glab, só de um job dos checks do espelho.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn check_log_do_gitlab_pelo_glab() {
+        use ct_ledger::{
+            CheckSource, ChecksRead, GithubSnapshot, PrCheck, PrChecksFetch, PrChecksSnapshot,
+            PrRow,
+        };
+        const HOST: &str = "gitlab.example.com";
+        let mut srv = Srv::new(FakeClaude::exit(0));
+        srv.link();
+        let pid = srv.env.project_id;
+        let tracker = srv.env.sessions.ledger().get_project(pid).unwrap().tracker;
+        srv.env.assign_provider(
+            tracker,
+            ct_core::ForgeConfig::Gitlab(ct_core::GitlabConfig {
+                connection: Some(2),
+                path: "acme/acme-web".into(),
+                clone_url: format!("https://{HOST}/acme/acme-web.git"),
+            }),
+            false,
+            2,
+        );
+        srv.env.cfg.credentials.set_connections(
+            vec![ct_core::provider::Connection {
+                id: 2,
+                name: "gitlab-acme".into(),
+                kind: ct_core::provider::ProviderKind::Gitlab,
+                endpoint: HOST.into(),
+                credential: ct_core::provider::CredentialSource::Command {
+                    cmd: "printf 'token-gl\\n'".into(),
+                },
+                options: json!({}),
+                created_at: 0,
+                updated_at: 0,
+            }],
+            Default::default(),
+        );
+        {
+            let l = srv.env.sessions.ledger();
+            let wi = l.ensure_work_item(pid, 5, WorkItemKind::Issue).unwrap();
+            l.apply_github(&GithubSnapshot {
+                project_id: pid,
+                prs: vec![PrRow {
+                    number: 77,
+                    work_item_id: wi.id,
+                    head: "feat/5-x".into(),
+                    base: "develop".into(),
+                    state: ct_core::PrState::Open,
+                    url: format!("https://{HOST}/acme/acme-web/-/merge_requests/77"),
+                    updated_at: 1,
+                    head_sha: Some("abc".into()),
+                }],
+                synced_at: 1,
+                pr_checks: Some(PrChecksSnapshot {
+                    open: vec![77],
+                    updates: vec![PrChecksFetch {
+                        pr_number: 77,
+                        head: "feat/5-x".into(),
+                        base: "develop".into(),
+                        head_sha: "abc".into(),
+                        runs: Some(ChecksRead {
+                            checks: vec![PrCheck {
+                                name: "test".into(),
+                                source: CheckSource::CheckRun,
+                                conclusion: Some("failure".into()),
+                                url: Some(format!("https://{HOST}/acme/acme-web/-/jobs/31")),
+                                job_id: Some(31),
+                            }],
+                            etag: None,
+                        }),
+                        statuses: None,
+                    }],
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let glab = ct_gitlab::fake::FakeGlab::new(srv.env.tmp.path(), HOST, "token-gl");
+        glab.set_trace(31, "passo 1\nerro: teste falhou\n");
+        srv.state.tracker = Some(Arc::new(ct_sync::JiraGitlabSync::new(
+            srv.env.sessions.sync_handle(),
+            ct_sync::TrackerSyncConfig::new("jira").with_glab_bin(glab.bin().to_str().unwrap()),
+        )));
+        let url = spawn_server(&srv).await;
+        let mut ui = Ui::new(&url).await;
+        let p = |job: i64| json!({ "owner": "deep-ion-ai", "repo": "demo", "number": 5, "job_id": job });
+        let v = ui.call("tracker.check_log", p(31)).await;
+        let r = &v["result"];
+        assert_eq!(r["pr_number"], 77, "{v}");
+        assert_eq!(r["name"], "test", "{v}");
+        assert_eq!(r["text"], "passo 1\nerro: teste falhou\n", "{v}");
+        // Fora do espelho: recusa, sem chamar o glab.
+        glab.clear_calls();
+        let v = ui.call("tracker.check_log", p(32)).await;
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("não está nos checks"),
+            "{v}"
+        );
+        assert!(glab.calls().is_empty());
     }
 
     /// Projeto Jira (#349): o `sync.now` vai ao jira-cli (o GitHub não o

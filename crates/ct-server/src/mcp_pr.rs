@@ -2,8 +2,9 @@
 //! agente lê sozinho os checks e o review do PR do work item da sessão.
 //!
 //! `pr_feedback` lê só o espelho (`pr_checks`, `pr_review_item`), sem
-//! chamar o GitHub. `pr_check_log` baixa na hora o trecho final do log de
-//! um check, com o token do GitHub do ambiente, mas só de um check que
+//! chamar a forja. `pr_check_log` baixa na hora o trecho final do log de
+//! um check, com o token do GitHub do ambiente (ou, no MR do GitLab, #134,
+//! pelo glab com a credencial do sync do projeto), mas só de um check que
 //! está no espelho para aquele PR: não serve para ler logs arbitrários.
 //!
 //! Confiança: log e comentário são dados de terceiros e só aparecem no
@@ -17,7 +18,7 @@ use ct_ledger::{
     Session, WorkItem,
 };
 use ct_sessions::Sessions;
-use ct_sync::GithubSync;
+use ct_sync::{GithubSync, JiraGitlabSync};
 use serde_json::{json, Value};
 
 /// Trecho do log devolvido por padrão (bytes).
@@ -110,9 +111,6 @@ pub(crate) fn pr_feedback(l: &Ledger, s: &Session) -> Result<Value, String> {
             change_label(p.forge.kind()),
             pr.state.as_str()
         ));
-    }
-    if p.forge.kind() != ForgeKind::Github {
-        notes.push("checks e review do GitLab ainda não entram no espelho".to_string());
     }
     let checks_json = checks.as_ref().map(|c| {
         json!({
@@ -246,6 +244,7 @@ fn wanted(args: &Value) -> Result<Wanted, String> {
 pub(crate) fn pr_check_log(
     sessions: &Sessions,
     github: Option<&GithubSync>,
+    tracker: Option<&JiraGitlabSync>,
     s: &Session,
     args: &Value,
 ) -> Result<Value, String> {
@@ -294,17 +293,26 @@ pub(crate) fn pr_check_log(
             "text": message,
         }));
     };
-    if p.forge.kind() != ForgeKind::Github {
-        return Err("pr_check_log só vale para projetos no GitHub".into());
+    let forge = match p.forge.kind() {
+        ForgeKind::Github => "GitHub",
+        ForgeKind::Gitlab => "GitLab",
+    };
+    let tail = match p.forge.kind() {
+        ForgeKind::Github => github
+            .ok_or("integração com o GitHub desativada neste ambiente")?
+            .client_for(&p)
+            .job_log_tail(&p.gh_owner, &p.gh_repo, job_id, max_bytes)
+            .map_err(|e| e.to_string()),
+        // Job do pipeline do MR (#134), pelo glab do sync do projeto.
+        ForgeKind::Gitlab => tracker
+            .ok_or("leitura do Jira e do GitLab desativada neste ambiente")?
+            .job_log_tail(p.id, job_id, max_bytes)
+            .map_err(|e| e.to_string()),
     }
-    let gh = github.ok_or("integração com o GitHub desativada neste ambiente")?;
-    let tail = gh
-        .client_for(&p)
-        .job_log_tail(&p.gh_owner, &p.gh_repo, job_id, max_bytes)
-        .map_err(|e| format!("falha ao ler o log do job {job_id}: {e}"))?;
+    .map_err(|e| format!("falha ao ler o log do job {job_id}: {e}"))?;
     let Some(tail) = tail else {
         let message = format!(
-            "o log do check `{}` (job {job_id}) não existe mais no GitHub ou o token do ambiente \
+            "o log do check `{}` (job {job_id}) não existe mais no {forge} ou o token do ambiente \
              não tem acesso a ele.",
             check.name
         );

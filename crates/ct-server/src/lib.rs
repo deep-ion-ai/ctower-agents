@@ -114,7 +114,10 @@ pub(crate) use ct_http::{bearer_ok, unauthorized};
 /// canal do hub), o envio ao agente com os checks e o review do PR colado na
 /// sessão viva, e `feedback` no `session.resume`/`session.start`; os três
 /// gravam o evento `pr_feedback_sent` com o resumo, sem o texto.
-pub const PROTOCOL_VERSION: &str = "2.30";
+/// 2.31 (#134): `tracker.check_log` (também pelo canal do hub), o fim do log
+/// de um job do pipeline do MR do GitLab lido pelo glab, e `pr_check_log`
+/// do MCP também para o MR do GitLab.
+pub const PROTOCOL_VERSION: &str = "2.31";
 
 #[derive(Clone)]
 pub struct AppState {

@@ -64,8 +64,8 @@ pub use sessions::{NewSession, Session};
 pub use shared_files::SharedFile;
 pub use sync::{
     new_uid, project_key, work_item_key, DecisionChange, EventChange, IssueMirrorChange,
-    LocationState, MirrorPr, OutboxEntry, OutboxStats, PrMirrorChange, ProjectChange,
-    SessionChange, SyncChange, TrackerStatusChange, WorkItemChange,
+    LocationState, MirrorFeedback, MirrorPr, OutboxEntry, OutboxStats, PrMirrorChange,
+    ProjectChange, SessionChange, SyncChange, TrackerStatusChange, WorkItemChange,
 };
 pub use tree::{DecisionCounts, ProjectTree, TreeNode, WorkItemSummary};
 pub use work_items::WorkItem;

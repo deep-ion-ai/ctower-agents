@@ -129,7 +129,10 @@ use tokio::sync::broadcast;
 /// `hub.workitem.pr_feedback` (`HubPrFeedback`), que passa a valer também
 /// na web, e `hub.workitem.check_log` (fim do log de um job do Actions,
 /// lido na hora, também na web).
-pub const PROTOCOL_VERSION: &str = "1.30";
+/// 1.31 (#134): `hub.workitem.pr_feedback` traz os checks e o review dos MRs
+/// do GitLab (vindos do ambiente de sync no `pr_mirror`) e o
+/// `hub.workitem.check_log` lê o log do job do MR pelo ambiente de sync.
+pub const PROTOCOL_VERSION: &str = "1.31";
 
 /// Push `hub.control_room.changed` (#354): os PRs/MRs abertos, os checks
 /// ou uma execução de épico mudaram; a UI relê `hub.control_room.projects`.

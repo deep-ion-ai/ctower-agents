@@ -448,3 +448,13 @@ Pré-requisito: o da seção 29, com o ambiente 2.30 ou maior e uma sessão do i
 5. Escolha **Iniciar uma nova sessão** e **Continuar na modal**. **Esperado:** a modal de início com o pedido no fim do prompt; ao iniciar, evento com "via: start". Cancelar a modal não envia nada.
 6. Com um ambiente anterior ao 2.30: a sessão viva e a retomada mostram "Atualize o ambiente …" e o **Enviar** fica desligado; a sessão nova continua.
 7. Na PWA (celular), repita o passo 3. **Esperado:** o envio vai pelo hub; ao retomar, liga o Remote Control.
+
+## 31. Pipeline e discussões do MR do GitLab (#134)
+
+Pré-requisito: hub 1.31 e ambiente 2.31; um projeto Jira + GitLab de teste (por exemplo `acme/acme-web` em `gitlab.example.com`) com ambiente de sync atribuído. Abra um MR de uma issue com um job do pipeline que falhe e deixe duas discussões sem resolver: uma de um membro developer ou acima, num arquivo, e outra geral do MR, de uma conta que não é membro (ou é reporter). Rode **Sincronizar agora** no ambiente de sync.
+
+1. Na tela **Projeto**, abra a issue. **Esperado:** a seção "Checks e review" com o MR (`MR !N`), "N checks, 1 falhou", o job falho em primeiro com "Ver log"; a discussão do membro marcada, a outra desmarcada, com a marca "externo", em "(comentários gerais do MR)" e "geral" no lugar da linha.
+2. Clique **Ver log**. **Esperado:** as últimas linhas do log do job, lidas agora pelo ambiente de sync. Com o ambiente de sync offline, a mensagem de erro do canal.
+3. Com o hub 1.30, o job falho mostra só "Ver no GitLab ↗".
+4. Resolva a discussão do membro e rode o sync. **Esperado:** ela some da revisão.
+5. Na sessão do agente da issue, peça `pr_feedback` e `pr_check_log` do job falho. **Esperado:** os mesmos checks e discussões, sem nota de "GitLab ainda não entra no espelho", e o fim do log.
