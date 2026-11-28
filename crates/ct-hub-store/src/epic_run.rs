@@ -2321,6 +2321,8 @@ mod tests {
                      UPDATE epic_decision SET answer = NULL, answered_by = NULL, answered_at = NULL;
                      DROP TABLE project_release;
                      DROP TABLE project_delivery;
+                     ALTER TABLE env DROP COLUMN resources;
+                     ALTER TABLE env DROP COLUMN resources_reported_at;
                      PRAGMA user_version = 48;",
                     e.id
                 ))

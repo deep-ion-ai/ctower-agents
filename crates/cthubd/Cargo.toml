@@ -12,7 +12,7 @@ ct-core.workspace = true
 ct-gh.workspace = true
 ct-proc.workspace = true
 # Recursos da máquina do hub (#376).
-ct-resources.workspace = true
+ct-resources = { workspace = true, features = ["collect"] }
 ct-http.workspace = true
 # Descrição da issue do Jira → Markdown no "Ver issue" (#434).
 ct-jira.workspace = true

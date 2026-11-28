@@ -7,7 +7,8 @@
 //! `hub.workitem.pr_feedback` (reviews dos PRs do item no espelho, #130),
 //! `hub.tracker.add_issue` (issue do Jira pelo ID, #148), `hub.projects.move`,
 //! `hub.ranking.get`, `hub.health.get`, `hub.proposals.list|decide`,
-//! `hub.dashboard.get`, `hub.envs.list`,
+//! `hub.dashboard.get`, `hub.envs.list`, `hub.resources.get` (recursos da
+//! máquina do hub, #379),
 //! `hub.rules.get|set|import|history` e `hub.rules.proposals.list|decide`
 //! (regras do agente por projeto e por épico, #357),
 //! `hub.secrets.list|set|delete` (secrets e variáveis, #165),
@@ -817,6 +818,15 @@ async fn call(st: &HubState, method: &str, p: Value, web_session: Option<&str>) 
         }
         "hub.env.call" => env_call(st, p).await,
         "hub.plan.accounts" => plan_accounts(st, web_session.is_some()),
+        // Recursos da máquina do hub (#379): fora do lock do `hub.db`.
+        "hub.resources.get" => {
+            let Some(r) = st.resources.clone() else {
+                return Err((-32000, "recursos da máquina indisponíveis neste hub".into()));
+            };
+            tokio::task::spawn_blocking(move || json!(r.collect()))
+                .await
+                .map_err(|e| (-32603, e.to_string()))
+        }
         // Agendador do piloto automático (#183): o painel (#185) lê o estado
         // e os eventos e pausa; na web, sem as chaves de conta.
         "hub.autopilot.status"
@@ -2788,6 +2798,38 @@ pub(crate) mod tests {
         assert_eq!(v["result"].as_array().unwrap().len(), 1);
         let v = ui.call("hub.inventado", json!({})).await;
         assert_eq!(v["error"]["code"], -32601);
+    }
+
+    /// #379: `hub.resources.get` devolve a máquina do hub, na UI e na web;
+    /// sem o coletor (estado de teste), erro em vez de uma máquina vazia.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recursos_da_maquina_do_hub() {
+        let mut st = hub_com_dados();
+        let e = call(&st, "hub.resources.get", json!({}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.0, -32000, "{e:?}");
+        let d = tempfile::tempdir().unwrap();
+        st.resources = Some(Arc::new(crate::resources::HubResources::new(
+            d.path().join("config"),
+            d.path().join("data"),
+            None,
+        )));
+        for v in [
+            tests_call(&st, "hub.resources.get").await,
+            tests_call_web(&st, "hub.resources.get").await,
+        ] {
+            assert!(v["cpu"]["cores"].as_u64().unwrap() > 0, "{v}");
+            assert!(v["memory"]["total"].as_u64().unwrap() > 0, "{v}");
+            let papeis: Vec<&str> = v["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|v| v["roles"].as_array().unwrap())
+                .filter_map(|r| r.as_str())
+                .collect();
+            assert!(papeis.contains(&"root"), "{v}");
+        }
     }
 
     /// #130: o feedback de review dos PRs do item, do espelho do hub.

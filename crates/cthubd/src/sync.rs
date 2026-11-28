@@ -116,6 +116,9 @@ pub(crate) async fn push(State(st): State<HubState>, headers: HeaderMap, body: B
             if let Some(p) = &req.plan {
                 hub.set_env_plan(&req.env_id, p)?;
             }
+            if let Some(res) = &req.resources {
+                hub.set_env_resources(&req.env_id, res, ct_core::now_ms())?;
+            }
             if r.quarantined > 0 {
                 tracing::warn!(
                     "push de {}: {} linha(s) em quarentena de projeto(s) não cadastrado(s) no \
@@ -676,6 +679,44 @@ mod tests {
             v["accounts"][0]["plan"]["five_hour"]["used_percentage"],
             72.0
         );
+
+        // Retrato dos recursos (#379): sem o campo (ambiente antigo), o
+        // `hub.envs.list` não traz `resources`; com ele, traz o retrato e o
+        // `reported_at` do hub, e um lote sem o campo mantém o último.
+        let v = crate::ws::tests::tests_call(&st, "hub.envs.list").await;
+        assert!(v[0].get("resources").is_none(), "{v}");
+        let retrato = json!({ "env_id": l.env_id(), "entries": [], "pending": 0,
+            "resources": {
+                "machine": {
+                    "os": "Linux (Exemplo 1.0)", "kernel": "6.8.0", "arch": "x86_64",
+                    "hostname": "maquina-exemplo", "uptime_secs": 60, "load_avg": null,
+                    "cpu": { "cores": 4, "usage_pct": 12.5 },
+                    "memory": { "total": 8, "used": 3, "available": 5,
+                                "swap": { "total": 0, "used": 0 } },
+                    "volumes": [ { "mount": "/", "total": 100, "free": 40,
+                                   "roles": ["worktrees", "root"] } ],
+                    "virtualized": null
+                },
+                "ct_usage": { "worktrees": 10, "target": 20, "transcripts": 3,
+                              "measured_at": 900, "duration_ms": 5 },
+                "collected_at": 1_000
+            } });
+        let antes = ct_core::now_ms();
+        let (s, v) = post(&st, "/sync/push", Some(&tok), retrato).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let sem = json!({ "env_id": l.env_id(), "entries": [], "pending": 0 });
+        let (s, _) = post(&st, "/sync/push", Some(&tok), sem).await;
+        assert_eq!(s, StatusCode::OK);
+        for v in [
+            crate::ws::tests::tests_call(&st, "hub.envs.list").await,
+            crate::ws::tests::tests_call_web(&st, "hub.envs.list").await,
+        ] {
+            let r = &v[0]["resources"];
+            assert_eq!(r["machine"]["volumes"][0]["free"], 40, "{v}");
+            assert_eq!(r["ct_usage"]["target"], 20);
+            assert_eq!(r["collected_at"], 1_000);
+            assert!(r["reported_at"].as_i64().unwrap() >= antes, "{v}");
+        }
 
         let q = |n: i64| json!({ "owner": "deep-ion-ai", "repo": "demo", "number": n, "scope": "project" });
         let (s, v) = post(&st, "/sync/query/decisions", Some(&tok), q(7)).await;

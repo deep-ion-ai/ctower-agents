@@ -66,6 +66,8 @@ export const ROLE_LABEL: Record<VolumeRole, string> = {
   worktrees: "worktrees",
   config: "config",
   docs: "docs",
+  // Pasta de dados do hub, com o `hub.db` (#379).
+  data: "dados",
   root: "raiz",
 };
 

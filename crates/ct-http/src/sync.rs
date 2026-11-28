@@ -167,6 +167,13 @@ pub struct PushRequest {
     /// o hub mantém o que tinha.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<ct_core::plan::EnvPlanReport>,
+    /// Retrato dos recursos da máquina (#379): máquina e uso do disco pelo
+    /// Control Tower, sem os processos. Vai num intervalo próprio
+    /// (`[resources].report_interval_minutes`), não em todo envio. Ausente =
+    /// ambiente antigo, ou ainda não deu o intervalo; o hub mantém o que
+    /// tinha.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ct_resources::ResourcesSnapshot>,
 }
 
 /// Resposta de `POST /sync/push`.

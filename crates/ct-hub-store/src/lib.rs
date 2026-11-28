@@ -1105,6 +1105,13 @@ CREATE TABLE project_delivery (
   PRIMARY KEY (project_id, pr_number)
 );
 "#,
+    // 51: último retrato dos recursos da máquina que o ambiente enviou
+    // (#379, épico #376): JSON de `ct_resources::ResourcesSnapshot` e quando
+    // o hub o recebeu (relógio do hub). Nulos = o ambiente nunca enviou.
+    r#"
+ALTER TABLE env ADD COLUMN resources TEXT;
+ALTER TABLE env ADD COLUMN resources_reported_at INTEGER;
+"#,
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1452,6 +1459,45 @@ pub struct HubEnv {
     /// "desatualizado".
     #[serde(default)]
     pub version: Option<String>,
+    /// Último retrato dos recursos da máquina que o ambiente enviou (#379);
+    /// ausente = o ambiente nunca enviou (ambiente antigo, ou com o envio
+    /// desligado).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub resources: Option<HubEnvResources>,
+}
+
+/// O último retrato dos recursos de um ambiente, como o hub guardou (#379).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct HubEnvResources {
+    pub machine: ct_resources::MachineResources,
+    /// Disco ocupado pelo Control Tower, da última medição do ambiente;
+    /// ausente antes da primeira.
+    pub ct_usage: Option<ct_resources::CtUsage>,
+    /// Quando o ambiente montou o retrato (ms, relógio do ambiente).
+    pub collected_at: i64,
+    /// Quando o hub recebeu o retrato (ms, relógio do hub): a idade do
+    /// retrato sem depender do relógio do ambiente.
+    pub reported_at: i64,
+}
+
+/// O retrato guardado em `env.resources`; um JSON ilegível (retrato de uma
+/// versão mais nova, por exemplo) conta como ausente.
+fn env_resources(raw: Option<String>, reported_at: Option<i64>) -> Option<HubEnvResources> {
+    let snapshot = serde_json::from_str(&raw?).ok()?;
+    Some(HubEnvResources::new(snapshot, reported_at.unwrap_or(0)))
+}
+
+impl HubEnvResources {
+    fn new(s: ct_resources::ResourcesSnapshot, reported_at: i64) -> Self {
+        HubEnvResources {
+            machine: s.machine,
+            ct_usage: s.ct_usage,
+            collected_at: s.collected_at,
+            reported_at,
+        }
+    }
 }
 
 const PROJECT_COLS: &str =
@@ -2596,6 +2642,24 @@ impl Hub {
         Ok(())
     }
 
+    /// Guarda o último retrato dos recursos do ambiente (#379), recebido em
+    /// `reported_at` (relógio do hub). Substitui o anterior: os envios de um
+    /// ambiente são em série, e comparar o `collected_at` (relógio do
+    /// ambiente) prenderia o retrato velho se o relógio dele voltasse.
+    pub fn set_env_resources(
+        &self,
+        env_id: &str,
+        snapshot: &ct_resources::ResourcesSnapshot,
+        reported_at: i64,
+    ) -> Result<()> {
+        let json = serde_json::to_string(snapshot).expect("ResourcesSnapshot serializa");
+        self.conn.execute(
+            "UPDATE env SET resources = ?2, resources_reported_at = ?3 WHERE env_id = ?1",
+            params![env_id, json, reported_at],
+        )?;
+        Ok(())
+    }
+
     /// Relatórios do plano dos ambientes que já informaram: `(env_id, nome,
     /// relatório)`. Um JSON ilegível conta como conta desconhecida.
     pub fn list_env_plans(&self) -> Result<Vec<(String, String, ct_core::plan::EnvPlanReport)>> {
@@ -3080,7 +3144,7 @@ impl Hub {
         let mut stmt = self.conn.prepare(
             "SELECT env_id, name, created_at, last_seen_at, last_seq, pending,
                     cleanup_checked_at, cleanup_items, cleanup_bytes, autonomous, protocol,
-                    version FROM env
+                    version, resources, resources_reported_at FROM env
              WHERE last_seen_at IS NOT NULL ORDER BY name",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -3101,6 +3165,7 @@ impl Hub {
                 autonomous: r.get(9)?,
                 protocol: r.get(10)?,
                 version: r.get(11)?,
+                resources: env_resources(r.get(12)?, r.get(13)?),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -3308,6 +3373,96 @@ mod tests {
         assert_eq!(envs.len(), 1);
         assert_eq!(envs[0].name, "wsl");
         assert!(envs[0].last_seen_at.is_some());
+    }
+
+    fn retrato(collected_at: i64, usage: bool) -> ct_resources::ResourcesSnapshot {
+        use ct_resources::*;
+        ResourcesSnapshot {
+            machine: MachineResources {
+                os: "Linux (Exemplo 1.0)".into(),
+                kernel: "6.8.0".into(),
+                arch: "x86_64".into(),
+                hostname: "maquina-exemplo".into(),
+                uptime_secs: 60,
+                load_avg: None,
+                cpu: CpuInfo {
+                    cores: 4,
+                    usage_pct: Some(12.5),
+                },
+                memory: MemoryInfo {
+                    total: 8,
+                    used: 3,
+                    available: 5,
+                    swap: SwapInfo::default(),
+                },
+                volumes: vec![Volume {
+                    mount: "/".into(),
+                    total: 100,
+                    free: 40,
+                    roles: vec![VolumeRole::Worktrees, VolumeRole::Root],
+                }],
+                virtualized: None,
+            },
+            ct_usage: usage.then_some(CtUsage {
+                worktrees: 10,
+                target: 20,
+                transcripts: 3,
+                measured_at: collected_at - 1,
+                duration_ms: 5,
+            }),
+            collected_at,
+        }
+    }
+
+    /// #379: o hub guarda o último retrato dos recursos de cada ambiente e o
+    /// devolve em `list_envs` com o `reported_at`; ambiente que nunca
+    /// enviou fica sem o campo (nem no JSON).
+    #[test]
+    fn retrato_dos_recursos_por_ambiente() {
+        let hub = hub_com("deep-ion-ai", "demo");
+        let a = ledger("/a/demo");
+        let b = ledger("/b/demo");
+        push(&hub, &a, "a");
+        push(&hub, &b, "b");
+        let envs = hub.list_envs().unwrap();
+        assert!(envs.iter().all(|e| e.resources.is_none()));
+        let j = serde_json::to_value(&envs[0]).unwrap();
+        assert!(j.get("resources").is_none(), "{j}");
+
+        hub.set_env_resources(a.env_id(), &retrato(1_000, false), 5_000)
+            .unwrap();
+        hub.set_env_resources(a.env_id(), &retrato(2_000, true), 6_000)
+            .unwrap();
+        let envs = hub.list_envs().unwrap();
+        let ea = envs.iter().find(|e| e.env_id == a.env_id()).unwrap();
+        let eb = envs.iter().find(|e| e.env_id == b.env_id()).unwrap();
+        let r = ea.resources.as_ref().unwrap();
+        assert_eq!(r.reported_at, 6_000);
+        assert_eq!(r.collected_at, 2_000);
+        assert_eq!(r.machine, retrato(2_000, true).machine);
+        assert_eq!(r.ct_usage.unwrap().target, 20);
+        assert!(eb.resources.is_none());
+        let j = serde_json::to_value(ea).unwrap();
+        assert_eq!(j["resources"]["reported_at"], 6_000);
+        assert_eq!(j["resources"]["machine"]["cpu"]["cores"], 4);
+        // HubEnv de um hub anterior (sem o campo) continua legível.
+        let mut old = j.clone();
+        old.as_object_mut().unwrap().remove("resources");
+        let back: HubEnv = serde_json::from_value(old).unwrap();
+        assert!(back.resources.is_none());
+
+        // JSON ilegível (retrato de uma versão mais nova) conta como ausente.
+        hub.conn
+            .execute(
+                "UPDATE env SET resources = '{\"x\":1}' WHERE env_id = ?1",
+                [a.env_id()],
+            )
+            .unwrap();
+        let envs = hub.list_envs().unwrap();
+        assert!(envs.iter().all(|e| e.resources.is_none()));
+        // Ambiente desconhecido: nada a gravar, sem erro.
+        hub.set_env_resources("env-x", &retrato(1, false), 1)
+            .unwrap();
     }
 
     #[test]
@@ -5618,7 +5773,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, HUB_MIGRATIONS.len() as i64);
-        assert_eq!(v, 50);
+        assert_eq!(v, 51);
         let k = hub.env_pubkey("env-nb").unwrap().unwrap();
         assert_eq!(k.pubkey, "age1chave");
         assert_eq!(k.delivered.as_deref(), Some("age1chave"));
@@ -5647,6 +5802,35 @@ mod tests {
     /// Migração 33 (#182) num `hub.db` da migração 32: as propostas
     /// existentes ficam como estavam (com os gatilhos), o tipo `model` passa
     /// a valer e os work items ficam sem modelo.
+    /// Migração 51 (#379): um `hub.db` na 50 ganha as colunas do retrato
+    /// dos recursos, com os ambientes que já existiam sem retrato.
+    #[test]
+    fn migracao_51_acrescenta_o_retrato_dos_recursos() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("hub.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            for m in &HUB_MIGRATIONS[..50] {
+                conn.execute_batch(m).unwrap();
+            }
+            conn.execute_batch(
+                "PRAGMA user_version = 50;
+                 INSERT INTO env (env_id, name, created_at, last_seen_at, last_seq)
+                   VALUES ('env-a', 'a', 1, 2, 3);",
+            )
+            .unwrap();
+        }
+        let hub = Hub::open(&db).unwrap();
+        let envs = hub.list_envs().unwrap();
+        assert_eq!(envs.len(), 1);
+        assert_eq!(envs[0].last_seq, 3);
+        assert!(envs[0].resources.is_none());
+        hub.set_env_resources("env-a", &retrato(10, true), 20)
+            .unwrap();
+        let envs = hub.list_envs().unwrap();
+        assert_eq!(envs[0].resources.as_ref().unwrap().reported_at, 20);
+    }
+
     #[test]
     fn migracao_33_mantem_as_propostas_e_aceita_o_tipo_model() {
         let d = tempfile::tempdir().unwrap();

@@ -3,4 +3,4 @@
 /**
  * Para que serve um volume.
  */
-export type VolumeRole = "worktrees" | "config" | "docs" | "root";
+export type VolumeRole = "worktrees" | "config" | "docs" | "data" | "root";

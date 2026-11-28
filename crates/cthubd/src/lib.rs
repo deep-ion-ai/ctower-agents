@@ -30,6 +30,7 @@ pub mod migrate;
 pub mod push;
 pub mod release;
 pub mod remote;
+pub mod resources;
 pub mod secrets;
 mod sync;
 pub mod update;
@@ -125,7 +126,10 @@ use tokio::sync::broadcast;
 /// dos checks e execuções de épico ativas com o progresso e o motivo de
 /// parada, de todos os projetos; também na web) e o push
 /// `hub.control_room.changed` (`ControlRoomChanged`).
-pub const PROTOCOL_VERSION: &str = "1.29";
+/// 1.30 (#379): `hub.resources.get` (recursos da máquina do hub, também na
+/// web) e `HubEnv.resources` (último retrato dos recursos que o ambiente
+/// enviou, com `reported_at`) em `hub.envs.list` e `hub.dashboard.get`.
+pub const PROTOCOL_VERSION: &str = "1.30";
 
 /// Push `hub.control_room.changed` (#354): os PRs/MRs abertos, os checks
 /// ou uma execução de épico mudaram; a UI relê `hub.control_room.projects`.
@@ -174,6 +178,9 @@ pub struct HubState {
     pub updates: Option<Arc<update::HubUpdates>>,
     /// Pasta dos docs dos projetos (`docs_dir`, #440); `None` = desligada.
     pub docs_dir: Option<Arc<str>>,
+    /// Recursos da máquina do hub (`hub.resources.get`, #379); `None` =
+    /// indisponível (testes).
+    pub resources: Option<Arc<resources::HubResources>>,
     /// Hub de teste (`test_mode`, #176).
     pub test_mode: bool,
     /// Agendador do piloto automático (#183): o aviso de ciclo já e o
@@ -209,6 +216,7 @@ impl HubState {
             )),
             updates: None,
             docs_dir: None,
+            resources: None,
             test_mode: false,
             autopilot: Arc::default(),
             epic_runs: Arc::default(),

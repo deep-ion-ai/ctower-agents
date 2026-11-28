@@ -28,7 +28,8 @@ ct-client = { path = "crates/ct-client" }
 ct-http = { path = "crates/ct-http" }
 ct-update = { path = "crates/ct-update" }
 ct-secrets = { path = "crates/ct-secrets" }
-ct-resources = { path = "crates/ct-resources" }
+# Sem a coleta por padrão: quem lê a máquina (ct-server, cthubd) pede `collect`.
+ct-resources = { path = "crates/ct-resources", default-features = false }
 cthubd = { path = "crates/cthubd" }
 portable-pty = "0.9"
 libc = "0.2"

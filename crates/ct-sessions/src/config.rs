@@ -178,12 +178,18 @@ pub struct ResourcesConfig {
     /// `target/` e transcripts) em minutos; a primeira roda logo depois do
     /// boot. `0` desliga: o `env.resources` sai sem `ct_usage`.
     pub usage_interval_minutes: u64,
+    /// Intervalo do retrato dos recursos enviado ao hub (#379: máquina e
+    /// uso do disco, sem os processos), em minutos; o primeiro vai no
+    /// primeiro envio depois do boot. `0` desliga: o hub fica sem o retrato
+    /// deste ambiente.
+    pub report_interval_minutes: u64,
 }
 
 impl Default for ResourcesConfig {
     fn default() -> Self {
         ResourcesConfig {
             usage_interval_minutes: 10,
+            report_interval_minutes: 5,
         }
     }
 }
@@ -531,6 +537,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let c = DaemonConfig::load(&dirs(d.path())).unwrap();
         assert_eq!(c.resources.usage_interval_minutes, 10);
+        assert_eq!(c.resources.report_interval_minutes, 5);
         std::fs::write(
             d.path().join("config.toml"),
             "port = 1\n[resources]\nusage_interval_minutes = 0\n",
@@ -538,6 +545,14 @@ mod tests {
         .unwrap();
         let c = DaemonConfig::load(&dirs(d.path())).unwrap();
         assert_eq!(c.resources.usage_interval_minutes, 0);
+        assert_eq!(c.resources.report_interval_minutes, 5);
+        std::fs::write(
+            d.path().join("config.toml"),
+            "port = 1\n[resources]\nreport_interval_minutes = 0\n",
+        )
+        .unwrap();
+        let c = DaemonConfig::load(&dirs(d.path())).unwrap();
+        assert_eq!(c.resources.report_interval_minutes, 0);
     }
 
     #[test]

@@ -64,6 +64,8 @@ pub const METHODS: &[MethodSpec] = &[
         result: "HubEnv | null",
         scopes: UI,
     },
+    // Recursos da máquina do hub (#379); os dos ambientes vêm em `HubEnv.resources`.
+    MethodSpec { name: "hub.resources.get", params: "null", result: "MachineResources", scopes: UI_WEB },
     MethodSpec { name: "hub.plan.accounts", params: "null", result: "HubPlanAccounts", scopes: UI_WEB },
     // Conexões externas (#235): o cadastro é só do desktop; `test` confere a prontidão sem rede.
     MethodSpec { name: "hub.connections.list", params: "null", result: "unknown[]", scopes: UI },
