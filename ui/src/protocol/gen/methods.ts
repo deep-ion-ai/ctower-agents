@@ -69,6 +69,7 @@ export const METHOD_SCOPES = {
     "autonomy.align",
     "sync.now",
     "tracker.issue_body",
+    "tracker.check_log",
     "tracker.add_issue",
     "github.pr.comment",
     "tree.get",
@@ -126,6 +127,7 @@ export const METHOD_SCOPES = {
     "session.start_gestor",
     "autonomy.align",
     "tracker.issue_body",
+    "tracker.check_log",
     "tracker.add_issue",
     "tree.get",
     "file.read",
@@ -165,6 +167,7 @@ export const METHOD_SCOPES = {
     "session.start_gestor",
     "autonomy.align",
     "tracker.issue_body",
+    "tracker.check_log",
     "tracker.add_issue",
     "tree.get",
     "file.read",
@@ -217,6 +220,7 @@ export interface DaemonMethods {
   "autonomy.align": { params: { project_id?: number | null; owner?: string | null; repo?: string | null }; result: AutonomyReport };
   "sync.now": { params: { project_id?: number | null } | null; result: ProjectSync[] };
   "tracker.issue_body": { params: { project_id?: number | null; owner?: string | null; repo?: string | null; number: number }; result: unknown };
+  "tracker.check_log": { params: { project_id?: number | null; owner?: string | null; repo?: string | null; number: number; job_id: number; max_bytes?: number | null }; result: unknown };
   "tracker.add_issue": { params: { project_id?: number | null; owner?: string | null; repo?: string | null; key: string | number }; result: TrackerIssueAdded };
   "github.pr.comment": { params: { project_id?: number | null; owner?: string | null; repo?: string | null; pr: number; body: string }; result: PrComment };
   "tree.get": { params: { project_id: number }; result: ProjectTree };

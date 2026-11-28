@@ -10,6 +10,7 @@ import {
   checkState,
   checksText,
   feedbackKey,
+  GITLAB_LOG_PROTOCOL,
   groupThreads,
   PR_FEEDBACK_PROTOCOL,
   sortChecks,
@@ -87,6 +88,8 @@ export function PrFeedbackView({
   const H = headingLevel === 3 ? "h3" : "h4";
   const forge = forgeLabel(project);
   const github = (project.forge?.kind ?? "github") === "github";
+  // O log do job do GitLab vem do ambiente de sync, pelo hub 1.31 (#134).
+  const canLogForge = github || (!!protocol && !versionNewer(GITLAB_LOG_PROTOCOL, protocol));
 
   useEffect(() => {
     if (blocked) return;
@@ -166,7 +169,7 @@ export function PrFeedbackView({
   const checkRow = (c: PrCheck, i: number) => {
     const st = checkState(c);
     const job = c.job_id;
-    const canLog = github && job !== null;
+    const canLog = canLogForge && job !== null;
     const log = job !== null ? logs[job] : undefined;
     const logId = `${noteId}-log-${job ?? i}`;
     return (
@@ -254,7 +257,7 @@ export function PrFeedbackView({
 
   const reviewBlock = (f: PrFeedback) => {
     if (f.read_at_updated === null) {
-      return <p className="muted small">Review ainda não lido pelo sync do hub.</p>;
+      return <p className="muted small">Review ainda não lido pelo sync.</p>;
     }
     if (f.threads.length === 0 && f.changes_requested.length === 0) {
       return <p className="muted small">Nenhuma thread de review não resolvida.</p>;
@@ -292,10 +295,11 @@ export function PrFeedbackView({
             </p>
             {groupThreads(f.threads).map((g) => (
               <fieldset key={g.path} className="pf-file">
-                <legend className="mono">{g.path || "(sem arquivo)"}</legend>
+                <legend className="mono">{g.path || `(comentários gerais do ${changeLabel(project)})`}</legend>
                 <ul className="pf-list">
                   {g.threads.map((t) => {
-                    const where = t.line !== null ? `linha ${t.line}` : "arquivo inteiro";
+                    // Discussão geral do MR (sem arquivo, #134): nem linha nem arquivo.
+                    const where = t.line !== null ? `linha ${t.line}` : g.path ? "arquivo inteiro" : "geral";
                     return (
                       <li key={t.id} className="pf-thread" data-external={t.external || undefined}>
                         <div className="pf-row">

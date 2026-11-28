@@ -7,7 +7,7 @@ import { useTower } from "../state/tower";
 import { changeRef, type ProviderProject } from "../util/item";
 import { versionNewer } from "../util/version";
 import { rcRequested } from "../web/envActions";
-import { checkState, feedbackKey, useThreadPicks } from "./pr-feedback";
+import { checkState, feedbackKey, GITLAB_LOG_PROTOCOL, useThreadPicks } from "./pr-feedback";
 import {
   buildFeedback,
   byteLength,
@@ -72,6 +72,9 @@ export function SendToAgent({
   const button = useRef<HTMLButtonElement>(null);
   const id = useId();
   const github = (project.forge?.kind ?? "github") === "github";
+  // O log do job do MR do GitLab vem pelo hub 1.31, do ambiente de sync (#134).
+  const hubProtocol = hub.info?.protocol;
+  const canLog = github || (!!hubProtocol && !versionNewer(GITLAB_LOG_PROTOCOL, hubProtocol));
 
   // O que vai, por PR aberto: os checks falhos do head atual (os de um push
   // anterior ainda não lido ficam de fora) e as threads marcadas.
@@ -128,7 +131,7 @@ export function SendToAgent({
           p.checks.map(async (c) => ({
             name: c.name,
             url: c.url,
-            log: github && c.job_id !== null ? await fetchLog(c.job_id) : null,
+            log: canLog && c.job_id !== null ? await fetchLog(c.job_id) : null,
           })),
         ),
       })),

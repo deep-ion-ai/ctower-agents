@@ -12,6 +12,12 @@
 //!   apaga o arquivo e registra o caminho em `deletes`, menos com
 //!   `branches/<branch codificada>.protected` (branch protegida: 403);
 //! - `mr/<iid>.json`: o `glab api projects/<p>/merge_requests/<iid>`;
+//! - feedback do MR (#134): `pipelines/<iid>.json`
+//!   (`merge_requests/<iid>/pipelines`), `jobs/<pipeline>.json`
+//!   (`pipelines/<id>/jobs`), `discussions/<iid>.json`, `reviewers/<iid>.json`
+//!   (sem o arquivo, `[]`), `members/<user>.json` (`members/all/<user>`; sem
+//!   o arquivo, 404) e `trace/<job>.txt` (`jobs/<id>/trace`; sem o arquivo,
+//!   404). A query (`?per_page=`) e o `--paginate` são ignorados;
 //! - falhas por arquivo: `fail-401` (o GitLab recusa o token),
 //!   `echo-token` (o erro ecoa o token, para conferir a redação) e `sleep`
 //!   (segundos antes de responder, para o prazo).
@@ -34,7 +40,17 @@ impl FakeGlab {
     /// token `token`.
     pub fn new(dir: &Path, host: &str, token: &str) -> Self {
         let dir = dir.join("glab-fake");
-        for d in ["mrs", "branches", "mr"] {
+        for d in [
+            "mrs",
+            "branches",
+            "mr",
+            "pipelines",
+            "jobs",
+            "discussions",
+            "reviewers",
+            "members",
+            "trace",
+        ] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }
         std::fs::write(dir.join("token"), token).unwrap();
@@ -63,6 +79,48 @@ impl FakeGlab {
             mr.to_string(),
         )
         .unwrap();
+    }
+
+    fn write_list(&self, dir: &str, id: i64, items: &[Value]) {
+        std::fs::write(
+            self.dir.join(dir).join(format!("{id}.json")),
+            Value::Array(items.to_vec()).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// Os pipelines do MR `iid` (`merge_requests/<iid>/pipelines`).
+    pub fn set_pipelines(&self, iid: i64, pipelines: &[Value]) {
+        self.write_list("pipelines", iid, pipelines);
+    }
+
+    /// Os jobs do pipeline `pipeline` (`pipelines/<id>/jobs`).
+    pub fn set_jobs(&self, pipeline: i64, jobs: &[Value]) {
+        self.write_list("jobs", pipeline, jobs);
+    }
+
+    /// As discussões do MR `iid`.
+    pub fn set_discussions(&self, iid: i64, discussions: &[Value]) {
+        self.write_list("discussions", iid, discussions);
+    }
+
+    /// Os revisores do MR `iid` (`merge_requests/<iid>/reviewers`).
+    pub fn set_reviewers(&self, iid: i64, reviewers: &[Value]) {
+        self.write_list("reviewers", iid, reviewers);
+    }
+
+    /// O usuário `user` é membro do projeto com `access_level`.
+    pub fn set_member(&self, user: i64, access_level: i64) {
+        std::fs::write(
+            self.dir.join("members").join(format!("{user}.json")),
+            json!({ "id": user, "access_level": access_level }).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// O log (`trace`) do job `job`.
+    pub fn set_trace(&self, job: i64, text: &str) {
+        std::fs::write(self.dir.join("trace").join(format!("{job}.txt")), text).unwrap();
     }
 
     /// A branch publicada no GitLab falso, na ponta `sha`.
@@ -151,6 +209,54 @@ pub fn api_mr(host: &str, path: &str, iid: i64, branch: &str, state: &str, sha: 
     })
 }
 
+/// Job da API (`pipelines/<id>/jobs`). `status` é o do GitLab (`success`,
+/// `failed`, `running`, `manual`...).
+pub fn api_job(host: &str, path: &str, id: i64, name: &str, status: &str) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "stage": "test",
+        "status": status,
+        "allow_failure": false,
+        "web_url": format!("https://{host}/{path}/-/jobs/{id}"),
+    })
+}
+
+/// Discussão resolvível do MR com uma nota de `user` (`user_id`), num
+/// arquivo e linha (`at`) ou geral, comentada com o head `sha`.
+pub fn api_discussion(
+    id: &str,
+    note_id: i64,
+    user_id: i64,
+    user: &str,
+    at: Option<(&str, i64)>,
+    sha: &str,
+    resolved: bool,
+) -> Value {
+    let position = at.map(|(path, line)| {
+        json!({
+            "base_sha": "base", "start_sha": "base", "head_sha": sha,
+            "position_type": "text",
+            "old_path": path, "new_path": path, "old_line": null, "new_line": line,
+        })
+    });
+    json!({
+        "id": id,
+        "individual_note": false,
+        "notes": [{
+            "id": note_id,
+            "type": if at.is_some() { "DiffNote" } else { "DiscussionNote" },
+            "body": format!("comentário {note_id}"),
+            "author": { "id": user_id, "username": user },
+            "created_at": "2026-11-01T12:00:00.000Z",
+            "system": false,
+            "resolvable": true,
+            "resolved": resolved,
+            "position": position,
+        }],
+    })
+}
+
 fn script(dir: &Path) -> String {
     format!(
         r#"#!/bin/sh
@@ -188,7 +294,7 @@ case "$1" in
       exit 0
     fi ;;
   api)
-    ep="$2"; method=GET; prev=
+    ep="${{2%%\?*}}"; method=GET; prev=
     for a in "$@"; do
       if [ "$prev" = -X ]; then method="$a"; fi
       prev="$a"
@@ -206,6 +312,22 @@ case "$1" in
           rm -f "$f"; printf '%s\n' "$ep" >> "$d/deletes"; exit 0
         fi
         cat "$f"; exit 0 ;;
+      projects/*/merge_requests/*/pipelines|projects/*/merge_requests/*/discussions|projects/*/merge_requests/*/reviewers)
+        kind="${{ep##*/}}"; x="${{ep%/*}}"; f="$d/$kind/${{x##*/}}.json"
+        if [ -f "$f" ]; then cat "$f"; else echo '[]'; fi
+        exit 0 ;;
+      projects/*/pipelines/*/jobs)
+        x="${{ep%/jobs}}"; f="$d/jobs/${{x##*/}}.json"
+        if [ -f "$f" ]; then cat "$f"; else echo '[]'; fi
+        exit 0 ;;
+      projects/*/members/all/*)
+        f="$d/members/${{ep##*/}}.json"
+        if [ -f "$f" ]; then cat "$f"; exit 0; fi
+        echo 'glab: 404 Not found (HTTP 404)' >&2; exit 1 ;;
+      projects/*/jobs/*/trace)
+        x="${{ep%/trace}}"; f="$d/trace/${{x##*/}}.txt"
+        if [ -f "$f" ]; then cat "$f"; exit 0; fi
+        echo 'glab: 404 Not found (HTTP 404)' >&2; exit 1 ;;
       projects/*/merge_requests/*)
         f="$d/mr/${{ep##*/}}.json"
         if [ -f "$f" ]; then cat "$f"; exit 0; fi

@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { FakeDaemonApi } from "../api/fake";
@@ -8,6 +8,7 @@ import { StartCtx, type StartTarget } from "../shell/start";
 import { NavProvider } from "../state/nav";
 import { TowerProvider } from "../state/tower";
 import { dashboard, envInfo, HUB_DASHBOARD, hubInfo, session } from "../test/fixtures";
+import type { ProviderProject } from "../util/item";
 import { resetPicks } from "./pr-feedback";
 import { PrFeedbackView } from "./PrFeedbackView";
 
@@ -129,7 +130,14 @@ const history = (sessions: HubSession[]): HubHistory => ({
 const LIVE = hubSession("viva", { state: "running", ended_at: null });
 
 function setup(
-  opts: { sessions?: HubSession[]; envProtocol?: string; feedback?: HubPrFeedback; noHistory?: boolean } = {},
+  opts: {
+    sessions?: HubSession[];
+    envProtocol?: string;
+    feedback?: HubPrFeedback;
+    noHistory?: boolean;
+    hubProtocol?: string;
+    project?: ProviderProject;
+  } = {},
 ) {
   const api = new FakeDaemonApi()
     .on("dashboard.get", dashboard())
@@ -137,7 +145,7 @@ function setup(
     .on("session.feedback", { sent: true })
     .on("session.resume", session({ id: "retomada" }))
     .withHub("ws://hub.example:7879/ws", true)
-    .onHub("hub.info", hubInfo({ protocol: "1.30" }))
+    .onHub("hub.info", hubInfo({ protocol: opts.hubProtocol ?? "1.30" }))
     .onHub("hub.dashboard.get", HUB_DASHBOARD)
     .onHub("hub.workitem.pr_feedback", opts.feedback ?? FEEDBACK)
     .onHub("hub.workitem.check_log", LOG)
@@ -155,7 +163,7 @@ function setup(
     <TowerProvider api={api}>
       <NavProvider>
         <StartCtx.Provider value={start}>
-          <PrFeedbackView owner="acme" repo="acme-web" number={12} project={PROJECT} />
+          <PrFeedbackView owner="acme" repo="acme-web" number={12} project={opts.project ?? PROJECT} />
         </StartCtx.Provider>
       </NavProvider>
     </TowerProvider>,
@@ -195,6 +203,24 @@ test("sessão viva: o pedido com o log e as threads marcadas (a externa fica de 
   });
   expect(await screen.findByRole("status")).toHaveTextContent("Pedido enviado à sessão viva em ctower-agents (WSL).");
   expect(api.callsTo("session.input")).toHaveLength(0);
+});
+
+test("MR do GitLab: o log do job falho entra no pedido com o hub 1.31; antes, só o nome do check", async () => {
+  const project: ProviderProject = {
+    gh_owner: "acme",
+    gh_repo: "acme-web",
+    forge: { kind: "gitlab", path: "acme/acme-web", clone_url: "https://gitlab.example.com/acme/acme-web.git" },
+  };
+  const old = setup({ project, hubProtocol: "1.30" });
+  let text = within(await openRequest(old.user)).getByRole("textbox", { name: /Pedido/ }) as HTMLTextAreaElement;
+  expect(text.value).not.toContain("erro: falhou o teste");
+  expect(old.api.hubCallsTo("hub.workitem.check_log")).toHaveLength(0);
+  cleanup();
+
+  const { api, user } = setup({ project, hubProtocol: "1.31" });
+  text = within(await openRequest(user)).getByRole("textbox", { name: /Pedido/ }) as HTMLTextAreaElement;
+  expect(text.value).toContain("<<<DADOS>>>\nlinha 1\nerro: falhou o teste\n<<<FIM DOS DADOS>>>");
+  expect(api.hubCallsTo("hub.workitem.check_log")).toHaveLength(1);
 });
 
 test("a thread externa só entra marcada; o texto editado vai como editado", async () => {

@@ -667,8 +667,8 @@ impl Ledger {
     /// busca não receba `304` e perca a mudança.
     ///
     /// No ambiente de sync de um projeto Jira (`sync_role`), cada issue que
-    /// mudou entra no outbox como `issue_mirror`, e cada MR que mudou como
-    /// `pr_mirror`, na mesma transação.
+    /// mudou entra no outbox como `issue_mirror`, e cada MR que mudou (ou
+    /// cujos checks mudaram, #134) como `pr_mirror`, na mesma transação.
     pub fn apply_github(&self, s: &GithubSnapshot) -> Result<GithubApplied> {
         self.apply_snapshot(s, true)
     }
@@ -694,6 +694,8 @@ impl Ledger {
         // PRs da branch de integração do modo autônomo (#181), tratados
         // depois dos PRs das issues.
         let mut integration = Vec::new();
+        // MRs que vão ao outbox do espelho (projeto Jira no ambiente de sync).
+        let mut to_mirror: Vec<i64> = Vec::new();
         for pr in &s.prs {
             // PR para a branch de um épico: é da sub-issue, nunca do épico
             // (nem em revisão nem concluído pelos gatilhos comuns).
@@ -721,7 +723,8 @@ impl Ledger {
             let prev = self.gh().upsert_pr(s.project_id, pr, s.synced_at)?;
             out.prs += 1;
             if mirror && before.as_ref() != Some(pr) {
-                self.enqueue_pr_row(&owner, &repo, pr)?;
+                // Vai ao outbox no fim, depois dos checks (#134).
+                to_mirror.push(pr.number);
                 out.mirrored_prs += 1;
             }
             let trigger = match route {
@@ -834,8 +837,15 @@ impl Ledger {
         }
 
         if let Some(c) = &s.pr_checks {
-            self.gh().apply_checks(s.project_id, c, s.synced_at)?;
+            let removed = self.gh().apply_checks(s.project_id, c, s.synced_at)?;
+            // Checks que mudaram ou saíram sem o MR mudar também sobem
+            // (#134).
+            if mirror {
+                to_mirror.extend(c.updates.iter().map(|u| u.pr_number));
+                to_mirror.extend(removed);
+            }
         }
+        self.enqueue_pr_numbers(s.project_id, &to_mirror)?;
         if finish {
             self.gh().finish_ok(s)?;
         }

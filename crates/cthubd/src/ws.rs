@@ -520,7 +520,9 @@ pub(crate) fn last_lines(s: &str, n: usize) -> &str {
 /// `hub.workitem.check_log { owner, repo, number, job_id }` (#131): fim do
 /// log de um job do GitHub Actions, lido na hora com o token do hub. Só de
 /// um job que está nos checks do espelho de um PR aberto do item: não serve
-/// para ler logs arbitrários. Nada do log fica no hub.
+/// para ler logs arbitrários. Nada do log fica no hub. Job do pipeline de
+/// um MR do GitLab (#134): pedido ao ambiente de sync do projeto
+/// (`tracker.check_log`), que lê pelo glab.
 async fn workitem_check_log(st: &HubState, p: Value) -> RpcResult {
     let (owner, repo) = (
         str_param(&p, "owner")?.to_string(),
@@ -557,8 +559,31 @@ async fn workitem_check_log(st: &HubState, p: Value) -> RpcResult {
         })
         .await
         .map_err(|e| (-32603, e.to_string()))??;
-    if project.forge.kind() != ct_core::ForgeKind::Github {
-        return Err((-32000, "o log de checks só vem do GitHub Actions".into()));
+    if project.forge.kind() == ct_core::ForgeKind::Gitlab {
+        // Job do pipeline do MR (#134): o hub não alcança o GitLab; o
+        // ambiente de sync do projeto lê pelo glab e confere de novo que o
+        // job está no espelho dele.
+        let env = project.sync_env_id.clone().ok_or_else(|| {
+            (
+                -32000,
+                "projeto GitLab sem ambiente de sync: o log é lido por ele".to_string(),
+            )
+        })?;
+        let params = json!({
+            "owner": project.gh_owner, "repo": project.gh_repo, "number": number,
+            "job_id": job_id, "max_bytes": CHECK_LOG_BYTES,
+        });
+        let v = call_env(st, env, "tracker.check_log", params).await?;
+        return Ok(json!(HubCheckLog {
+            pr_number,
+            job_id,
+            name: check.name,
+            url: check.url,
+            text: v
+                .get("text")
+                .and_then(Value::as_str)
+                .map(|t| last_lines(t, CHECK_LOG_LINES).to_string()),
+        }));
     }
     let gh = st.github.clone().ok_or_else(|| {
         (
@@ -5515,6 +5540,13 @@ pub(crate) mod tests {
                 }
                 let r = if v["method"] == "session.kill" {
                     json!({ "id": v["id"], "error": { "code": -32000, "message": "sessão não está rodando" } })
+                } else if v["method"] == "tracker.check_log" {
+                    // Log de um job do GitLab (#134): 300 linhas.
+                    let text: String = (1..=300).map(|i| format!("linha {i}\n")).collect();
+                    json!({ "id": v["id"], "result": {
+                        "pr_number": 77, "job_id": v["params"]["job_id"], "name": "test",
+                        "url": null, "text": text,
+                    } })
                 } else if v["method"] == "tracker.issue_body" {
                     // "Ver issue" de projeto Jira (#434): 7 com descrição em
                     // wiki markup, 8 sem descrição, o resto com a senha recusada.
@@ -5847,6 +5879,129 @@ pub(crate) mod tests {
                 .as_str()
                 .unwrap()
                 .contains("GitHub desativada"),
+            "{v}"
+        );
+    }
+
+    /// #134: o log de um job do pipeline do MR do GitLab vem do ambiente de
+    /// sync pelo canal, só para um job que está nos checks do espelho.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn check_log_do_gitlab_pelo_ambiente_de_sync() {
+        let (st, _cookie) = hub_web();
+        let url = spawn_server(&st).await;
+        let mut ui = Ui::new(&url).await;
+        let (jira, gitlab) = conexoes_acme(&st);
+        let v = ui
+            .call(
+                "hub.projects.add",
+                json!({
+                    "tracker": { "kind": "jira", "project_key": "PROJ", "jql": "",
+                                 "active_sprint_only": true, "connection": jira },
+                    "forge": { "kind": "gitlab", "clone_url": "git@gitlab.example.com:acme/app.git",
+                               "connection": gitlab }
+                }),
+            )
+            .await;
+        assert!(v["result"].is_object(), "{v}");
+        st.hub.lock().ingest("env-x", "x", &[]).unwrap();
+        let v = ui
+            .call(
+                "hub.assignments.add",
+                json!({ "owner": "acme", "repo": "app", "env": "env-x" }),
+            )
+            .await;
+        assert_eq!(v["result"]["sync_env"], true, "{v}");
+        // O MR com o job falho chega pelo espelho do ambiente de sync.
+        let check = ct_ledger::PrCheck {
+            name: "test".into(),
+            source: ct_ledger::CheckSource::CheckRun,
+            conclusion: Some("failure".into()),
+            url: Some("https://gitlab.example.com/acme/app/-/jobs/31".into()),
+            job_id: Some(31),
+        };
+        let mr = ct_ledger::SyncChange::PrMirror(ct_ledger::PrMirrorChange {
+            owner: "acme".into(),
+            repo: "app".into(),
+            gh_number: 5,
+            pr: ct_ledger::MirrorPr {
+                number: 77,
+                head: "PROJ-5".into(),
+                base: "develop".into(),
+                state: ct_core::PrState::Open,
+                url: "https://gitlab.example.com/acme/app/-/merge_requests/77".into(),
+                updated_at: 1,
+                head_sha: Some("abc".into()),
+            },
+            feedback: Some(ct_ledger::MirrorFeedback {
+                checks: Some(ct_ledger::PrChecks {
+                    pr_number: 77,
+                    head: "PROJ-5".into(),
+                    base: "develop".into(),
+                    head_sha: "abc".into(),
+                    state: ct_ledger::ChecksState::Failure,
+                    checks: vec![check],
+                    synced_at: 1,
+                    runs_etag: None,
+                    status_etag: None,
+                }),
+                reviews_read_at: None,
+                threads: vec![],
+                changes_requested: vec![],
+            }),
+        });
+        let r = st
+            .hub
+            .lock()
+            .ingest(
+                "env-x",
+                "x",
+                &[ct_ledger::OutboxEntry {
+                    seq: 1,
+                    created_at: 1,
+                    change: mr,
+                }],
+            )
+            .unwrap();
+        assert_eq!(r.applied, 1);
+        let p = |job: i64| json!({ "owner": "acme", "repo": "app", "number": 5, "job_id": job });
+        let fb = ui
+            .call(
+                "hub.workitem.pr_feedback",
+                json!({ "owner": "acme", "repo": "app", "number": 5 }),
+            )
+            .await;
+        assert_eq!(fb["result"]["checks"][0]["checks"][0]["job_id"], 31, "{fb}");
+
+        // Ambiente de sync fora do ar: o erro do canal.
+        let v = ui.call("hub.workitem.check_log", p(31)).await;
+        assert_eq!(
+            v["error"]["code"],
+            crate::channel::CHANNEL_ENV_OFFLINE,
+            "{v}"
+        );
+        let _env = fake_env(&st, &url, "env-x").await;
+        let v = ui.call("hub.workitem.check_log", p(31)).await;
+        let r = &v["result"];
+        assert_eq!(
+            (r["pr_number"].as_i64(), r["job_id"].as_i64()),
+            (Some(77), Some(31)),
+            "{v}"
+        );
+        assert_eq!(r["name"], "test", "{v}");
+        assert_eq!(
+            r["url"], "https://gitlab.example.com/acme/app/-/jobs/31",
+            "{v}"
+        );
+        let text = r["text"].as_str().unwrap();
+        assert_eq!(text.lines().count(), CHECK_LOG_LINES, "{v}");
+        assert!(text.ends_with("linha 300\n"));
+        // Job fora do espelho: recusa no hub, sem ir ao ambiente.
+        let v = ui.call("hub.workitem.check_log", p(32)).await;
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("não está nos checks"),
             "{v}"
         );
     }

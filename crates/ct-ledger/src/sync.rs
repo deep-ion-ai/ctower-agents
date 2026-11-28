@@ -190,6 +190,29 @@ pub struct PrMirrorChange {
     /// Número do work item dono do MR.
     pub gh_number: i64,
     pub pr: MirrorPr,
+    /// Checks do head e review do MR no espelho do ambiente (#134), a
+    /// fotografia inteira. Ausente = ambiente anterior à #134: o hub não
+    /// mexe no que tinha; o hub anterior ignora o campo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<MirrorFeedback>,
+}
+
+/// Checks e review de um MR no espelho do ambiente de sync (#134), no
+/// formato do GitHub (#129, #130).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirrorFeedback {
+    /// Checks do head; `None` = nenhum no espelho (MR não aberto, ou ainda
+    /// não lidos): o hub apaga os que tinha.
+    #[serde(default)]
+    pub checks: Option<crate::PrChecks>,
+    /// `updated_at` do MR na última leitura das discussões; `None` = ainda
+    /// não lidas (o hub mantém as que tinha).
+    #[serde(default)]
+    pub reviews_read_at: Option<i64>,
+    #[serde(default)]
+    pub threads: Vec<crate::ReviewThread>,
+    #[serde(default)]
+    pub changes_requested: Vec<crate::ChangesRequest>,
 }
 
 /// Fim de um ciclo de sync do ambiente de sync, com ou sem erro, e a
@@ -956,6 +979,7 @@ mod tests {
                 updated_at: 2,
                 head_sha: None,
             },
+            feedback: None,
         });
         let st = |err: Option<&str>| {
             SyncChange::TrackerStatus(TrackerStatusChange {

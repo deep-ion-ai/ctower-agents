@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test } from "vitest";
 import { FakeDaemonApi } from "../api/fake";
@@ -16,6 +16,7 @@ import {
   sortChecks,
 } from "./pr-feedback";
 import { PrFeedbackView } from "./PrFeedbackView";
+import type { ProviderProject } from "../util/item";
 
 afterEach(() => resetPicks());
 
@@ -91,7 +92,13 @@ const LOG: HubCheckLog = {
 };
 
 function setup(
-  opts: { protocol?: string; web?: boolean; feedback?: HubPrFeedback; log?: HubCheckLog | (() => never) } = {},
+  opts: {
+    protocol?: string;
+    web?: boolean;
+    feedback?: HubPrFeedback;
+    log?: HubCheckLog | (() => never);
+    project?: ProviderProject;
+  } = {},
 ) {
   const api = new FakeDaemonApi().on("dashboard.get", dashboard()).withHub("ws://hub.example:7879/ws", true);
   if (opts.web) api.asWeb();
@@ -103,7 +110,7 @@ function setup(
   render(
     <TowerProvider api={api}>
       <NavProvider>
-        <PrFeedbackView owner="acme" repo="acme-web" number={12} project={PROJECT} />
+        <PrFeedbackView owner="acme" repo="acme-web" number={12} project={opts.project ?? PROJECT} />
       </NavProvider>
     </TowerProvider>,
   );
@@ -166,6 +173,37 @@ test("log que sumiu do GitHub: aviso, sem erro", async () => {
   const checks = await screen.findByRole("group", { name: "Checks do PR #40" });
   await user.click(within(checks).getByRole("button", { name: "Ver log" }));
   expect(await screen.findByText(/O log não existe mais no GitHub/)).toBeInTheDocument();
+});
+
+test("MR do GitLab: o log do job vem do hub 1.31; antes, só o link; discussão geral sem arquivo", async () => {
+  const project: ProviderProject = {
+    gh_owner: "acme",
+    gh_repo: "acme-web",
+    forge: { kind: "gitlab", path: "acme/acme-web", clone_url: "https://gitlab.example.com/acme/acme-web.git" },
+  };
+  const general: ReviewThread = { ...THREADS[0], id: "g1", path: "", line: null, author: "fulano", external: false };
+  const feedback: HubPrFeedback = {
+    ...FEEDBACK,
+    prs: [{ ...FEEDBACK.prs[0], threads: [...FEEDBACK.prs[0].threads, general] }],
+  };
+  const old = setup({ project, protocol: "1.30", feedback });
+  const checks = await screen.findByRole("group", { name: "Checks do MR !40" });
+  expect(within(checks).queryByRole("button", { name: "Ver log" })).not.toBeInTheDocument();
+  expect(within(checks).getAllByRole("button", { name: /no GitLab/ }).length).toBeGreaterThan(0);
+  const box = screen.getByRole("group", { name: "Threads não resolvidas do MR !40" });
+  const legends = within(box)
+    .getAllByRole("group")
+    .map((f) => f.querySelector("legend")?.textContent);
+  expect(legends).toContain("(comentários gerais do MR)");
+  expect(within(box).getByRole("checkbox", { name: /, geral, de fulano/ })).toBeInTheDocument();
+  expect(old.api.hubCallsTo("hub.workitem.check_log")).toHaveLength(0);
+  cleanup();
+
+  const { api, user } = setup({ project, protocol: "1.31", feedback });
+  const c = await screen.findByRole("group", { name: "Checks do MR !40" });
+  await user.click(within(c).getAllByRole("button", { name: "Ver log" })[0]);
+  expect(await screen.findByText(/erro: falhou o teste/)).toBeInTheDocument();
+  expect(api.hubCallsTo("hub.workitem.check_log")).toHaveLength(1);
 });
 
 test("threads não resolvidas por arquivo, com a caixa do envio (externa desmarcada)", async () => {
