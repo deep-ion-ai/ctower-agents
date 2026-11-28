@@ -1080,6 +1080,92 @@ mod tests {
         assert_eq!(s.since, Some(NOW - 3 * DAY_MS));
     }
 
+    /// #349: o PR aberto no espelho de quem não está mais na observação
+    /// pela branch (concluído sem branch, aguardando o épico com o PR de
+    /// outra branch) é relido pelo número no sync do hub; mesclado ou
+    /// fechado no GitHub, o "PR #n aberto sem atualização" some no ciclo
+    /// seguinte.
+    #[test]
+    fn pr_relido_pelo_numero_tira_o_alerta() {
+        use ct_gh::fake::{fake_gh, FakeGitHub, FAKE_GH_TOKEN_TIMEOUT};
+        use ct_gh::sync::{closed_since, fetch, issues_path, pull_path};
+        use ct_gh::{GhClient, GhConfig};
+        use serde_json::json;
+
+        let h = H::new(open(&[1, 2]));
+        let a = h.item(1, "issue", "concluido", 30 * DAY_MS);
+        let b = h.item(2, "issue", "aguardando_epico", 30 * DAY_MS);
+        h.hub
+            .conn
+            .execute(
+                "UPDATE work_item SET branch = 'feat/2-nova' WHERE id = ?1",
+                [b],
+            )
+            .unwrap();
+        for (n, wi, head) in [(11, a, "feat/1-x"), (12, b, "feat/2-antiga")] {
+            h.hub
+                .conn
+                .execute(
+                    "INSERT INTO pr_cache (project_id, number, work_item_id, head, base, state,
+                                           url, updated_at, synced_at)
+                     VALUES (?1, ?2, ?3, ?4, 'develop', 'open', 'u', ?5, 0)",
+                    params![h.pid, n, wi, head, NOW - 20 * DAY_MS],
+                )
+                .unwrap();
+        }
+        let stale = |r: &HubHealth| -> Vec<Option<String>> {
+            r.signals
+                .iter()
+                .filter(|s| s.kind == PrSemAndamento)
+                .map(|s| s.detail.clone())
+                .collect()
+        };
+        assert_eq!(
+            stale(&h.health()),
+            vec![
+                Some("PR #11 aberto sem atualização".into()),
+                Some("PR #12 aberto sem atualização".into())
+            ]
+        );
+
+        let input = crate::sync_input_from_hub(&h.hub, h.pid, NOW).unwrap();
+        assert!(input.work_items.is_empty());
+        assert_eq!(
+            input.open_prs.iter().map(|p| p.number).collect::<Vec<_>>(),
+            vec![11, 12]
+        );
+
+        let d = tempfile::tempdir().unwrap();
+        let gh = FakeGitHub::start("tok");
+        let bin = fake_gh(d.path(), "tok");
+        let api = GhClient::new(
+            GhConfig::new(&gh.url(), bin.to_str().unwrap())
+                .with_token_timeout(FAKE_GH_TOKEN_TIMEOUT),
+        );
+        gh.set(&issues_path("o", "a", "open", None), json!([]));
+        gh.set(
+            &issues_path("o", "a", "closed", Some(&closed_since(NOW))),
+            json!([]),
+        );
+        let pr = |n: i64, head: &str, merged: bool| {
+            json!({
+                "number": n, "state": "closed",
+                "merged_at": if merged { json!("2026-10-15T11:00:00Z") } else { json!(null) },
+                "head": { "ref": head, "sha": format!("sha-{n}") }, "base": { "ref": "develop" },
+                "html_url": format!("https://github.com/o/a/pull/{n}"),
+                "updated_at": "2026-10-15T11:00:00Z",
+            })
+        };
+        gh.set(&pull_path("o", "a", 11), pr(11, "feat/1-x", true));
+        gh.set(&pull_path("o", "a", 12), pr(12, "feat/2-antiga", false));
+        let snap = fetch(&api, &input).unwrap();
+        assert_eq!(snap.prs.len(), 2);
+        h.hub.apply_github(&snap, "hub").unwrap();
+
+        assert!(stale(&h.health()).is_empty());
+        assert!(h.hub.open_prs(h.pid).unwrap().is_empty());
+    }
+
     #[test]
     fn prs_decisoes_e_sessoes() {
         let mut h = H::new(open(&[1, 2, 3, 4]));
