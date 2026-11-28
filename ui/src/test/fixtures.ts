@@ -4,6 +4,7 @@ import type {
   DashboardWorkItem,
   EnvInfo,
   EnvResources,
+  MachineResources,
   HubConfigStatus,
   IssueMeta,
   Project,
@@ -495,6 +496,27 @@ export function envResources(p: Partial<EnvResources> = {}): EnvResources {
       },
     ],
     collected_at: NOW,
+    ...p,
+  };
+}
+
+/**
+ * `hub.resources.get` (#379) de uma máquina fictícia do hub: a pasta de
+ * dados (com o `hub.db`) e a de configuração no mesmo volume, folgado, e a
+ * memória em 92% (aviso).
+ */
+export function hubMachine(p: Partial<MachineResources> = {}): MachineResources {
+  const m = envResources().machine;
+  return {
+    ...m,
+    hostname: "acme-hub",
+    kernel: "6.8.0-generic",
+    virtualized: null,
+    memory: { total: 8 * GB, used: 7.36 * GB, available: 0.64 * GB, swap: { total: 0, used: 0 } },
+    volumes: [
+      { mount: "/srv", total: 200 * GB, free: 120 * GB, roles: ["data", "config"] },
+      { mount: "/", total: 50 * GB, free: 30 * GB, roles: ["root"] },
+    ],
     ...p,
   };
 }

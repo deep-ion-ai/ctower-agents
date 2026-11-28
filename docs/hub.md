@@ -823,6 +823,8 @@ O hub guarda o último retrato de cada ambiente (`env.resources` e `env.resource
 
 `hub.resources.get` (hub 1.30, também na web, sem parâmetros) devolve o `MachineResources` da máquina do `cthubd`, lido na hora. Os volumes trazem os papéis `config` (pasta de configuração do hub), `data` (pasta de dados, com o `hub.db`), `docs` (o `docs_dir`, se configurado) e `root`, sem repetir o ponto de montagem.
 
+Na UI (#382), **Hub › Recursos** mostra essa máquina com os mesmos cartões da seção Recursos do ambiente (Sistema, CPU, Memória e Discos) e relê o `hub.resources.get` a cada 5 s enquanto está na tela; também na web. **Manutenção › Visão geral** tem a tabela **Recursos**: uma linha por ambiente (pelo `HubEnv.resources`, sem chamar os ambientes) e uma para o hub, com o disco livre do volume dos worktrees (no hub, o do `hub.db`), a memória usada, o load e a idade do retrato, com os tons de aviso e de crítico. Sem hub conectado, a tabela mostra só os ambientes conectados direto, lendo o `env.resources` de cada um.
+
 ### Orçamento do piloto automático (`hub.autopilot.policy.*`)
 
 Hub 1.14 (#180, épico #178). Uma política por conta do Claude Code diz se uma sessão **autônoma** nova pode começar agora. A cota é da conta, então a política limita até onde as sessões autônomas podem levar o uso da conta, não quanto elas gastam; ela só barra o início de issues novas, nunca interrompe a que está rodando. **Conta sem política = piloto automático desligado.** Edita-se no app desktop em **Hub › Piloto automático › Orçamento do plano**, com a prévia "agora pode usar até X%" (a seção não existe na web, que só vê a conta anonimizada).

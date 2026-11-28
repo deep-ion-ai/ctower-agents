@@ -28,6 +28,7 @@ test("sem hub e sem ambiente: telas e comandos", () => {
     "Hub › Visão geral",
     "Hub › Propostas do gestor",
     "Hub › Saúde dos projetos",
+    "Hub › Recursos",
     "Hub › Quarentena",
     "Hub › Conexões",
     "Hub › Projetos e atribuições",
@@ -208,6 +209,7 @@ test("web: sem os lugares e comandos exclusivos do desktop (#201)", () => {
     "Hub › Visão geral",
     "Hub › Propostas do gestor",
     "Hub › Saúde dos projetos",
+    "Hub › Recursos",
     "Hub › Quarentena",
     "Hub › Projetos e atribuições",
     "Hub › Ambientes",
@@ -355,4 +357,14 @@ test("Adicionar issue pelo ID (#150): só no projeto Jira, só buscando, também
       screen: { name: "project", env: "wsl", projectId: 7, owner: "grupo/projeto", repo: "app" },
     });
   }
+});
+
+test("recursos (#382): Hub › Recursos e a Visão geral da Manutenção achadas por disco e memória", () => {
+  const items = byKind(paletteItems(src()), "place");
+  const hub = items.find((i) => i.label === "Hub › Recursos");
+  expect(hub?.keywords).toMatch(/disco.*memória.*cpu/);
+  expect(hub?.action).toMatchObject({ type: "place", place: { open: { tab: { id: "hub:resources", screen: { name: "hub", section: "resources" } } } } });
+  expect(items.find((i) => i.label === "Manutenção › Visão geral")?.keywords).toMatch(/recursos.*disco.*memória/);
+  // Na web, a seção do hub fica (só leitura).
+  expect(byKind(paletteItems({ ...src(), web: true }), "place").map((i) => i.label)).toContain("Hub › Recursos");
 });

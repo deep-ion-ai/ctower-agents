@@ -5,7 +5,14 @@
 // da barra de atividades usam as mesmas linhas e a mesma contagem.
 import { useMemo } from "react";
 import type { EnvStatus, EnvView, UiUpdate } from "../api/types";
-import type { EnvInfo } from "../protocol/gen";
+import type { EnvInfo, MachineResources, Volume, VolumeRole } from "../protocol/gen";
+import {
+  DEFAULT_RESOURCE_THRESHOLDS,
+  diskTone,
+  memoryTone,
+  type ResourceThresholds,
+  type ResourceTone,
+} from "../resources/resources";
 import type { CleanupSummary, HubEnv, HubUpdateStatus } from "../protocol/hub-gen";
 import { useTower } from "../state/tower";
 
@@ -105,4 +112,111 @@ export function useMaintenanceOverview(): { rows: MaintenanceEnvRow[]; pending: 
     const rows = maintenanceRows({ envs, status, infos, hubEnvs, envByDaemon });
     return { rows, pending: maintenancePendingCount(rows, uiUpdate, hubUpdate) };
   }, [envs, status, infos, hubEnvs, envByDaemon, uiUpdate, hubUpdate]);
+}
+
+// ---------------------------------------------------------------------------
+// Recursos (#382, épico #376): uma linha por ambiente mais a do hub, com o
+// disco do volume que importa, a memória, o load e a idade do retrato.
+
+/** Por que a linha não tem números: o "—" e a dica de cada caso. */
+export type ResourceMissing =
+  /** Versão sem o retrato ou sem `env.resources`/`hub.resources.get`. */
+  | "outdated"
+  /** O hub não conhece este ambiente (ou ainda não respondeu). */
+  | "no-hub-data"
+  /** Leitura direta: o ambiente não responde. */
+  | "offline"
+  /** Primeira leitura ainda a caminho. */
+  | "loading";
+
+export interface ResourceRow {
+  /** Chave estável: a da linha da Visão geral ou `hub`. */
+  key: string;
+  name: string;
+  kind: "env" | "hub";
+  /** Ambiente nesta UI (a linha abre a seção Recursos dele); `undefined` = só o hub o conhece. */
+  uiEnv?: string;
+  machine?: MachineResources;
+  /** Volume do disco da coluna: o dos worktrees (no hub, o do `hub.db`). */
+  disk?: Volume;
+  /** Quando o retrato foi obtido (ms): `reported_at` do hub ou a hora da leitura direta. */
+  at?: number;
+  missing?: ResourceMissing;
+  diskTone: ResourceTone;
+  memoryTone: ResourceTone;
+}
+
+/** Leitura direta (`env.resources`, `hub.resources.get`) com a hora em que chegou. */
+export interface MachineReading {
+  machine?: MachineResources;
+  /** Hora local da última leitura boa. */
+  at?: number;
+  missing?: ResourceMissing;
+}
+
+/** Volume com o papel; o da raiz quando nenhum tem. */
+export function volumeFor(m: MachineResources, role: VolumeRole): Volume | undefined {
+  return m.volumes.find((v) => v.roles.includes(role)) ?? m.volumes.find((v) => v.roles.includes("root"));
+}
+
+function resourceRow(
+  base: Pick<ResourceRow, "key" | "name" | "kind" | "uiEnv">,
+  r: MachineReading,
+  role: VolumeRole,
+  t: ResourceThresholds,
+): ResourceRow {
+  const m = r.machine;
+  const disk = m ? volumeFor(m, role) : undefined;
+  return {
+    ...base,
+    machine: m,
+    disk,
+    at: m ? r.at : undefined,
+    missing: m ? undefined : (r.missing ?? "loading"),
+    diskTone: disk ? diskTone(disk, t) : "ok",
+    memoryTone: m ? memoryTone(m.memory, t) : "ok",
+  };
+}
+
+export interface ResourceRowsInput {
+  rows: MaintenanceEnvRow[];
+  /** Hub conectado: os ambientes vêm do retrato do hub (`HubEnv.resources`). */
+  hubConnected: boolean;
+  /** `hub.resources.get`; só com o hub conectado. */
+  hub?: MachineReading;
+  /** Sem hub: `env.resources` lido direto, por id do ambiente na UI. */
+  direct?: Record<string, MachineReading>;
+  thresholds?: ResourceThresholds;
+}
+
+/**
+ * Linhas da tabela Recursos. Com o hub conectado: todos os ambientes da
+ * Visão geral pelo último retrato no hub (sem chamar os ambientes) e, no
+ * fim, a máquina do hub. Sem hub: só os ambientes conectados direto a esta
+ * UI, pelo `env.resources`.
+ */
+export function resourceRows(i: ResourceRowsInput): ResourceRow[] {
+  const t = i.thresholds ?? DEFAULT_RESOURCE_THRESHOLDS;
+  if (!i.hubConnected) {
+    return i.rows
+      .filter((r) => r.uiEnv !== undefined && r.connected)
+      .map((r) =>
+        resourceRow({ key: r.key, name: r.name, kind: "env", uiEnv: r.uiEnv }, i.direct?.[r.uiEnv!] ?? {}, "worktrees", t),
+      );
+  }
+  const out = i.rows.map((r) => {
+    const snap = r.hub?.resources;
+    const reading: MachineReading = snap
+      ? { machine: snap.machine, at: snap.reported_at }
+      : { missing: r.hub ? "outdated" : "no-hub-data" };
+    return resourceRow({ key: r.key, name: r.name, kind: "env", uiEnv: r.uiEnv }, reading, "worktrees", t);
+  });
+  out.push(resourceRow({ key: "hub", name: "Hub", kind: "hub" }, i.hub ?? {}, "data", t));
+  return out;
+}
+
+/** O pior dos dois tons (o da linha). */
+export function worstTone(a: ResourceTone, b: ResourceTone): ResourceTone {
+  const rank: Record<ResourceTone, number> = { ok: 0, aviso: 1, critico: 2 };
+  return rank[a] >= rank[b] ? a : b;
 }
