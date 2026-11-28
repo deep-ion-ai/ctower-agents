@@ -5,7 +5,8 @@ import type { Severity } from "./Severity";
 
 /**
  * Um sinal. Projeto, número e título faltam quando o sinal não é de um
- * work item (`ambiente_mudo` não tem projeto; `nao_triado`,
+ * work item (`ambiente_mudo`, `disco_baixo` e `memoria_alta` não têm
+ * projeto; `nao_triado`,
  * `github_sem_sync` e `rastreador_sem_sync` não têm número).
  */
 export type HealthSignal = { kind: HealthKind, severity: Severity, owner: string | null, repo: string | null, number: number | null, 
@@ -26,6 +27,7 @@ value: string,
  */
 threshold: string, detail: string | null, 
 /**
- * Ambiente do sinal (`ambiente_mudo`, sessões).
+ * Ambiente do sinal (`ambiente_mudo`, sessões, `disco_baixo` e
+ * `memoria_alta`; nestes dois, ausente = a máquina do hub).
  */
 env: string | null, };

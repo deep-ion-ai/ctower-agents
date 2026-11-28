@@ -131,9 +131,11 @@ fn project(
 /// `GET /agent/v1/overview`.
 pub(crate) async fn overview(State(st): State<HubState>, headers: HeaderMap) -> Response {
     let (t, gh) = (st.health.clone(), st.gh_sync_interval_secs);
+    // A máquina do hub (#380), lida fora do lock do `hub.db`.
+    let machine = crate::resources::read(st.resources.clone()).await;
     with_hub(st, headers, move |h| {
         let v = h
-            .agent_overview(&t, gh, ct_core::now_ms())
+            .agent_overview(&t, gh, machine, ct_core::now_ms())
             .map_err(internal)?;
         Ok(Json(v).into_response())
     })
@@ -236,6 +238,7 @@ pub(crate) async fn health(
     Query(q): Query<HealthParams>,
 ) -> Response {
     let (t, gh) = (st.health.clone(), st.gh_sync_interval_secs);
+    let machine = crate::resources::read(st.resources.clone()).await;
     with_hub(st, headers, move |h| {
         let min_severity = q
             .min_severity
@@ -246,6 +249,7 @@ pub(crate) async fn health(
         let f = HealthFilter {
             project: project(q.owner, q.repo)?,
             min_severity,
+            hub_machine: machine,
         };
         let v = h.health(&t, gh, &f, ct_core::now_ms()).map_err(internal)?;
         Ok(Json(v).into_response())
