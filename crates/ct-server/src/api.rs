@@ -170,6 +170,8 @@ mod export {
         ct_sync::ProjectSync::export_all_to(&dir).unwrap();
         ct_sessions::GestorScope::export_all_to(&dir).unwrap();
         ct_sessions::RemoteControlEnable::export_all_to(&dir).unwrap();
+        // Envio ao agente (#132).
+        ct_sessions::feedback::FeedbackSent::export_all_to(&dir).unwrap();
         ct_sessions::Shell::export_all_to(&dir).unwrap();
         ct_sessions::docs::DocsDir::export_all_to(&dir).unwrap();
         // Visualizador de markdown (#167).

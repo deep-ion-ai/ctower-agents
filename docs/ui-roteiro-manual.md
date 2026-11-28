@@ -436,3 +436,15 @@ Pré-requisito: hub 1.30 com a integração do GitHub ligada e um projeto GitHub
 4. Na **Visão geral** do projeto, no cartão **Revisões**, abra "Checks e review do PR" na linha da issue. **Esperado:** o mesmo conteúdo; a leitura só acontece ao abrir. Desmarque uma thread aqui e volte à aba da issue: a seleção é a mesma.
 5. Na PWA (celular), abra a issue e o cartão. **Esperado:** checks, threads e "Ver log" funcionam pelo hub. Com o hub anterior ao 1.30, a seção some da issue e o cartão pede para atualizar o hub.
 6. Um commit status externo que falhou (sem job do Actions) mostra só "Ver no GitHub ↗", que abre a página do check.
+
+## 30. Enviar ao agente (#132)
+
+Pré-requisito: o da seção 29, com o ambiente 2.30 ou maior e uma sessão do item viva nele.
+
+1. Na aba do item, em "Checks e review", veja a linha "Vai: 1 check falho e 1 thread." abaixo das threads. Marque a thread externa. **Esperado:** a linha passa a "2 threads (1 externa)".
+2. Clique **Enviar ao agente…**. **Esperado:** "Montando o pedido…" e depois o texto: a instrução "Corrija e responda nas threads.", o aviso dos dados, o check falho com o fim do log e as threads marcadas, cada log e comentário entre `<<<DADOS>>>` e `<<<FIM DOS DADOS>>>`; o destino "Sessão viva em …" marcado e o tamanho em KB.
+3. Edite o texto e clique **Enviar**. **Esperado:** "Pedido enviado à sessão viva em …" com **Abrir o terminal**; no terminal, o pedido colado de uma vez e enviado. Na linha do tempo do item (após o sync), o evento `pr_feedback_sent` com "via: input" e o resumo, sem o log (`sqlite3 ledger.db "select payload from event where type='pr_feedback_sent'"` sem trecho do log nem dos comentários).
+4. Encerre a sessão e envie de novo. **Esperado:** "O item não tem sessão viva." e "Retomar a última sessão…" marcado; **Enviar** retoma a sessão com o pedido como prompt e abre o terminal; evento com "via: resume".
+5. Escolha **Iniciar uma nova sessão** e **Continuar na modal**. **Esperado:** a modal de início com o pedido no fim do prompt; ao iniciar, evento com "via: start". Cancelar a modal não envia nada.
+6. Com um ambiente anterior ao 2.30: a sessão viva e a retomada mostram "Atualize o ambiente …" e o **Enviar** fica desligado; a sessão nova continua.
+7. Na PWA (celular), repita o passo 3. **Esperado:** o envio vai pelo hub; ao retomar, liga o Remote Control.

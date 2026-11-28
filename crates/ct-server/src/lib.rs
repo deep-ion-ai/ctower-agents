@@ -110,7 +110,11 @@ pub(crate) use ct_http::{bearer_ok, unauthorized};
 /// erro `AGENT_TOKEN_MISSING` (-32054) do `session.start_project` com
 /// `epic_plan` sem token de agente; e o pedido do token de agente ao hub no
 /// `GET /sync/config`.
-pub const PROTOCOL_VERSION: &str = "2.29";
+/// 2.30 (#132): `session.feedback { session_id, text, sent }` (também pelo
+/// canal do hub), o envio ao agente com os checks e o review do PR colado na
+/// sessão viva, e `feedback` no `session.resume`/`session.start`; os três
+/// gravam o evento `pr_feedback_sent` com o resumo, sem o texto.
+pub const PROTOCOL_VERSION: &str = "2.30";
 
 #[derive(Clone)]
 pub struct AppState {
