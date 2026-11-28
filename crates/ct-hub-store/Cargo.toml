@@ -12,6 +12,8 @@ license.workspace = true
 ct-core.workspace = true
 ct-gh.workspace = true
 ct-ledger.workspace = true
+# Só os tipos do retrato dos recursos (#379), sem a coleta (sysinfo).
+ct-resources.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -21,7 +23,7 @@ uuid.workspace = true
 ts-rs = { workspace = true, optional = true }
 
 [features]
-ts = ["dep:ts-rs", "ct-core/ts", "ct-ledger/ts"]
+ts = ["dep:ts-rs", "ct-core/ts", "ct-ledger/ts", "ct-resources/ts"]
 
 [dev-dependencies]
 ct-gh = { workspace = true, features = ["test-support"] }

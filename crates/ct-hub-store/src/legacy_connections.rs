@@ -469,7 +469,7 @@ mod tests {
              issue view ACME-<n> --plain"
         );
         let overview = hub
-            .agent_overview(&crate::HealthThresholds::default(), 0, MIL)
+            .agent_overview(&crate::HealthThresholds::default(), 0, None, MIL)
             .unwrap();
         assert_eq!(overview.projects[0].issue_view, view);
         let project = hub

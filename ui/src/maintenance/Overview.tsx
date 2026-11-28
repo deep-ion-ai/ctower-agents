@@ -11,6 +11,7 @@ import { useTower } from "../state/tower";
 import { humanBytes } from "../util/bytes";
 import { ago } from "../util/time";
 import { useMaintenanceOverview, type MaintenanceEnvRow } from "./overviewRows";
+import { ResourcesTable } from "./ResourcesTable";
 import { isBackupWarning, maintenanceTab } from "./sections";
 
 const short = (commit: string) => commit.slice(0, 7);
@@ -69,6 +70,7 @@ export function MaintenanceOverview() {
           </table>
         </div>
       </section>
+      <ResourcesTable rows={rows} now={now} />
       <BackupLine now={now} />
     </>
   );

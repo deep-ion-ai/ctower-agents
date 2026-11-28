@@ -227,14 +227,20 @@ fn clamp(limit: u32) -> usize {
 }
 
 impl Hub {
-    /// `GET /agent/v1/overview`.
+    /// `GET /agent/v1/overview`. `hub_machine` = a máquina do hub lida
+    /// agora, para os sinais de recursos do hub (#380).
     pub fn agent_overview(
         &self,
         t: &HealthThresholds,
         gh_interval: u64,
+        hub_machine: Option<ct_resources::MachineResources>,
         now: i64,
     ) -> Result<AgentOverview> {
-        let health = self.health(t, gh_interval, &HealthFilter::default(), now)?;
+        let f = HealthFilter {
+            hub_machine,
+            ..HealthFilter::default()
+        };
+        let health = self.health(t, gh_interval, &f, now)?;
         let mut projects = Vec::new();
         let conns = self.list_connections()?;
         for p in self.list_projects()? {

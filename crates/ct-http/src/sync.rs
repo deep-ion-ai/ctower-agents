@@ -41,6 +41,10 @@ pub const VERSION_MISMATCH: &str = "version_mismatch";
 /// (gating futuro por recurso).
 pub const CAPABILITY_VERSION_HANDSHAKE: &str = "version-handshake";
 
+/// Capacidade `resources` em `capabilities` de `env.info` (#378): o
+/// ambiente responde `env.resources`.
+pub const CAPABILITY_RESOURCES: &str = "resources";
+
 /// Versão de um lado do sync: o contrato (`protocol`) e o build (`version`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -163,6 +167,28 @@ pub struct PushRequest {
     /// o hub mantém o que tinha.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<ct_core::plan::EnvPlanReport>,
+    /// Retrato dos recursos da máquina (#379): máquina e uso do disco pelo
+    /// Control Tower, sem os processos. Vai num intervalo próprio
+    /// (`[resources].report_interval_minutes`), não em todo envio. Ausente =
+    /// ambiente antigo, ou ainda não deu o intervalo; o hub mantém o que
+    /// tinha. Um retrato que o hub não entende (um papel de volume novo, de
+    /// um ambiente mais novo) vira ausente, sem recusar o envio.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_resources"
+    )]
+    pub resources: Option<ct_resources::ResourcesSnapshot>,
+}
+
+/// O `resources` do `PushRequest` sem derrubar o envio: o resto do envio
+/// (o outbox) vale mais que o retrato.
+fn lenient_resources<'de, D>(d: D) -> Result<Option<ct_resources::ResourcesSnapshot>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).ok())
 }
 
 /// Resposta de `POST /sync/push`.
@@ -305,5 +331,23 @@ mod tests {
         assert!(!channel_push_allowed("cleanup.status"));
         assert!(!channel_push_allowed("shell_exited"));
         assert!(channel_push_allowed("needs_human"));
+    }
+
+    /// Um retrato que o hub não entende (papel de volume novo) não recusa o
+    /// envio: vira ausente, e o outbox passa.
+    #[test]
+    fn retrato_desconhecido_nao_recusa_o_envio() {
+        let body = serde_json::json!({
+            "env_id": "e1",
+            "entries": [],
+            "pending": 3,
+            "resources": { "machine": { "volumes": [{ "roles": ["cache"] }] } },
+        });
+        let r: PushRequest = serde_json::from_value(body).unwrap();
+        assert_eq!((r.env_id.as_str(), r.pending), ("e1", 3));
+        assert!(r.resources.is_none());
+        let r: PushRequest =
+            serde_json::from_value(serde_json::json!({ "env_id": "e1", "entries": [] })).unwrap();
+        assert!(r.resources.is_none());
     }
 }

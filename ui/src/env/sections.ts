@@ -10,7 +10,9 @@ export type EnvAddr = Extract<Screen, { name: "env" }>;
 
 /**
  * Seção do detalhe do ambiente. Cada uma compõe o que já existia em outro
- * lugar: Conexão = `EnvsSettings` (só este ambiente) e o `env.info`; Hub =
+ * lugar: Conexão = `EnvsSettings` (só este ambiente) e o `env.info`;
+ * Recursos = a máquina, o uso pelo Control Tower e as sessões
+ * (`env.resources`, #381); Hub =
  * a ligação (`hub_config`), o envio (`hub_sync`, "Enviar ao hub") e o que o
  * hub sabe dele (`hub.envs.list`); Projetos = as atribuições do hub e o
  * `ProjectsSettings`; Atualização = `EnvUpdates` (só este ambiente) e os
@@ -18,13 +20,14 @@ export type EnvAddr = Extract<Screen, { name: "env" }>;
  * Configurações; Limpeza = o resumo e o atalho para Manutenção › Limpeza
  * (#22: a limpeza fica só lá).
  */
-export type EnvSection = "connection" | "hub" | "projects" | "update" | "config" | "cleanup";
+export type EnvSection = "connection" | "resources" | "hub" | "projects" | "update" | "config" | "cleanup";
 
 /** Na ordem do índice. */
-export const ENV_SECTIONS: EnvSection[] = ["connection", "hub", "projects", "update", "config", "cleanup"];
+export const ENV_SECTIONS: EnvSection[] = ["connection", "resources", "hub", "projects", "update", "config", "cleanup"];
 
 export const ENV_SECTION_LABEL: Record<EnvSection, string> = {
   connection: "Conexão",
+  resources: "Recursos",
   hub: "Hub",
   projects: "Projetos atribuídos",
   update: "Atualização",
@@ -35,7 +38,8 @@ export const ENV_SECTION_LABEL: Record<EnvSection, string> = {
 /**
  * Seções que a web (só leitura, épico #205) não mostra: a atualização e a
  * limpeza são da Manutenção, e a configuração do daemon é o escopo
- * Ambiente das Configurações, que a web não tem (`WEB_SETTINGS`).
+ * Ambiente das Configurações, que a web não tem (`WEB_SETTINGS`). Recursos
+ * é só leitura e fica (pelo `hub.env.call`).
  */
 export const DESKTOP_ONLY_ENV_SECTIONS: ReadonlySet<EnvSection> = new Set(["update", "config", "cleanup"]);
 
@@ -70,6 +74,7 @@ export const envTitle = (name: string, section?: EnvSection): string =>
 /** Outros nomes pelos quais a paleta acha a seção. */
 export const ENV_SECTION_KEYWORDS: Record<EnvSection, string> = {
   connection: "conexão url token distro wsl daemon ctowerd versão editar remover",
+  resources: "recursos disco espaço memória ram cpu load uptime processos sistema",
   hub: "hub ligar ligação envio enviar pendências token gestor agente cthubd add-env set-token",
   projects: "projetos atribuições clones",
   update: "atualizar versão canal update_ref reverter rollback",

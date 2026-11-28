@@ -436,10 +436,14 @@ impl Conn {
                         ))
                     })
                     .await?;
+                let mut capabilities = vec![ct_http::sync::CAPABILITY_VERSION_HANDSHAKE.into()];
+                if self.st.resources.is_some() {
+                    capabilities.push(ct_http::sync::CAPABILITY_RESOURCES.into());
+                }
                 Ok(json!(EnvInfo {
                     protocol: PROTOCOL_VERSION.into(),
                     version: ct_core::VERSION.into(),
-                    capabilities: vec![ct_http::sync::CAPABILITY_VERSION_HANDSHAKE.into()],
+                    capabilities,
                     commit: ct_core::BUILD_COMMIT.into(),
                     hostname: hostname(),
                     worktrees_root: sessions.config().worktrees_root.display().to_string(),
@@ -454,6 +458,22 @@ impl Conn {
                     statusline: Some(statusline),
                     test_mode: self.st.test_mode,
                 }))
+            }
+            // Recursos da máquina (#378): lê a máquina e os processos agora;
+            // o disco ocupado pelo Control Tower vem da última medição em
+            // segundo plano (nada de varrer o disco aqui).
+            "env.resources" => {
+                let Some(r) = self.st.resources.clone() else {
+                    return Err((
+                        -32000,
+                        "recursos da máquina desativados neste ambiente".into(),
+                    ));
+                };
+                tokio::task::spawn_blocking(move || r.read())
+                    .await
+                    .map_err(|e| (-32603, e.to_string()))?
+                    .map(|v| json!(v))
+                    .map_err(from_sessions)
             }
             // `env.rollback` (#328): volta à versão anterior, com a mesma
             // recusa por sessões vivas.
@@ -1805,6 +1825,90 @@ mod tests {
                 .contains("docs desligados"),
             "{v}"
         );
+        srv.env.sessions.kill(&s.id).unwrap();
+    }
+
+    /// `env.resources` (#378): a máquina, o `ct_usage` ausente antes da
+    /// primeira medição e presente depois, e a árvore de processos da
+    /// sessão viva (o agente e o filho dele), também pelo canal do hub.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn env_resources_com_maquina_uso_e_sessoes() {
+        let mut srv = Srv::linked(FakeClaude::script("sleep 30 & wait"));
+        let url = spawn_server(&srv).await;
+        let mut ui = Ui::new(&url).await;
+        // Sem o coletor: sem a capacidade, e o método recusa.
+        let v = ui.call("env.info", json!({})).await;
+        assert_eq!(v["result"]["capabilities"], json!(["version-handshake"]));
+        let v = ui.call("env.resources", json!({})).await;
+        assert_eq!(v["error"]["code"], -32000, "{v}");
+
+        let r = Arc::new(crate::resources::Resources::new(srv.env.sessions.clone()));
+        srv.state.resources = Some(Arc::clone(&r));
+        let url = spawn_server(&srv).await;
+        let mut ui = Ui::new(&url).await;
+        let v = ui.call("env.info", json!({})).await;
+        assert_eq!(
+            v["result"]["capabilities"],
+            json!(["version-handshake", "resources"])
+        );
+        let v = ui.call("env.resources", json!({})).await;
+        let res = &v["result"];
+        assert!(
+            res["machine"]["memory"]["total"].as_u64().unwrap() > 0,
+            "{v}"
+        );
+        assert!(res["machine"]["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|vol| vol["roles"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("worktrees"))));
+        assert!(res["ct_usage"].is_null(), "antes da primeira medição: {v}");
+        assert_eq!(res["sessions"], json!([]));
+        assert!(res["collected_at"].as_i64().unwrap() > 0);
+
+        // A medição (em segundo plano no daemon) aparece na leitura seguinte.
+        let s = srv.env.sessions.start(srv.env.request(1, "A")).unwrap();
+        let measured = {
+            let r = Arc::clone(&r);
+            tokio::task::spawn_blocking(move || r.measure_usage())
+                .await
+                .unwrap()
+        };
+        assert!(measured.worktrees > 0, "{measured:?}");
+
+        // O agente falso abre um `sleep`: a árvore tem os dois.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let row = loop {
+            let v = ui.call("env.resources", json!({})).await;
+            let res = v["result"].clone();
+            assert_eq!(res["ct_usage"]["measured_at"], measured.measured_at, "{v}");
+            let rows = res["sessions"].as_array().unwrap().clone();
+            assert_eq!(rows.len(), 1, "{v}");
+            let row = rows[0].clone();
+            if row["usage"]["processes"].as_u64().unwrap_or(0) >= 2 {
+                break row;
+            }
+            assert!(std::time::Instant::now() < deadline, "{v}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        assert_eq!(row["session_id"], s.id);
+        assert_eq!(row["issue"], "1");
+        assert_eq!(row["gh_number"], 1);
+        assert_eq!(row["project_id"], srv.env.project_id);
+        assert_eq!(row["agent"], "claude");
+        assert!(row["pid"].as_u64().unwrap() > 0);
+        assert!(row["usage"]["memory"].as_u64().unwrap() > 0, "{row}");
+
+        // Pelo canal do hub (`hub.env.call`).
+        let r = channel_call(srv.state.clone(), "env.resources", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(r["sessions"][0]["session_id"], s.id);
+        assert!(ct_http::sync::CHANNEL_METHODS.contains(&"env.resources"));
+        assert!(ct_http::methods::WEB_METHODS.contains(&"env.resources"));
         srv.env.sessions.kill(&s.id).unwrap();
     }
 

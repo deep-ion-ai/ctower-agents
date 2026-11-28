@@ -44,6 +44,8 @@ const UI_WEB_CHANNEL: &[Scope] = &[Scope::Ui, Scope::Web, Scope::Channel];
 /// estar aqui (teste em `ws.rs`), e a UI web só chama o que tem o escopo `Web`.
 pub const METHODS: &[MethodSpec] = &[
     MethodSpec { name: "env.info", params: "null", result: "EnvInfo", scopes: UI_WEB_CHANNEL },
+    // Recursos da máquina (#378), atrás da capacidade `resources`.
+    MethodSpec { name: "env.resources", params: "null", result: "EnvResources", scopes: UI_WEB_CHANNEL },
     MethodSpec { name: "env.update", params: "{ force?: boolean | null } | null", result: "UpdateStatus", scopes: UI },
     MethodSpec { name: "env.rollback", params: "{ force?: boolean | null } | null", result: "UpdateStatus", scopes: UI },
     MethodSpec { name: "env.check_update", params: "null", result: "UpdateStatus", scopes: UI },

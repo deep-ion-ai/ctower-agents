@@ -813,6 +813,12 @@ pub async fn serve(dirs: Dirs) -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("hub de teste (test_mode = true)");
     }
     state.docs_dir = cfg.docs_dir().map(|d| d.display().to_string().into());
+    // Recursos da máquina do hub (#379).
+    state.resources = Some(Arc::new(crate::resources::HubResources::new(
+        dirs.config.clone(),
+        dirs.data.clone(),
+        cfg.docs_dir(),
+    )));
     if let Some(d) = cfg.docs_dir() {
         ensure_docs_marker(&d);
     }

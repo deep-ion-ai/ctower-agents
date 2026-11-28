@@ -8,7 +8,8 @@
 //! #130 e #131), `hub.workitem.check_log` (fim do log de um job, #131),
 //! `hub.tracker.add_issue` (issue do Jira pelo ID, #148), `hub.projects.move`,
 //! `hub.ranking.get`, `hub.health.get`, `hub.proposals.list|decide`,
-//! `hub.dashboard.get`, `hub.envs.list`,
+//! `hub.dashboard.get`, `hub.envs.list`, `hub.resources.get` (recursos da
+//! máquina do hub, #379),
 //! `hub.rules.get|set|import|history` e `hub.rules.proposals.list|decide`
 //! (regras do agente por projeto e por épico, #357),
 //! `hub.secrets.list|set|delete` (secrets e variáveis, #165),
@@ -951,6 +952,15 @@ async fn call(st: &HubState, method: &str, p: Value, web_session: Option<&str>) 
         }
         "hub.env.call" => env_call(st, p).await,
         "hub.plan.accounts" => plan_accounts(st, web_session.is_some()),
+        // Recursos da máquina do hub (#379): fora do lock do `hub.db`.
+        "hub.resources.get" => {
+            let Some(r) = st.resources.clone() else {
+                return Err((-32000, "recursos da máquina indisponíveis neste hub".into()));
+            };
+            tokio::task::spawn_blocking(move || json!(r.collect()))
+                .await
+                .map_err(|e| (-32603, e.to_string()))
+        }
         // Agendador do piloto automático (#183): o painel (#185) lê o estado
         // e os eventos e pausa; na web, sem as chaves de conta.
         "hub.autopilot.status"
@@ -1030,6 +1040,15 @@ async fn call(st: &HubState, method: &str, p: Value, web_session: Option<&str>) 
                 .await
                 .map_err(|e| (-32603, e.to_string()))?
         }
+        // Saúde (#380): a máquina do hub é lida antes, fora do lock do
+        // `hub.db`, para os sinais `disco_baixo` e `memoria_alta` do hub.
+        "hub.health.get" => {
+            let machine = crate::resources::read(st.resources.clone()).await;
+            let st = st.clone();
+            tokio::task::spawn_blocking(move || health_call(&st, &p, machine))
+                .await
+                .map_err(|e| (-32603, e.to_string()))?
+        }
         m if m.starts_with("hub.backup.") => {
             // Rede e store de secrets: fora do `hub_call`, que segura o hub.
             let (st, method) = (st.clone(), method.to_string());
@@ -1045,6 +1064,33 @@ async fn call(st: &HubState, method: &str, p: Value, web_session: Option<&str>) 
         }
         _ => Err((-32601, format!("método desconhecido: {method}"))),
     }
+}
+
+/// `hub.health.get`, com a máquina do hub já lida (`machine`).
+fn health_call(
+    st: &HubState,
+    p: &Value,
+    machine: Option<ct_resources::MachineResources>,
+) -> RpcResult {
+    let project = match (opt_str(p, "owner"), opt_str(p, "repo")) {
+        (Some(o), Some(r)) => Some((o, r)),
+        (None, None) => None,
+        _ => return Err(invalid("owner e repo vão juntos")),
+    };
+    let min_severity = opt_str(p, "min_severity")
+        .map(|s| s.parse::<ct_hub_store::Severity>())
+        .transpose()
+        .map_err(invalid)?
+        .unwrap_or(ct_hub_store::Severity::Info);
+    let f = ct_hub_store::HealthFilter {
+        project,
+        min_severity,
+        hub_machine: machine,
+    };
+    let h = st.hub.lock();
+    Ok(json!(h
+        .health(&st.health, st.gh_sync_interval_secs, &f, ct_core::now_ms())
+        .map_err(|e| (-32000, e.to_string()))?))
 }
 
 /// `hub.update.get|check|start|rollback` (#421): o atualizador roda fora
@@ -1422,25 +1468,6 @@ fn hub_call_locked(st: &HubState, method: &str, p: &Value) -> RpcResult {
                 });
             let f = RankingFilter { project, priority };
             Ok(json!(h.ranking(&f, limit).map_err(e)?))
-        }
-        "hub.health.get" => {
-            let project = match (opt_str(p, "owner"), opt_str(p, "repo")) {
-                (Some(o), Some(r)) => Some((o, r)),
-                (None, None) => None,
-                _ => return Err(invalid("owner e repo vão juntos")),
-            };
-            let min_severity = opt_str(p, "min_severity")
-                .map(|s| s.parse::<ct_hub_store::Severity>())
-                .transpose()
-                .map_err(invalid)?
-                .unwrap_or(ct_hub_store::Severity::Info);
-            let f = ct_hub_store::HealthFilter {
-                project,
-                min_severity,
-            };
-            Ok(json!(h
-                .health(&st.health, st.gh_sync_interval_secs, &f, ct_core::now_ms())
-                .map_err(e)?))
         }
         "hub.proposals.list" => {
             let state = crate::agent::proposal_state(p.get("state").and_then(Value::as_str))
@@ -2469,6 +2496,8 @@ mod export {
         ct_hub_store::HubRulesProposal::export_all_to(&dir).unwrap();
         ct_hub_store::HubRulesProposals::export_all_to(&dir).unwrap();
         crate::update::HubUpdateStatus::export_all_to(&dir).unwrap();
+        // Recursos da máquina (#377).
+        ct_resources::MachineResources::export_all_to(&dir).unwrap();
         // Rastreador e forja (#347): os tipos soltos, além dos de `HubProject`.
         ct_core::TrackerKind::export_all_to(&dir).unwrap();
         ct_core::ForgeKind::export_all_to(&dir).unwrap();
@@ -2927,6 +2956,60 @@ pub(crate) mod tests {
         assert_eq!(v["result"].as_array().unwrap().len(), 1);
         let v = ui.call("hub.inventado", json!({})).await;
         assert_eq!(v["error"]["code"], -32601);
+    }
+
+    /// #379: `hub.resources.get` devolve a máquina do hub, na UI e na web;
+    /// sem o coletor (estado de teste), erro em vez de uma máquina vazia.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recursos_da_maquina_do_hub() {
+        let mut st = hub_com_dados();
+        let e = call(&st, "hub.resources.get", json!({}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.0, -32000, "{e:?}");
+        let d = tempfile::tempdir().unwrap();
+        st.resources = Some(Arc::new(crate::resources::HubResources::new(
+            d.path().join("config"),
+            d.path().join("data"),
+            None,
+        )));
+        for v in [
+            tests_call(&st, "hub.resources.get").await,
+            tests_call_web(&st, "hub.resources.get").await,
+        ] {
+            assert!(v["cpu"]["cores"].as_u64().unwrap() > 0, "{v}");
+            assert!(v["memory"]["total"].as_u64().unwrap() > 0, "{v}");
+            let papeis: Vec<&str> = v["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|v| v["roles"].as_array().unwrap())
+                .filter_map(|r| r.as_str())
+                .collect();
+            assert!(papeis.contains(&"root"), "{v}");
+        }
+
+        // #380: o `hub.health.get` lê a máquina do hub e dá `memoria_alta`
+        // sem ambiente (o hub) quando a usada passa do limiar (0% aqui).
+        st.health = Arc::new(ct_hub_store::HealthThresholds {
+            memory_used_pct: 0,
+            memory_used_critical_pct: 101,
+            ..Default::default()
+        });
+        for v in [
+            tests_call(&st, "hub.health.get").await,
+            tests_call_web(&st, "hub.health.get").await,
+        ] {
+            let s: Vec<&Value> = v["signals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| s["kind"] == "memoria_alta")
+                .collect();
+            assert_eq!(s.len(), 1, "{v}");
+            assert_eq!(s[0]["severity"], "aviso");
+            assert!(s[0]["env"].is_null(), "{v}");
+        }
     }
 
     /// #130: o feedback de review dos PRs do item, do espelho do hub.

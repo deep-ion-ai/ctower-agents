@@ -174,6 +174,9 @@ mod export {
         ct_sessions::feedback::FeedbackSent::export_all_to(&dir).unwrap();
         ct_sessions::Shell::export_all_to(&dir).unwrap();
         ct_sessions::docs::DocsDir::export_all_to(&dir).unwrap();
+        // Recursos da máquina (#377) e `env.resources` (#378).
+        ct_resources::MachineResources::export_all_to(&dir).unwrap();
+        crate::resources::EnvResources::export_all_to(&dir).unwrap();
         // Visualizador de markdown (#167).
         ct_sessions::files::MdFile::export_all_to(&dir).unwrap();
         ct_sessions::files::DocsFiles::export_all_to(&dir).unwrap();

@@ -16,6 +16,7 @@ test("lugares da web: sem Terminal, Manutenção, Segurança do Hub nem as Confi
     "hub:overview",
     "hub:proposals",
     "hub:health",
+    "hub:resources",
     "hub:quarantine",
     "hub:projects",
     "hub:envs",

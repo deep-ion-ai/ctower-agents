@@ -20,7 +20,7 @@ export const MAINTENANCE_SECTION_LABEL: Record<MaintenanceSection, string> = {
 
 /** Outros nomes pelos quais a paleta acha a seção. */
 const KEYWORDS: Record<MaintenanceSection, string> = {
-  overview: "resumo pendências ambientes",
+  overview: "resumo pendências ambientes recursos disco espaço memória ram load máquinas",
   "app-updates": "versão atualizar app reiniciar notas updater",
   "env-updates": "daemon ctowerd versão atualizar verificar commits log reverter rollback",
   "hub-updates": "cthubd hub versão atualizar verificar protocolo commits log reverter rollback",

@@ -168,6 +168,25 @@
   box-shadow: inset 2px 0 0 var(--attention);
 }
 
+/* Tabela Recursos (#382): o tom de aviso e de crítico do disco e da memória. */
+.maint-ov tr[data-tone="aviso"] th[scope="row"] {
+  box-shadow: inset 2px 0 0 var(--attention);
+}
+
+.maint-ov tr[data-tone="critico"] th[scope="row"] {
+  box-shadow: inset 2px 0 0 var(--error);
+}
+
+.maint-ov-tone[data-tone="aviso"] {
+  color: var(--attention);
+  font-weight: 600;
+}
+
+.maint-ov-tone[data-tone="critico"] {
+  color: var(--error-soft);
+  font-weight: 600;
+}
+
 .maint-ov-backup {
   display: flex;
   flex-wrap: wrap;

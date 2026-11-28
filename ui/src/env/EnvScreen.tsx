@@ -20,6 +20,7 @@ import { useNav } from "../state/nav";
 import { useTower, type HubView } from "../state/tower";
 import { humanBytes } from "../util/bytes";
 import { assignmentText, configLine } from "../util/hub";
+import { ResourcesSection } from "./ResourcesSection";
 import { ago } from "../util/time";
 import {
   DESKTOP_ONLY_ENV_SECTIONS,
@@ -131,6 +132,9 @@ function EnvDetail({ env, section }: { env: string; section: EnvSection }) {
   switch (section) {
     case "connection":
       body = <ConnectionSection env={e} />;
+      break;
+    case "resources":
+      body = <ResourcesSection env={e} />;
       break;
     case "hub":
       body = <HubSection env={e} />;

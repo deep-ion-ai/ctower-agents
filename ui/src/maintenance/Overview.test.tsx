@@ -1,10 +1,22 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { App } from "../App";
+import { ApiError, RPC_CODES } from "../api/errors";
 import { FakeDaemonApi } from "../api/fake";
 import type { EnvInfo, UpdateStatus } from "../protocol/gen";
 import type { HubEnv, HubStatus } from "../protocol/hub-gen";
-import { HUB_BACKUP, HUB_CONFIG_UNLINKED, HUB_DASHBOARD, dashboard, hubEnv, hubInfo, hubStatus, RC_AVAILABLE } from "../test/fixtures";
+import {
+  HUB_BACKUP,
+  HUB_CONFIG_UNLINKED,
+  HUB_DASHBOARD,
+  dashboard,
+  envResources,
+  hubEnv,
+  hubInfo,
+  hubMachine,
+  hubStatus,
+  RC_AVAILABLE,
+} from "../test/fixtures";
 
 const NOW = Date.now();
 const WSL = FakeDaemonApi.wslEnv();
@@ -173,4 +185,84 @@ test("Hub › Ambientes: a limpeza pendente leva à Limpeza daquele ambiente", a
   await user.click(await screen.findByRole("button", { name: "2 pendente(s) · 3,0 GB" }));
   expect(screen.getByRole("tab", { name: "Manutenção · Limpeza" })).toHaveAttribute("aria-selected", "true");
   expect(screen.getByRole("navigation", { name: "Trilha" })).toHaveTextContent("ManutençãoLimpezamac-mini");
+});
+
+// Recursos (#382).
+const resTable = () => screen.getByRole("table", { name: "Recursos por máquina" });
+const resRow = (name: string) => within(resTable()).getByRole("row", { name });
+const SNAP = { machine: envResources().machine, ct_usage: null, collected_at: NOW, reported_at: NOW - 2 * 60_000 };
+
+test("Recursos: ambientes pelo retrato do hub e o hub, com o tom de alerta e a idade; cada linha abre a seção Recursos", async () => {
+  const { api, user } = setup({
+    hubEnvs: [
+      hubEnv({ env_id: "daemon-wsl", name: "wsl", cleanup: CLEAN, resources: SNAP }),
+      // Versão anterior ao retrato: "—" e a dica de atualizar.
+      hubEnv({ env_id: "daemon-mac", name: "mac", cleanup: CLEAN }),
+    ],
+  });
+  api.onHub("hub.resources.get", hubMachine());
+
+  const wsl = await waitFor(() => resRow("ctower-agents (WSL)"));
+  expect(wsl).toHaveAttribute("data-tone", "critico");
+  expect(within(wsl).getByText("3,0 GB (3,0%) · crítico")).toBeInTheDocument();
+  expect(within(wsl).getByText("38%")).toBeInTheDocument();
+  expect(within(wsl).getByText("0,52")).toBeInTheDocument();
+  expect(within(wsl).getByText("há 2 min")).toBeInTheDocument();
+
+  const mac = resRow("mac-mini");
+  expect(within(mac).getAllByText("—").length).toBeGreaterThan(0);
+  expect(within(mac).getByText("sem retrato no hub: ambiente anterior ou envio desligado")).toBeInTheDocument();
+
+  const hub = await waitFor(() => {
+    const r = resRow("Hub");
+    expect(within(r).getByText("92% · aviso")).toBeInTheDocument();
+    return r;
+  });
+  expect(hub).toHaveAttribute("data-tone", "aviso");
+  expect(within(hub).getByText("/srv")).toBeInTheDocument();
+  // O retrato do hub nunca chama os ambientes.
+  expect(api.callsTo("env.resources")).toHaveLength(0);
+
+  await user.click(within(wsl).getByRole("button", { name: /3,0 GB/ }));
+  expect(screen.getByRole("tab", { name: "ctower-agents (WSL) · Recursos" })).toHaveAttribute("aria-selected", "true");
+  await user.click(screen.getByRole("tab", { name: "Manutenção · Visão geral" }));
+  await user.click(within(resRow("Hub")).getByRole("button", { name: /92%/ }));
+  expect(screen.getByRole("tab", { name: "Hub · Recursos" })).toHaveAttribute("aria-selected", "true");
+  expect(await screen.findByRole("meter", { name: "/srv" })).toBeInTheDocument();
+});
+
+test("Recursos: hub sem o hub.resources.get pede a atualização do hub", async () => {
+  const { api } = setup();
+  api.onHub("hub.resources.get", () => {
+    throw new ApiError("método desconhecido: hub.resources.get", RPC_CODES.METHOD_NOT_FOUND);
+  });
+  await waitFor(() => expect(within(resRow("Hub")).getByText("atualize o hub para ver os recursos")).toBeInTheDocument());
+});
+
+test("Recursos sem hub: só os ambientes conectados direto, pelo env.resources, sem a linha do hub", async () => {
+  const api = new FakeDaemonApi([WSL, MAC])
+    .on("dashboard.get", dashboard({ projects: [] }))
+    .on("sync.now", [])
+    .on("env.info", (_p: unknown, env: string) => ({
+      ...info(env, false),
+      // Só o wsl tem o env.resources.
+      capabilities: env === "wsl" ? ["version-handshake", "resources"] : ["version-handshake"],
+    }))
+    .on("env.resources", envResources());
+  render(<App api={api} initial={{ name: "maintenance" }} />);
+
+  const wsl = await waitFor(() => {
+    const r = resRow("ctower-agents (WSL)");
+    expect(within(r).getByText("3,0 GB (3,0%) · crítico")).toBeInTheDocument();
+    return r;
+  });
+  expect(within(wsl).getByText(/^há|agora/)).toBeInTheDocument();
+  expect(within(resRow("mac-mini")).getByText("atualize para ver os recursos")).toBeInTheDocument();
+  expect(within(resTable()).queryByRole("row", { name: "Hub" })).not.toBeInTheDocument();
+  expect(screen.getByText(/Sem hub conectado/)).toBeInTheDocument();
+  expect(api.calls.filter((c) => c.method === "env.resources").map((c) => c.env)).not.toContain("mac");
+
+  // Desconectado, sai da tabela.
+  act(() => api.setStatus("mac", false));
+  await waitFor(() => expect(within(resTable()).queryByRole("row", { name: "mac-mini" })).not.toBeInTheDocument());
 });

@@ -16,6 +16,7 @@ import type { DocsFiles } from "./DocsFiles";
 import type { EnvAccount } from "./EnvAccount";
 import type { EnvConnection } from "./EnvConnection";
 import type { EnvInfo } from "./EnvInfo";
+import type { EnvResources } from "./EnvResources";
 import type { EpicBranch } from "./EpicBranch";
 import type { Event } from "./Event";
 import type { FeedbackSent } from "./FeedbackSent";
@@ -46,6 +47,7 @@ import type { WorktreeRemoval } from "./WorktreeRemoval";
 export const METHOD_SCOPES = {
   ui: [
     "env.info",
+    "env.resources",
     "env.update",
     "env.rollback",
     "env.check_update",
@@ -114,6 +116,7 @@ export const METHOD_SCOPES = {
   ],
   web: [
     "env.info",
+    "env.resources",
     "projects.list",
     "dashboard.get",
     "recovery.list",
@@ -154,6 +157,7 @@ export const METHOD_SCOPES = {
   ],
   channel: [
     "env.info",
+    "env.resources",
     "projects.list",
     "dashboard.get",
     "recovery.list",
@@ -197,6 +201,7 @@ export const METHOD_SCOPES = {
 /** Parâmetros (`null`: nenhum) e resultado de cada método do ambiente. */
 export interface DaemonMethods {
   "env.info": { params: null; result: EnvInfo };
+  "env.resources": { params: null; result: EnvResources };
   "env.update": { params: { force?: boolean | null } | null; result: UpdateStatus };
   "env.rollback": { params: { force?: boolean | null } | null; result: UpdateStatus };
   "env.check_update": { params: null; result: UpdateStatus };

@@ -442,7 +442,8 @@ mod tests {
             ds.config.join("config.toml"),
             "name = \"mac-mini\"\nbind = \"100.1.2.3\"\nbackup_dir = \"/Volumes/Backup/cthub\"\n\
              backup_interval_hours = 0\nbackup_keep = 3\ngh_sync_interval_secs = 60\n\
-             docs_dir = \"/srv/docs\"\ndocs_backup_keep = 3\ntest_mode = true\n[health]\nstale_days = 5\n",
+             docs_dir = \"/srv/docs\"\ndocs_backup_keep = 3\ntest_mode = true\n[health]\nstale_days = 5\n\
+             disk_free_gb = 50\nmemory_used_critical_pct = 95\n",
         )
         .unwrap();
         let c = HubConfig::load(&ds).unwrap();
@@ -477,6 +478,12 @@ mod tests {
         assert_eq!(c.update_check_interval_hours, 6);
         assert_eq!(c.health.stale_days, 5);
         assert_eq!(c.health.blocked_days, 2);
+        // #380: limiares de recursos ajustáveis; os não informados ficam no padrão.
+        assert_eq!(
+            (c.health.disk_free_gb, c.health.memory_used_critical_pct),
+            (50, 95)
+        );
+        assert_eq!((c.health.disk_free_pct, c.health.memory_used_pct), (15, 90));
         assert!(c.update_repo.ends_with("ctower-agents.git"));
         assert_eq!(c.recovery_reverify_days, 90);
 

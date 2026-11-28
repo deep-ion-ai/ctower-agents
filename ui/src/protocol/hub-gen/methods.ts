@@ -45,6 +45,7 @@ import type { HubUpdateStatus } from "./HubUpdateStatus";
 import type { HubWebSession } from "./HubWebSession";
 import type { HubWorkItem } from "./HubWorkItem";
 import type { HubWorkItemBody } from "./HubWorkItemBody";
+import type { MachineResources } from "./MachineResources";
 import type { MorningDigest } from "./MorningDigest";
 import type { ProjectAdded } from "./ProjectAdded";
 import type { ProjectDeleted } from "./ProjectDeleted";
@@ -78,6 +79,7 @@ export const HUB_METHOD_SCOPES = {
     "hub.dashboard.get",
     "hub.envs.list",
     "hub.envs.set_autonomous",
+    "hub.resources.get",
     "hub.plan.accounts",
     "hub.connections.list",
     "hub.connections.add",
@@ -173,6 +175,7 @@ export const HUB_METHOD_SCOPES = {
     "hub.tree.get",
     "hub.dashboard.get",
     "hub.envs.list",
+    "hub.resources.get",
     "hub.plan.accounts",
     "hub.assignments.list",
     "hub.quarantine.list",
@@ -246,6 +249,7 @@ export interface HubMethods {
   "hub.dashboard.get": { params: null; result: HubDashboard };
   "hub.envs.list": { params: null; result: HubEnv[] };
   "hub.envs.set_autonomous": { params: { env: string; autonomous: boolean }; result: HubEnv | null };
+  "hub.resources.get": { params: null; result: MachineResources };
   "hub.plan.accounts": { params: null; result: HubPlanAccounts };
   "hub.connections.list": { params: null; result: unknown[] };
   "hub.connections.add": { params: { name: string; kind: "github" | "gitlab" | "jira"; endpoint?: string; credential: unknown; options?: { [key: string]: unknown } }; result: unknown };

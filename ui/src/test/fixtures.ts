@@ -3,6 +3,8 @@ import type {
   Dashboard,
   DashboardWorkItem,
   EnvInfo,
+  EnvResources,
+  MachineResources,
   HubConfigStatus,
   IssueMeta,
   Project,
@@ -423,3 +425,98 @@ export const HUB_DASHBOARD: HubDashboard = {
   envs: [],
   gestor_work_item_id: null,
 };
+
+const GB = 1024 ** 3;
+
+/**
+ * `env.resources` (#378) de uma VM do WSL fictícia: um volume com
+ * worktrees e config quase cheio (crítico), a raiz folgada, a medição do
+ * Control Tower e duas sessões vivas (uma sem PTY neste daemon).
+ */
+export function envResources(p: Partial<EnvResources> = {}): EnvResources {
+  return {
+    machine: {
+      os: "Linux (Ubuntu 24.04)",
+      kernel: "5.15.0-microsoft-standard-WSL2",
+      arch: "x86_64",
+      hostname: "acme-wsl",
+      uptime_secs: 3 * 86_400 + 4 * 3600,
+      load_avg: { one: 0.52, five: 0.61, fifteen: 0.7 },
+      cpu: { cores: 8, usage_pct: 37.4 },
+      memory: { total: 16 * GB, used: 6 * GB, available: 10 * GB, swap: { total: 4 * GB, used: 1 * GB } },
+      volumes: [
+        { mount: "/home", total: 100 * GB, free: 3 * GB, roles: ["worktrees", "config"] },
+        { mount: "/", total: 500 * GB, free: 300 * GB, roles: ["root"] },
+      ],
+      virtualized: "wsl",
+    },
+    ct_usage: {
+      worktrees: 2 * GB,
+      target: 5 * GB,
+      transcripts: 512 * 1024 ** 2,
+      measured_at: NOW - 3 * 60_000,
+      duration_ms: 1200,
+    },
+    sessions: [
+      {
+        session_id: "s-pequena",
+        project_id: 1,
+        project: "acme-web",
+        work_item_id: 11,
+        gh_number: 31,
+        issue: "31",
+        agent: "claude",
+        state: "running",
+        pid: 4100,
+        usage: { processes: 3, cpu_pct: 12.5, memory: 300 * 1024 ** 2 },
+      },
+      {
+        session_id: "s-sem-pty",
+        project_id: 2,
+        project: "acme-api",
+        work_item_id: 12,
+        gh_number: 0,
+        issue: "ACME-123",
+        agent: "codex",
+        state: "idle",
+        pid: null,
+        usage: null,
+      },
+      {
+        session_id: "s-grande",
+        project_id: 1,
+        project: "acme-web",
+        work_item_id: 13,
+        gh_number: 40,
+        issue: "40",
+        agent: "claude",
+        state: "running",
+        pid: 4200,
+        usage: { processes: 9, cpu_pct: 140, memory: 2 * GB },
+      },
+    ],
+    collected_at: NOW,
+    ...p,
+  };
+}
+
+/**
+ * `hub.resources.get` (#379) de uma máquina fictícia do hub: a pasta de
+ * dados (com o `hub.db`) e a de configuração no mesmo volume, folgado, e a
+ * memória em 92% (aviso).
+ */
+export function hubMachine(p: Partial<MachineResources> = {}): MachineResources {
+  const m = envResources().machine;
+  return {
+    ...m,
+    hostname: "acme-hub",
+    kernel: "6.8.0-generic",
+    virtualized: null,
+    memory: { total: 8 * GB, used: 7.36 * GB, available: 0.64 * GB, swap: { total: 0, used: 0 } },
+    volumes: [
+      { mount: "/srv", total: 200 * GB, free: 120 * GB, roles: ["data", "config"] },
+      { mount: "/", total: 50 * GB, free: 30 * GB, roles: ["root"] },
+    ],
+    ...p,
+  };
+}
