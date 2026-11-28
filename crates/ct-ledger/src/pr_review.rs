@@ -31,6 +31,7 @@ pub fn is_external_association(association: &str) -> bool {
 
 /// Thread de review não resolvida, pelo primeiro comentário dela.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ReviewThread {
     /// Id da thread no GitHub (GraphQL `node_id`).
     pub id: String,
@@ -58,6 +59,7 @@ pub struct ReviewThread {
 
 /// Review vigente de um revisor que pede mudanças (`CHANGES_REQUESTED`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ChangesRequest {
     /// Id do review no GitHub (GraphQL `node_id`).
     pub id: String,
@@ -95,6 +97,7 @@ pub struct ReviewTarget {
 
 /// PR do espelho com o feedback de review gravado.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct PrFeedback {
     pub pr: PrRow,
     /// `updated_at` do PR na última leitura das reviews; `None` = ainda não

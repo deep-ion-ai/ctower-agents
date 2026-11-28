@@ -1783,6 +1783,74 @@ describe("Visão geral (#101): Revisões", () => {
     expect(api.callsTo("review.mark_reviewed")).toHaveLength(0);
     expect(api.callsTo("review.get")).toHaveLength(0);
   });
+
+  // #131: checks e threads do PR do item, do espelho do hub, recolhidos na linha.
+  const FEEDBACK = {
+    prs: [
+      {
+        pr: pr(40, 312),
+        read_at_updated: 1,
+        threads: [
+          {
+            id: "t1",
+            path: "src/login.ts",
+            line: 8,
+            outdated: false,
+            author: "fulano",
+            author_association: "MEMBER",
+            external: false,
+            body: "trate o erro",
+            url: "https://github.com/acme/acme-web/pull/40#t1",
+            replies: 0,
+            created_at: 1,
+          },
+        ],
+        changes_requested: [],
+      },
+    ],
+    checks: [
+      {
+        pr_number: 40,
+        head: "feat/312",
+        base: "develop",
+        head_sha: "sha-40",
+        state: "failure" as const,
+        checks: [{ name: "test", source: "check_run" as const, conclusion: "failure", url: null, job_id: 9 }],
+        synced_at: 1,
+      },
+    ],
+  };
+
+  it.each([false, true])("Checks e review (#131), web=%s: só lê ao abrir, do hub, com o log sob demanda", async (web) => {
+    const base = web
+      ? webApi({
+          projects: [
+            {
+              project: ACME,
+              work_items: [webItem({ id: 12, project_id: 30, gh_number: 12, status: "em_revisao", title: "Login no Safari" })],
+            },
+          ],
+        })
+          .onHub("hub.projects.list", [fx.hubProjectView(ACME, [fx.hubAssignment({ project_id: 30, gh_owner: "acme", gh_repo: "acme-web" })])])
+          .onHub("hub.tree.get", { project: ACME, sync: null, roots: [], untracked: [] })
+      : envSide(hubSide(setup(true)));
+    const api = base
+      .onHub("hub.info", { ...HUB_INFO, protocol: "1.30" })
+      .onHub("hub.workitem.pr_feedback", FEEDBACK)
+      .onHub("hub.workitem.check_log", { pr_number: 40, job_id: 9, name: "test", url: null, text: "assert falhou\n" });
+    render(<App api={api} initial={acmeAt} />);
+    const user = userEvent.setup();
+    const c = await card(web ? "Revisões · 1" : "Revisões · 2");
+    const r12 = within(c).getByRole("listitem", { name: "Revisão de #12 Login no Safari" });
+    expect(api.hubCallsTo("hub.workitem.pr_feedback")).toHaveLength(0);
+    await user.click(within(r12).getByText("Checks e review do PR"));
+    const checks = await within(r12).findByRole("group", { name: "Checks do PR #40" });
+    expect(api.hubCallsTo("hub.workitem.pr_feedback")[0].params).toEqual({ owner: "acme", repo: "acme-web", number: 12 });
+    expect(within(checks).getByText(/1 check, 1 falhou/)).toBeInTheDocument();
+    expect(within(r12).getByRole("checkbox", { name: /src\/login\.ts, linha 8, de fulano/ })).toBeChecked();
+    await user.click(within(checks).getByRole("button", { name: "Ver log" }));
+    expect(await within(r12).findByText(/assert falhou/)).toBeInTheDocument();
+  });
 });
 
 test("Visão geral do projeto autônomo (#185): wip/autonoma com as issues à frente da base e o PR", async () => {

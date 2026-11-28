@@ -425,3 +425,14 @@ Pré-requisito: o da seção 27, com dois projetos ou mais. Para as partes do hu
 6. A última linha: "GitHub · sincronizado há X" (ou "sync atrasado", em destaque) e **Abrir projeto ›**.
 7. Derrube o hub (ou abra sem hub). **Esperado:** os cards continuam, com sessões, fluxo, decisões e sync, sem PRs, release e épicos (nem seções vazias).
 8. Na PWA com 360 px: um card por linha, sem rolagem horizontal; as linhas de sessão e os botões com área de toque cheia.
+
+## 29. Checks e threads na revisão do item (#131)
+
+Pré-requisito: hub 1.30 com a integração do GitHub ligada e um projeto GitHub de teste (por exemplo `acme/acme-web`). Abra um PR de uma issue com um check do Actions que falhe e deixe duas threads de review sem resolver: uma de um colaborador e outra de uma conta que não é colaboradora. Rode **Sincronizar agora**.
+
+1. Na tela **Projeto**, abra a issue. **Esperado:** a seção "Checks e review" com o PR, "N checks, 1 falhou", o check falho em primeiro com "Ver log" e as threads agrupadas por arquivo; a do colaborador marcada, a outra desmarcada e com a marca "externo".
+2. Clique **Ver log**. **Esperado:** as últimas linhas do log do job, lidas agora ("não ficam gravadas"). **Ocultar log** esconde; **Ver log** de novo mostra o mesmo sem nova leitura; **Ler de novo** relê. Confira que nada do log aparece no `hub.db` (`sqlite3 hub.db .dump | grep <trecho>` vazio).
+3. Faça um push novo no PR antes do sync. **Esperado:** os checks aparecem com "de um commit anterior" até o próximo ciclo.
+4. Na **Visão geral** do projeto, no cartão **Revisões**, abra "Checks e review do PR" na linha da issue. **Esperado:** o mesmo conteúdo; a leitura só acontece ao abrir. Desmarque uma thread aqui e volte à aba da issue: a seleção é a mesma.
+5. Na PWA (celular), abra a issue e o cartão. **Esperado:** checks, threads e "Ver log" funcionam pelo hub. Com o hub anterior ao 1.30, a seção some da issue e o cartão pede para atualizar o hub.
+6. Um commit status externo que falhou (sem job do Actions) mostra só "Ver no GitHub ↗", que abre a página do check.
