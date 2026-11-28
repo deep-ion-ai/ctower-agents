@@ -2264,23 +2264,14 @@ impl Hub {
         Ok(next)
     }
 
-    /// Work items com branch e não concluídos (os PRs a observar).
+    /// Work items com branch e não concluídos (a descoberta de PRs pela
+    /// branch). O PR aberto do espelho de um concluído é relido pelo número
+    /// no sync (#349).
     pub fn github_work_items(&self, project_id: i64) -> Result<Vec<HubWorkItem>> {
-        // O concluído com PR ainda aberto no espelho continua: a issue fechou
-        // (o `Closes` do merge) antes de o PR ser relido, e sem isso o PR
-        // ficaria aberto para sempre (o do épico prende a execução, #341).
-        let open: std::collections::HashSet<i64> = self
-            .open_prs(project_id)?
-            .into_iter()
-            .map(|p| p.work_item_id)
-            .collect();
         Ok(self
             .list_work_items(project_id)?
             .into_iter()
-            .filter(|w| {
-                w.branch.is_some()
-                    && (w.status != WorkItemStatus::Concluido || open.contains(&w.id))
-            })
+            .filter(|w| w.branch.is_some() && w.status != WorkItemStatus::Concluido)
             .collect())
     }
 
@@ -4908,11 +4899,10 @@ mod tests {
         );
     }
 
-    /// #341: o work item concluído (a issue fechou pelo `Closes` do merge)
-    /// com o PR ainda aberto no espelho continua no sync, para o PR ser
-    /// relido; sem PR aberto, sai.
+    /// #349: o work item concluído sai da observação pela branch, mesmo
+    /// com o PR ainda aberto no espelho: o sync relê esse PR pelo número.
     #[test]
-    fn concluido_com_pr_aberto_no_espelho_segue_no_sync() {
+    fn concluido_sai_da_observacao_e_o_pr_aberto_e_relido_pelo_numero() {
         let hub = hub_com("deep-ion-ai", "demo");
         let a = ledger("/a");
         for n in [7, 9] {
@@ -4938,8 +4928,15 @@ mod tests {
                 pid = p.id
             ))
             .unwrap();
-        let ws = hub.github_work_items(p.id).unwrap();
-        assert_eq!(ws.iter().map(|w| w.gh_number).collect::<Vec<_>>(), vec![7]);
+        assert!(hub.github_work_items(p.id).unwrap().is_empty());
+        let input = crate::sync_input_from_hub(&hub, p.id, 1).unwrap();
+        assert!(input.work_items.is_empty());
+        let prs: Vec<(i64, i64)> = input
+            .open_prs
+            .iter()
+            .map(|p| (p.number, p.work_item_id))
+            .collect();
+        assert_eq!(prs, vec![(70, w7)]);
     }
 
     #[test]

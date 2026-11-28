@@ -8,13 +8,22 @@
 //!   `GITLAB_TOKEN` do comando de credencial só no ambiente do processo
 //!   filho. A configuração global do glab no ambiente não é tocada;
 //! - [`mr_row`]: o JSON do MR (`mr list -F json`) → linha do espelho, com o
-//!   `iid` no lugar do número do PR.
+//!   `iid` no lugar do número do PR;
+//! - [`Glab::mr_checks`], [`Glab::mr_reviews`] e [`Glab::job_trace_tail`]
+//!   (#134): o pipeline e as discussões do MR no formato do espelho do
+//!   GitHub (`PrCheck`, `ReviewThread`, `ChangesRequest`) e o fim do log de
+//!   um job.
 
 mod cli;
+mod feedback;
 mod mr;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
 
 pub use cli::{encode, parse_cli_version, GitlabError, Glab, DEADLINE, PAGE_SIZE};
+pub use feedback::{
+    access_association, discussion_thread, job_check, job_conclusion, pick_pipeline,
+    reviewer_changes, tail_lines, Associations, MrReviews, TRACE_MAX_BYTES,
+};
 pub use mr::{mr_row, mr_state};

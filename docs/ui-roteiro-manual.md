@@ -426,9 +426,42 @@ Pré-requisito: o da seção 27, com dois projetos ou mais. Para as partes do hu
 7. Derrube o hub (ou abra sem hub). **Esperado:** os cards continuam, com sessões, fluxo, decisões e sync, sem PRs, release e épicos (nem seções vazias).
 8. Na PWA com 360 px: um card por linha, sem rolagem horizontal; as linhas de sessão e os botões com área de toque cheia.
 
-## 29. Recursos do ambiente (#381)
+## 29. Checks e threads na revisão do item (#131)
 
-Pré-requisito: um ambiente com o `ctowerd` na versão com o `env.resources` (protocolo 2.30) e uma sessão viva.
+Pré-requisito: hub 1.30 com a integração do GitHub ligada e um projeto GitHub de teste (por exemplo `acme/acme-web`). Abra um PR de uma issue com um check do Actions que falhe e deixe duas threads de review sem resolver: uma de um colaborador e outra de uma conta que não é colaboradora. Rode **Sincronizar agora**.
+
+1. Na tela **Projeto**, abra a issue. **Esperado:** a seção "Checks e review" com o PR, "N checks, 1 falhou", o check falho em primeiro com "Ver log" e as threads agrupadas por arquivo; a do colaborador marcada, a outra desmarcada e com a marca "externo".
+2. Clique **Ver log**. **Esperado:** as últimas linhas do log do job, lidas agora ("não ficam gravadas"). **Ocultar log** esconde; **Ver log** de novo mostra o mesmo sem nova leitura; **Ler de novo** relê. Confira que nada do log aparece no `hub.db` (`sqlite3 hub.db .dump | grep <trecho>` vazio).
+3. Faça um push novo no PR antes do sync. **Esperado:** os checks aparecem com "de um commit anterior" até o próximo ciclo.
+4. Na **Visão geral** do projeto, no cartão **Revisões**, abra "Checks e review do PR" na linha da issue. **Esperado:** o mesmo conteúdo; a leitura só acontece ao abrir. Desmarque uma thread aqui e volte à aba da issue: a seleção é a mesma.
+5. Na PWA (celular), abra a issue e o cartão. **Esperado:** checks, threads e "Ver log" funcionam pelo hub. Com o hub anterior ao 1.30, a seção some da issue e o cartão pede para atualizar o hub.
+6. Um commit status externo que falhou (sem job do Actions) mostra só "Ver no GitHub ↗", que abre a página do check.
+
+## 30. Enviar ao agente (#132)
+
+Pré-requisito: o da seção 29, com o ambiente 2.30 ou maior e uma sessão do item viva nele.
+
+1. Na aba do item, em "Checks e review", veja a linha "Vai: 1 check falho e 1 thread." abaixo das threads. Marque a thread externa. **Esperado:** a linha passa a "2 threads (1 externa)".
+2. Clique **Enviar ao agente…**. **Esperado:** "Montando o pedido…" e depois o texto: a instrução "Corrija e responda nas threads.", o aviso dos dados, o check falho com o fim do log e as threads marcadas, cada log e comentário entre `<<<DADOS>>>` e `<<<FIM DOS DADOS>>>`; o destino "Sessão viva em …" marcado e o tamanho em KB.
+3. Edite o texto e clique **Enviar**. **Esperado:** "Pedido enviado à sessão viva em …" com **Abrir o terminal**; no terminal, o pedido colado de uma vez e enviado. Na linha do tempo do item (após o sync), o evento `pr_feedback_sent` com "via: input" e o resumo, sem o log (`sqlite3 ledger.db "select payload from event where type='pr_feedback_sent'"` sem trecho do log nem dos comentários).
+4. Encerre a sessão e envie de novo. **Esperado:** "O item não tem sessão viva." e "Retomar a última sessão…" marcado; **Enviar** retoma a sessão com o pedido como prompt e abre o terminal; evento com "via: resume".
+5. Escolha **Iniciar uma nova sessão** e **Continuar na modal**. **Esperado:** a modal de início com o pedido no fim do prompt; ao iniciar, evento com "via: start". Cancelar a modal não envia nada.
+6. Com um ambiente anterior ao 2.30: a sessão viva e a retomada mostram "Atualize o ambiente …" e o **Enviar** fica desligado; a sessão nova continua.
+7. Na PWA (celular), repita o passo 3. **Esperado:** o envio vai pelo hub; ao retomar, liga o Remote Control.
+
+## 31. Pipeline e discussões do MR do GitLab (#134)
+
+Pré-requisito: hub 1.31 e ambiente 2.31; um projeto Jira + GitLab de teste (por exemplo `acme/acme-web` em `gitlab.example.com`) com ambiente de sync atribuído. Abra um MR de uma issue com um job do pipeline que falhe e deixe duas discussões sem resolver: uma de um membro developer ou acima, num arquivo, e outra geral do MR, de uma conta que não é membro (ou é reporter). Rode **Sincronizar agora** no ambiente de sync.
+
+1. Na tela **Projeto**, abra a issue. **Esperado:** a seção "Checks e review" com o MR (`MR !N`), "N checks, 1 falhou", o job falho em primeiro com "Ver log"; a discussão do membro marcada, a outra desmarcada, com a marca "externo", em "(comentários gerais do MR)" e "geral" no lugar da linha.
+2. Clique **Ver log**. **Esperado:** as últimas linhas do log do job, lidas agora pelo ambiente de sync. Com o ambiente de sync offline, a mensagem de erro do canal.
+3. Com o hub 1.30, o job falho mostra só "Ver no GitLab ↗".
+4. Resolva a discussão do membro e rode o sync. **Esperado:** ela some da revisão.
+5. Na sessão do agente da issue, peça `pr_feedback` e `pr_check_log` do job falho. **Esperado:** os mesmos checks e discussões, sem nota de "GitLab ainda não entra no espelho", e o fim do log.
+
+## 32. Recursos do ambiente (#381)
+
+Pré-requisito: um ambiente com o `ctowerd` na versão com o `env.resources` (protocolo 2.32) e uma sessão viva.
 
 1. No detalhe do ambiente, clique **Recursos** (ou, na paleta, `disco <ambiente>`). **Esperado:** os cartões **Sistema** (SO, kernel, arquitetura, máquina e "Ligada há"; no WSL, "Máquina virtual do WSL: …"), **CPU** (barra de uso, núcleos e load average), **Memória** (barra de usada e total, o disponível e o swap) e **Discos** (uma barra por volume, com os papéis worktrees, config, docs ou raiz).
 2. **Uso pelo Control Tower**: worktrees, `target/`, transcripts e o total, com "Medido há X". Logo depois de subir o daemon, aparece "Ainda não medido…". **Abrir a limpeza de <ambiente> ›** abre Manutenção › Limpeza.
@@ -437,9 +470,9 @@ Pré-requisito: um ambiente com o `ctowerd` na versão com o `env.resources` (pr
 5. Com um ambiente numa versão anterior: **Esperado:** "Este ambiente não informa os recursos da máquina: atualize o ambiente para ver os recursos" e **Ir para Atualização ›**.
 6. Na PWA, a seção **Recursos** fica habilitada e mostra o mesmo, pelo hub. Os atalhos para Limpeza e Atualização viram "… fica no app desktop".
 
-## 30. Recursos de todos os ambientes e do hub (#382)
+## 33. Recursos de todos os ambientes e do hub (#382)
 
-Pré-requisito: o hub na versão com o `hub.resources.get` (hub 1.30), um ambiente que já mandou o retrato dos recursos e, se possível, outro numa versão anterior.
+Pré-requisito: o hub na versão com o `hub.resources.get` (hub 1.32), um ambiente que já mandou o retrato dos recursos e, se possível, outro numa versão anterior.
 
 1. Abra **Manutenção › Visão geral** (ou, na paleta, `recursos` ou `disco`). **Esperado:** a tabela **Recursos**, com uma linha por ambiente e uma para o **Hub**: o disco livre do volume dos worktrees (no hub, o do `hub.db`), com o ponto de montagem; a memória usada em %; o load do último minuto (com o de 5 e 15 min abaixo); e a idade do retrato ("há 3 min"). Nenhum ambiente é chamado: os números vêm do hub.
 2. Um disco abaixo de 15% ou de 20 GB livres aparece com "· aviso" e, abaixo de 5% ou de 5 GB, com "· crítico"; a memória, a partir de 90% e de 97%. A linha ganha a marca da cor do pior tom.

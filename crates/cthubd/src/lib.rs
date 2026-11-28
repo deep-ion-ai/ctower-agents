@@ -126,10 +126,17 @@ use tokio::sync::broadcast;
 /// dos checks e execuções de épico ativas com o progresso e o motivo de
 /// parada, de todos os projetos; também na web) e o push
 /// `hub.control_room.changed` (`ControlRoomChanged`).
-/// 1.30 (#379): `hub.resources.get` (recursos da máquina do hub, também na
+/// 1.30 (#131): `checks` (os do head dos PRs abertos) em
+/// `hub.workitem.pr_feedback` (`HubPrFeedback`), que passa a valer também
+/// na web, e `hub.workitem.check_log` (fim do log de um job do Actions,
+/// lido na hora, também na web).
+/// 1.31 (#134): `hub.workitem.pr_feedback` traz os checks e o review dos MRs
+/// do GitLab (vindos do ambiente de sync no `pr_mirror`) e o
+/// `hub.workitem.check_log` lê o log do job do MR pelo ambiente de sync.
+/// 1.32 (#379): `hub.resources.get` (recursos da máquina do hub, também na
 /// web) e `HubEnv.resources` (último retrato dos recursos que o ambiente
 /// enviou, com `reported_at`) em `hub.envs.list` e `hub.dashboard.get`.
-pub const PROTOCOL_VERSION: &str = "1.30";
+pub const PROTOCOL_VERSION: &str = "1.32";
 
 /// Push `hub.control_room.changed` (#354): os PRs/MRs abertos, os checks
 /// ou uma execução de épico mudaram; a UI relê `hub.control_room.projects`.

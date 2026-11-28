@@ -45,6 +45,7 @@ import { AWAITING_APPROVAL_TEXT, awaitingApproval, type ApprovalProject } from "
 import { DesktopOnly } from "../web/DesktopOnly";
 import { diffBlocked, diffTab } from "../diff/diff";
 import { DISCARD_LABEL, useDiscard } from "../recovery/discard";
+import { PrFeedbackView } from "../review/PrFeedbackView";
 
 export const PR_TEXT: Record<PrState, string> = { open: "aberto", merged: "mesclado", closed: "fechado" };
 export const ORIGIN_TEXT = { autonoma: "autônoma", orientada: "orientada", manual: "manual" } as const;
@@ -845,6 +846,20 @@ export function WorkItemPanel({
                 <tbody>{subs.map(subRow)}</tbody>
               </table>
             </section>
+          )}
+          {/* Checks e review do PR (#131): só com PR aberto no espelho do hub. */}
+          {hasWi && hubUp && (
+            <PrFeedbackView
+              owner={owner}
+              repo={repo}
+              number={n}
+              project={project}
+              title="Checks e review"
+              sectionClass="sec iv-card"
+              headingLevel={4}
+              hideEmpty
+              refresh={`${signature}|${tick}|${node.summary.pr?.head_sha ?? ""}|${node.summary.pr_checks?.text ?? ""}`}
+            />
           )}
           {!hasWi ? (
             <div className="sec iv-card">

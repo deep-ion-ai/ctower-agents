@@ -111,10 +111,17 @@ pub(crate) use ct_http::{bearer_ok, unauthorized};
 /// erro `AGENT_TOKEN_MISSING` (-32054) do `session.start_project` com
 /// `epic_plan` sem token de agente; e o pedido do token de agente ao hub no
 /// `GET /sync/config`.
-/// 2.30 (#378): `env.resources` (máquina, disco ocupado pelo Control Tower e
+/// 2.30 (#132): `session.feedback { session_id, text, sent }` (também pelo
+/// canal do hub), o envio ao agente com os checks e o review do PR colado na
+/// sessão viva, e `feedback` no `session.resume`/`session.start`; os três
+/// gravam o evento `pr_feedback_sent` com o resumo, sem o texto.
+/// 2.31 (#134): `tracker.check_log` (também pelo canal do hub), o fim do log
+/// de um job do pipeline do MR do GitLab lido pelo glab, e `pr_check_log`
+/// do MCP também para o MR do GitLab.
+/// 2.32 (#378): `env.resources` (máquina, disco ocupado pelo Control Tower e
 /// processos das sessões; também pelo canal do hub), atrás da capacidade
 /// `resources` do `env.info`.
-pub const PROTOCOL_VERSION: &str = "2.30";
+pub const PROTOCOL_VERSION: &str = "2.32";
 
 #[derive(Clone)]
 pub struct AppState {

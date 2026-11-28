@@ -505,7 +505,7 @@ mod tests {
     use super::*;
     use ct_core::{WorkItemKind, WorkItemStatus};
     use ct_gh::fake::{fake_gh, FakeGitHub};
-    use ct_gh::sync::{closed_since, issues_path, pulls_path, sub_issues_path};
+    use ct_gh::sync::{closed_since, issues_path, pull_path, pulls_path, sub_issues_path};
     use ct_gh::GhConfig;
     use ct_hub_store::{Hub, NewHubProject};
     use ct_ledger::{Ledger, NewProject};
@@ -549,6 +549,8 @@ mod tests {
             json!([]),
         );
         gh.set(&pulls_path(o, r, "feat/5-x"), json!([pr(40, "feat/5-x")]));
+        // A releitura pelo número do PR aberto, com a listagem em `304` (#349).
+        gh.set(&pull_path(o, r, 40), pr(40, "feat/5-x"));
 
         // Um ambiente tem o projeto e envia ao hub.
         let outro = Ledger::open_in_memory().unwrap();

@@ -31,6 +31,7 @@ pub fn is_external_association(association: &str) -> bool {
 
 /// Thread de review não resolvida, pelo primeiro comentário dela.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ReviewThread {
     /// Id da thread no GitHub (GraphQL `node_id`).
     pub id: String,
@@ -58,6 +59,7 @@ pub struct ReviewThread {
 
 /// Review vigente de um revisor que pede mudanças (`CHANGES_REQUESTED`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ChangesRequest {
     /// Id do review no GitHub (GraphQL `node_id`).
     pub id: String,
@@ -95,6 +97,7 @@ pub struct ReviewTarget {
 
 /// PR do espelho com o feedback de review gravado.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct PrFeedback {
     pub pr: PrRow,
     /// `updated_at` do PR na última leitura das reviews; `None` = ainda não
@@ -154,6 +157,11 @@ impl GhMirror<'_> {
     /// PRs abertos de work items do projeto (forja GitHub) com as reviews
     /// por ler: nunca lidas ou lidas com outro `updated_at`.
     pub fn pr_review_targets(&self, project_id: i64) -> Result<Vec<ReviewTarget>> {
+        self.review_targets(project_id, ForgeKind::Github)
+    }
+
+    /// [`Self::pr_review_targets`] da forja `forge` (os MRs do GitLab, #134).
+    pub fn review_targets(&self, project_id: i64, forge: ForgeKind) -> Result<Vec<ReviewTarget>> {
         let mut stmt = self.0.prepare(
             "SELECT c.number, c.updated_at FROM pr_cache c
              JOIN project p ON p.id = c.project_id
@@ -162,7 +170,7 @@ impl GhMirror<'_> {
                AND (c.reviews_updated_at IS NULL OR c.reviews_updated_at <> c.updated_at)
              ORDER BY c.number",
         )?;
-        let rows = stmt.query_map(params![project_id, ForgeKind::Github.as_str()], |r| {
+        let rows = stmt.query_map(params![project_id, forge.as_str()], |r| {
             Ok(ReviewTarget {
                 number: r.get(0)?,
                 updated_at: r.get(1)?,
@@ -306,9 +314,22 @@ impl Ledger {
         self.gh().pr_review_targets(project_id)
     }
 
+    /// MRs abertos de work items do projeto GitLab cujas discussões o sync
+    /// deve (re)ler (#134), como [`Ledger::pr_review_targets`].
+    pub fn mr_review_targets(&self, project_id: i64) -> Result<Vec<ReviewTarget>> {
+        self.gh().review_targets(project_id, ForgeKind::Gitlab)
+    }
+
     /// Grava as reviews lidas, numa transação. Devolve quantos PRs gravou.
+    /// No ambiente de sync de projeto Jira, cada MR gravado vai de novo ao
+    /// outbox (`pr_mirror`), com o review novo (#134).
     pub fn apply_pr_reviews(&self, project_id: i64, reviews: &[PrReviews]) -> Result<usize> {
-        self.atomic(|| self.gh().apply_pr_reviews(project_id, reviews))
+        self.atomic(|| {
+            let n = self.gh().apply_pr_reviews(project_id, reviews)?;
+            let numbers: Vec<i64> = reviews.iter().map(|r| r.number).collect();
+            self.enqueue_pr_numbers(project_id, &numbers)?;
+            Ok(n)
+        })
     }
 
     /// Feedback de review gravado de um PR; `None` = PR fora do espelho.
