@@ -20,6 +20,7 @@ mod mcp_gestor;
 mod mcp_pr;
 pub mod permissions;
 pub mod plan;
+pub mod resources;
 pub mod update;
 pub mod ws;
 
@@ -110,7 +111,10 @@ pub(crate) use ct_http::{bearer_ok, unauthorized};
 /// erro `AGENT_TOKEN_MISSING` (-32054) do `session.start_project` com
 /// `epic_plan` sem token de agente; e o pedido do token de agente ao hub no
 /// `GET /sync/config`.
-pub const PROTOCOL_VERSION: &str = "2.29";
+/// 2.30 (#378): `env.resources` (máquina, disco ocupado pelo Control Tower e
+/// processos das sessões; também pelo canal do hub), atrás da capacidade
+/// `resources` do `env.info`.
+pub const PROTOCOL_VERSION: &str = "2.30";
 
 #[derive(Clone)]
 pub struct AppState {
@@ -140,6 +144,8 @@ pub struct AppState {
     pub env_config: Option<Arc<env_config::EnvConfig>>,
     /// Pedidos de permissão esperando a resposta da UI.
     pub permissions: permissions::Shared,
+    /// Recursos da máquina (`env.resources`, #378); `None` = desativado.
+    pub resources: Option<Arc<resources::Resources>>,
 }
 
 impl AppState {
@@ -344,6 +350,7 @@ pub(crate) mod test_util {
                 cleanup: None,
                 env_config: None,
                 permissions: Default::default(),
+                resources: None,
             };
             Srv { env, state }
         }

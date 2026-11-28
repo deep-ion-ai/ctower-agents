@@ -41,6 +41,10 @@ pub const VERSION_MISMATCH: &str = "version_mismatch";
 /// (gating futuro por recurso).
 pub const CAPABILITY_VERSION_HANDSHAKE: &str = "version-handshake";
 
+/// Capacidade `resources` em `capabilities` de `env.info` (#378): o
+/// ambiente responde `env.resources`.
+pub const CAPABILITY_RESOURCES: &str = "resources";
+
 /// Versão de um lado do sync: o contrato (`protocol`) e o build (`version`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {

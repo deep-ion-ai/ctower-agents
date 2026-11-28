@@ -109,6 +109,7 @@ impl Daemon {
             cleanup: None,
             env_config: None,
             permissions: Default::default(),
+            resources: None,
         };
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();

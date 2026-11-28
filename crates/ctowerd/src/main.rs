@@ -11,6 +11,7 @@ use ct_server::cleanup::{spawn_periodic as spawn_cleanup_check, Cleanup};
 use ct_server::env_config::EnvConfig;
 use ct_server::hub_config::{spawn_puller, ConfigOptions};
 use ct_server::hub_sync::{spawn_sender, HubSender, HubTarget};
+use ct_server::resources::{spawn_usage as spawn_resources_usage, Resources};
 use ct_server::update::{spawn_periodic as spawn_update_check, Updates};
 use ct_server::{notifier, router, AppState};
 use ct_sessions::config::{DaemonConfig, HUB_REMOVED};
@@ -279,6 +280,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    // Recursos da máquina (#378): o disco ocupado pelo Control Tower é
+    // medido em segundo plano; a leitura (`env.resources`) não varre nada.
+    let resources = Arc::new(Resources::new(sessions.clone()));
+    if cfg.resources.usage_interval_minutes > 0 {
+        spawn_resources_usage(
+            Arc::clone(&resources),
+            Duration::from_secs(cfg.resources.usage_interval_minutes.saturating_mul(60)),
+        );
+    } else {
+        tracing::info!(
+            "medição do disco ocupado pelo Control Tower desligada \
+             (resources.usage_interval_minutes = 0)"
+        );
+    }
+
     let state = AppState {
         sessions,
         ui_token: ui_token.into(),
@@ -293,6 +309,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         cleanup: Some(cleanup),
         env_config: Some(env_config),
         permissions: Default::default(),
+        resources: Some(resources),
     };
     // Canal reverso com o hub (#198): o hub chama métodos da lista e recebe
     // os pushes em tempo real; sem hub ligado, não abre.
