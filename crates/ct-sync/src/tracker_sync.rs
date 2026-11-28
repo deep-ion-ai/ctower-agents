@@ -39,6 +39,10 @@
 //! de cada work item em andamento (`glab mr list -s <branch>`), que entram
 //! no `GithubSnapshot.prs` como os PRs do GitHub: o MR mesclado ou fechado dá
 //! o mesmo gatilho de status, o mesmo evento e a mesma conclusão do PR.
+//! Dos MRs abertos, também o pipeline do head (os jobs viram checks) e as
+//! discussões não resolvidas, como os checks e as threads do GitHub
+//! (#134): o pipeline enquanto o SHA for novo ou não tiver concluído, as
+//! discussões quando o `updated_at` do MR muda.
 //!
 //! No ambiente de sync do projeto (`sync_role`), as issues e os MRs que
 //! mudaram sobem como `issue_mirror` e `pr_mirror` (dentro do
@@ -52,12 +56,15 @@ use ct_core::{
     now_ms, GitlabConfig, GitlabReadiness, JiraConfig, JiraReadiness, PrState, ResolvedConnections,
     TrackerIssueAdded, TrackerKind, TrackerProgress, TrackerReadiness, WorkItemStatus,
 };
-use ct_gitlab::{mr_row, Glab};
+use ct_gitlab::{mr_row, Associations, Glab};
 use ct_jira::{
     issue_row, list_entry, server_version, JiraCli, JiraError, ListEvent, ListQuery, Secret,
     CREDENTIAL_DEADLINE, DEADLINE, LIST_DEADLINE, LIST_RETRY_WAITS, PAGE_SIZE,
 };
-use ct_ledger::{project_key, GithubSnapshot, IssueRow, Ledger, PrRow, Project};
+use ct_ledger::{
+    project_key, ChecksRead, GithubSnapshot, IssueRow, Ledger, PrChecks, PrChecksFetch,
+    PrChecksSnapshot, PrReviews, PrRow, Project, ReviewTarget,
+};
 use ct_sessions::resolver::{gitlab_key, jira_key, Ask, CredentialResolver};
 use ct_sessions::{Result, SessionsError, SyncHandle};
 use serde_json::json;
@@ -243,6 +250,9 @@ struct TrackerInput {
     /// `(work item, branch)` cujos MRs o ciclo lê: com branch registrada,
     /// não concluído e com o último MR do espelho não mesclado.
     watched: Vec<(i64, String)>,
+    /// Checks do espelho por MR (#134): o SHA igual com tudo concluído não
+    /// é relido.
+    checks: HashMap<i64, PrChecks>,
 }
 
 impl TrackerInput {
@@ -275,6 +285,11 @@ impl TrackerInput {
                 .map(|w| w.gh_number)
                 .collect(),
             watched: watched_branches(l, project.id)?,
+            checks: l
+                .list_pr_checks(project.id)?
+                .into_iter()
+                .map(|c| (c.pr_number, c))
+                .collect(),
         })
     }
 }
@@ -567,6 +582,36 @@ impl JiraGitlabSync {
         }))
     }
 
+    /// Fim do log do job `job_id` do GitLab (`jobs/:id/trace`, #134), com no
+    /// máximo `max_bytes`, lido na hora com o token do GitLab do projeto.
+    /// `Ok(None)` = o job não existe mais ou o token não alcança. Quem chama
+    /// confere antes que o job está nos checks do espelho. Síncrono: chame
+    /// fora do runtime.
+    pub fn job_log_tail(
+        &self,
+        project_id: i64,
+        job_id: i64,
+        max_bytes: usize,
+    ) -> Result<Option<String>> {
+        let project = self.handle.ledger().get_project(project_id)?;
+        let gl = project.forge.gitlab().cloned().ok_or_else(|| {
+            SessionsError::Invalid(format!(
+                "{}/{} não tem forja GitLab",
+                project.gh_owner, project.gh_repo
+            ))
+        })?;
+        let conns = self.handle.connections.project_connections(&project);
+        if conns.forge.is_none() {
+            return Err(SessionsError::Invalid(no_connection(&project, "GitLab")));
+        }
+        let cli = self.gitlab_cli(&conns);
+        let path = project_path(&project, &gl);
+        self.gitlab_call(&project, |t| {
+            cli.job_trace_tail(t, &path, job_id, max_bytes)
+        })
+        .map_err(|e| SessionsError::Invalid(format!("GitLab, job {job_id}: {e}")))
+    }
+
     /// Issue `number` fora do espelho, lida direto no Jira (`issue view`) e
     /// gravada no cache deste ambiente, para a sessão saber o épico dela
     /// (#143). Já no espelho, não chama o Jira. `Ok(None)` = o Jira
@@ -785,6 +830,34 @@ impl JiraGitlabSync {
         )
     }
 
+    /// Roda `op` com o token do GitLab do projeto, como o
+    /// [`Self::jira_call`]: a recusa (401) descarta o token do cache e tenta
+    /// uma vez com um novo.
+    fn gitlab_call<T>(
+        &self,
+        project: &Project,
+        op: impl Fn(&Secret) -> std::result::Result<T, ct_gitlab::GitlabError>,
+    ) -> std::result::Result<T, ct_gitlab::GitlabError> {
+        let source = self
+            .handle
+            .connections
+            .gitlab_source(project)
+            .map_or(CredentialSource::None, |s| s.source);
+        let lookup = self.handle.connections.secret_lookup(project);
+        self.handle.connections.resolver().with_refresh(
+            Ask {
+                key: &gitlab_key(project.id),
+                what: "GitLab",
+                source: &source,
+                lookup: &lookup,
+                deadline: self.cfg.credential_deadline,
+                cli: None,
+            },
+            |e: &ct_gitlab::GitlabError| matches!(e, ct_gitlab::GitlabError::Unauthorized),
+            op,
+        )
+    }
+
     /// Um ciclo do projeto. `fresh`: os tokens saem do cache antes da
     /// prontidão, e o comando de credencial roda de novo (#268).
     fn sync_one(&self, project_id: i64, fresh: bool) -> Result<ProjectSync> {
@@ -830,6 +903,9 @@ impl JiraGitlabSync {
 
         let gitlab = project.forge.gitlab().cloned();
         let (mut readiness, tokens) = self.check(&project, &conns, &cli, gitlab.as_ref(), now);
+        // Token do GitLab para as discussões dos MRs, lidas depois do
+        // `apply_github` (#134).
+        let gl_token_after = tokens.as_ref().ok().and_then(|(_, g)| g.clone());
         readiness.jira.credential_from_env = jira_from_env;
         readiness.gitlab.credential_from_env = gitlab_from_env;
         let slug = format!("{}/{}", project.gh_owner, project.gh_repo);
@@ -904,7 +980,15 @@ impl JiraGitlabSync {
                         ..GithubSnapshot::default()
                     };
                     if let (Some(gl), Some(t)) = (&gitlab, &gl_token) {
-                        snap.prs = fetch_mrs(&self.gitlab_cli(&conns), t, &project, gl, &input)?;
+                        let glab = self.gitlab_cli(&conns);
+                        snap.prs = fetch_mrs(&glab, t, &project, gl, &input)?;
+                        snap.pr_checks = Some(fetch_mr_checks(
+                            &glab,
+                            t,
+                            &project_path(&project, gl),
+                            &snap.prs,
+                            &input.checks,
+                        ));
                     }
                     Ok((snap, f.failed, f.pruned))
                 })
@@ -928,6 +1012,9 @@ impl JiraGitlabSync {
         let result = match fetched {
             Ok((snap, failed, pruned)) => {
                 let applied = self.handle.ledger().apply_github(&snap)?;
+                if let (Some(gl), Some(t)) = (&gitlab, &gl_token_after) {
+                    self.sync_mr_reviews(&project, &conns, gl, t, &snap.prs)?;
+                }
                 if let Some(p) = pruned.filter(|p| !p.removed.is_empty() || !p.kept.is_empty()) {
                     let n = self
                         .handle
@@ -1011,6 +1098,49 @@ impl JiraGitlabSync {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(project_id, r);
+        Ok(())
+    }
+
+    /// Discussões não resolvidas e pedidos de mudança dos MRs abertos cujo
+    /// `updated_at` mudou desde a última leitura (#134), lidos sem o lock e
+    /// gravados de uma vez (no ambiente de sync, o MR sobe de novo ao hub).
+    /// A falha num MR não derruba o ciclo: fica para o próximo.
+    fn sync_mr_reviews(
+        &self,
+        project: &Project,
+        conns: &ResolvedConnections,
+        gl: &GitlabConfig,
+        token: &Secret,
+        prs: &[PrRow],
+    ) -> Result<()> {
+        let targets = self.handle.ledger().mr_review_targets(project.id)?;
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let mut urls = HashMap::new();
+        for t in &targets {
+            let url = match prs.iter().find(|p| p.number == t.number) {
+                Some(p) => Some(p.url.clone()),
+                None => self
+                    .handle
+                    .ledger()
+                    .get_pr(project.id, t.number)?
+                    .map(|p| p.url),
+            };
+            urls.extend(url.map(|u| (t.number, u)));
+        }
+        let reviews = fetch_mr_reviews(
+            &self.gitlab_cli(conns),
+            token,
+            &project_path(project, gl),
+            &targets,
+            &urls,
+        );
+        if !reviews.is_empty() {
+            self.handle
+                .ledger()
+                .apply_pr_reviews(project.id, &reviews)?;
+        }
         Ok(())
     }
 
@@ -1499,6 +1629,76 @@ fn fetch_mrs(
         );
     }
     Ok(out)
+}
+
+/// Checks do head dos MRs abertos (#134): os jobs do pipeline mais novo do
+/// SHA do MR, como os check runs do GitHub. O MR com o mesmo SHA e todos os
+/// checks concluídos com sucesso não é relido; o que falhou é relido (o job
+/// pode ser reexecutado no mesmo commit, e o GitLab não tem ETag aqui). Só
+/// vai em `updates` o que mudou desde o gravado, para não regravar nem
+/// subir ao hub o mesmo MR a cada ciclo (pipeline rodando ou MR sem
+/// pipeline). A falha num MR não derruba o ciclo (fica o que estava
+/// gravado). Os MRs que não estão em `open` perdem os checks no
+/// `apply_github`.
+fn fetch_mr_checks(
+    cli: &Glab,
+    token: &Secret,
+    path: &str,
+    prs: &[PrRow],
+    prev: &HashMap<i64, PrChecks>,
+) -> PrChecksSnapshot {
+    let mut out = PrChecksSnapshot::default();
+    for pr in prs.iter().filter(|p| p.state == PrState::Open) {
+        out.open.push(pr.number);
+        let Some(sha) = pr.head_sha.as_deref() else {
+            continue;
+        };
+        let same_head = prev.get(&pr.number).filter(|c| c.head_sha == sha);
+        if same_head.is_some_and(|c| c.completed() && c.failed().next().is_none()) {
+            continue;
+        }
+        match cli.mr_checks(token, path, pr.number, sha) {
+            Ok(checks) if same_head.is_some_and(|c| c.checks == checks) => {}
+            Ok(checks) => out.updates.push(PrChecksFetch {
+                pr_number: pr.number,
+                head: pr.head.clone(),
+                base: pr.base.clone(),
+                head_sha: sha.to_string(),
+                runs: Some(ChecksRead { checks, etag: None }),
+                statuses: Some(ChecksRead::default()),
+            }),
+            Err(e) => tracing::warn!("gitlab: {path}!{}: pipeline não lido: {e}", pr.number),
+        }
+    }
+    out
+}
+
+/// Discussões e revisores dos MRs `targets` (#134), com o `web_url` de cada
+/// MR (`urls`: o do espelho, que também tem os MRs dos work items que não
+/// são mais observados). O nível de acesso de cada autor é consultado uma
+/// vez por ciclo. A falha num MR só fica no log.
+fn fetch_mr_reviews(
+    cli: &Glab,
+    token: &Secret,
+    path: &str,
+    targets: &[ReviewTarget],
+    urls: &HashMap<i64, String>,
+) -> Vec<PrReviews> {
+    let mut cache = Associations::new();
+    let mut out = Vec::new();
+    for t in targets {
+        let url = urls.get(&t.number).map(String::as_str).unwrap_or_default();
+        match cli.mr_reviews(token, path, t.number, url, &mut cache) {
+            Ok(r) => out.push(PrReviews {
+                number: t.number,
+                pr_updated_at: t.updated_at,
+                threads: r.threads,
+                changes_requested: r.changes_requested,
+            }),
+            Err(e) => tracing::warn!("gitlab: {path}!{}: discussões não lidas: {e}", t.number),
+        }
+    }
+    out
 }
 
 /// Leitura de um lote: as issues lidas, as chaves que falharam e o erro
@@ -2945,6 +3145,164 @@ mod tests {
         assert_eq!(c.signal.label_for(ct_core::ForgeKind::Gitlab), "MR fechado");
     }
 
+    /// Critério de aceite da #134: o MR aberto com job falho e discussão
+    /// aberta entra no espelho (checks e review, como o PR do GitHub) e no
+    /// `pr_mirror` do hub; o pipeline concluído do mesmo SHA e as
+    /// discussões do MR que não mudou não são relidos.
+    #[test]
+    fn pipeline_e_discussoes_do_mr_entram_no_espelho() {
+        use ct_gitlab::fake::{api_discussion, api_job};
+        let g = setup_gitlab(true, |_| {});
+        let wi = g.work_item();
+        g.mr("opened");
+        g.glab
+            .set_pipelines(7, &[json!({ "id": 300, "sha": "abc123" })]);
+        g.glab.set_jobs(
+            300,
+            &[
+                api_job(HOST, PATH, 31, "build", "success"),
+                api_job(HOST, PATH, 32, "test", "failed"),
+            ],
+        );
+        g.glab.set_discussions(
+            7,
+            &[
+                api_discussion(
+                    "d1",
+                    901,
+                    5,
+                    "fulano",
+                    Some(("src/a.rs", 3)),
+                    "abc123",
+                    false,
+                ),
+                api_discussion("d2", 902, 6, "beltrano", None, "abc123", false),
+                api_discussion("d3", 903, 5, "fulano", None, "abc123", true),
+            ],
+        );
+        g.glab.set_member(5, 40);
+        let l = || g.j.env.sessions.ledger();
+        l().outbox_ack(i64::MAX).unwrap();
+        let r = g.j.sync.sync_all().unwrap();
+        assert!(r[0].ok, "{r:?}");
+
+        let checks = l().pr_checks_for_work_item(wi).unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].head_sha, "abc123");
+        assert_eq!(checks[0].state, ct_ledger::ChecksState::Failure);
+        assert_eq!(checks[0].summary().text, "2 checks, 1 falhou");
+        let failed: Vec<_> = checks[0].failed().map(|c| c.job_id).collect();
+        assert_eq!(failed, [Some(32)]);
+        let fb = l().pr_feedback_for_work_item(wi).unwrap();
+        assert!(fb[0].read_at_updated.is_some());
+        let threads: Vec<_> = fb[0]
+            .threads
+            .iter()
+            .map(|t| (t.id.as_str(), t.external))
+            .collect();
+        assert_eq!(threads, [("d1", false), ("d2", true)]);
+        assert_eq!(fb[0].threads[0].path, "src/a.rs");
+
+        // O hub recebe tudo no `pr_mirror` do MR.
+        let out = l().outbox_pending(1000).unwrap();
+        let m = out
+            .iter()
+            .rev()
+            .find_map(|e| match &e.change {
+                SyncChange::PrMirror(m) => Some(m),
+                _ => None,
+            })
+            .unwrap();
+        let f = m.feedback.as_ref().unwrap();
+        assert_eq!(f.checks.as_ref().unwrap().checks.len(), 2);
+        assert_eq!(f.threads.len(), 2);
+
+        // O log do job falho, sob demanda, pelo glab.
+        g.glab.set_trace(32, "passo 1\nerro: teste falhou\n");
+        let pid = g.j.env.project_id;
+        assert_eq!(
+            g.j.sync.job_log_tail(pid, 32, 1024).unwrap().as_deref(),
+            Some("passo 1\nerro: teste falhou\n")
+        );
+        assert_eq!(g.j.sync.job_log_tail(pid, 99, 1024).unwrap(), None);
+
+        // Nada mudou: as discussões não são relidas; o pipeline com job
+        // falho é (o job pode ser reexecutado no mesmo commit), mas o MR
+        // igual não volta ao outbox.
+        // A situação do sync (`tracker_status`) muda a cada ciclo; o MR não.
+        let mr_mirrors = || -> Vec<_> {
+            l().outbox_pending(1000)
+                .unwrap()
+                .into_iter()
+                .filter(|e| matches!(e.change, SyncChange::PrMirror(_)))
+                .collect()
+        };
+        let pending = mr_mirrors();
+        g.glab.clear_calls();
+        assert!(g.j.sync.sync_all().unwrap()[0].ok);
+        let calls = g.glab.calls();
+        assert!(calls.iter().any(|c| c.contains("/pipelines")), "{calls:?}");
+        assert!(
+            calls.iter().all(|c| !c.contains("/discussions")),
+            "{calls:?}"
+        );
+        assert_eq!(mr_mirrors(), pending);
+
+        // O job falho reexecutado passa: o check novo entra no espelho.
+        g.glab.set_jobs(
+            300,
+            &[
+                api_job(HOST, PATH, 31, "build", "success"),
+                api_job(HOST, PATH, 33, "test", "success"),
+            ],
+        );
+        assert!(g.j.sync.sync_all().unwrap()[0].ok);
+        let checks = l().pr_checks_for_work_item(wi).unwrap();
+        assert!(checks[0]
+            .checks
+            .iter()
+            .all(|c| c.conclusion.as_deref() == Some("success")));
+        let out = l().outbox_pending(1000).unwrap();
+        let m = out
+            .iter()
+            .rev()
+            .find_map(|e| match &e.change {
+                SyncChange::PrMirror(m) => Some(m),
+                _ => None,
+            })
+            .unwrap();
+        let mirrored = m.feedback.as_ref().unwrap().checks.as_ref().unwrap();
+        assert!(mirrored.checks.iter().any(|c| c.job_id == Some(33)));
+
+        // Tudo verde: o ciclo não pergunta de novo.
+        g.glab.clear_calls();
+        assert!(g.j.sync.sync_all().unwrap()[0].ok);
+        let calls = g.glab.calls();
+        assert!(
+            calls
+                .iter()
+                .all(|c| !c.contains("/pipelines") && !c.contains("/discussions")),
+            "{calls:?}"
+        );
+
+        // Push novo (outro SHA) e MR atualizado: relê os dois.
+        let mut mr = ct_gitlab::fake::api_mr(HOST, PATH, 7, "PROJ-4", "opened", "def456");
+        mr["updated_at"] = json!("2026-10-29T10:00:00Z");
+        g.glab.set_mrs("PROJ-4", &[mr]);
+        g.glab
+            .set_pipelines(7, &[json!({ "id": 301, "sha": "def456" })]);
+        g.glab
+            .set_jobs(301, &[api_job(HOST, PATH, 41, "test", "running")]);
+        g.glab.set_discussions(7, &[]);
+        assert!(g.j.sync.sync_all().unwrap()[0].ok);
+        let checks = l().pr_checks_for_work_item(wi).unwrap();
+        assert_eq!(checks[0].head_sha, "def456");
+        assert_eq!(checks[0].state, ct_ledger::ChecksState::Pending);
+        assert!(l().pr_feedback_for_work_item(wi).unwrap()[0]
+            .threads
+            .is_empty());
+    }
+
     /// Critério de aceite da #350: o ambiente de sync enfileira o MR como
     /// `pr_mirror`; os outros, não.
     #[test]
@@ -3288,6 +3646,7 @@ mod tests {
             pinned: Vec::new(),
             work_items: HashSet::new(),
             watched: Vec::new(),
+            checks: HashMap::new(),
         };
         // Primeiro ciclo: reconciliação.
         let p = plan(&cfg, "", &input(None, None), now);
@@ -3411,6 +3770,7 @@ mod tests {
             pinned: Vec::new(),
             work_items: HashSet::new(),
             watched: Vec::new(),
+            checks: HashMap::new(),
         };
         let com = |fields: Vec<ct_core::JiraExtraField>| JiraConfig {
             extra_fields: fields,

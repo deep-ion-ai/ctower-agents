@@ -3,7 +3,7 @@
 // início (`StartSessionHost`, montada pelo shell) resolve projeto, ambiente,
 // prévia e prompt sozinha, então quem chama não precisa da árvore.
 import { createContext, useCallback, useContext } from "react";
-import type { GestorScope, SessionMode } from "../protocol/gen";
+import type { FeedbackSent, GestorScope, SessionMode } from "../protocol/gen";
 import { useNav, type Tab } from "../state/nav";
 
 /**
@@ -20,6 +20,12 @@ export interface StartTarget {
   projectId?: number;
   /** Texto acrescentado ao prompt do template (ex.: recomeçar com nota). */
   note?: string;
+  /**
+   * "Enviar ao agente" (#132): o `note` é o pedido com os checks e o review
+   * do PR; o resumo vai no `session.start` (`feedback`), e o ambiente grava
+   * o evento `pr_feedback_sent`.
+   */
+  feedback?: FeedbackSent;
   /** Modelo e modo pré-escolhidos (Reiniciar: os da sessão anterior); `model: null` = padrão do Claude Code. */
   model?: string | null;
   mode?: SessionMode;

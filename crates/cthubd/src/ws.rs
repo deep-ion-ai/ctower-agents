@@ -4,7 +4,8 @@
 //! Métodos: `hub.info`, `hub.status`, `hub.projects.list|add|update|delete|impact`,
 //! `hub.assignments.list|add|remove`, `hub.quarantine.list|discard`, `hub.tree.get`, `hub.workitem.history`,
 //! `hub.workitem.set_status|set_priority|move`, `hub.workitem.body`,
-//! `hub.workitem.pr_feedback` (reviews dos PRs do item no espelho, #130),
+//! `hub.workitem.pr_feedback` (checks e reviews dos PRs do item no espelho,
+//! #130 e #131), `hub.workitem.check_log` (fim do log de um job, #131),
 //! `hub.tracker.add_issue` (issue do Jira pelo ID, #148), `hub.projects.move`,
 //! `hub.ranking.get`, `hub.health.get`, `hub.proposals.list|decide`,
 //! `hub.dashboard.get`, `hub.envs.list`,
@@ -473,6 +474,139 @@ pub struct HubWorkItemBody {
     pub url: String,
 }
 
+/// Resposta de `hub.workitem.pr_feedback` (#130, #131): o feedback de
+/// review de cada PR do item (do mais recente ao mais antigo) e os checks
+/// do head dos PRs abertos, tudo do espelho do hub.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct HubPrFeedback {
+    pub prs: Vec<ct_ledger::PrFeedback>,
+    pub checks: Vec<ct_ledger::PrChecks>,
+}
+
+/// Trecho do log pedido ao GitHub (bytes do fim do arquivo), antes do corte
+/// por linhas.
+pub const CHECK_LOG_BYTES: usize = 64 * 1024;
+/// Linhas do fim do log que a UI mostra.
+pub const CHECK_LOG_LINES: usize = 200;
+
+/// Resposta de `hub.workitem.check_log` (#131): o fim do log do job, lido
+/// agora no GitHub e não gravado no hub.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct HubCheckLog {
+    pub pr_number: i64,
+    pub job_id: i64,
+    /// Nome do check, como no espelho.
+    pub name: String,
+    /// Página do check no GitHub.
+    pub url: Option<String>,
+    /// As últimas [`CHECK_LOG_LINES`] linhas dos últimos [`CHECK_LOG_BYTES`]
+    /// do log. `None` = o log não existe mais no GitHub ou o token do hub
+    /// não alcança.
+    pub text: Option<String>,
+}
+
+/// As últimas `n` linhas de `s` (com a quebra final, se houver).
+pub(crate) fn last_lines(s: &str, n: usize) -> &str {
+    let body = s.strip_suffix('\n').unwrap_or(s);
+    match body.rmatch_indices('\n').nth(n.saturating_sub(1)) {
+        Some((i, _)) if n > 0 => &s[i + 1..],
+        _ if n == 0 => "",
+        _ => s,
+    }
+}
+
+/// `hub.workitem.check_log { owner, repo, number, job_id }` (#131): fim do
+/// log de um job do GitHub Actions, lido na hora com o token do hub. Só de
+/// um job que está nos checks do espelho de um PR aberto do item: não serve
+/// para ler logs arbitrários. Nada do log fica no hub. Job do pipeline de
+/// um MR do GitLab (#134): pedido ao ambiente de sync do projeto
+/// (`tracker.check_log`), que lê pelo glab.
+async fn workitem_check_log(st: &HubState, p: Value) -> RpcResult {
+    let (owner, repo) = (
+        str_param(&p, "owner")?.to_string(),
+        str_param(&p, "repo")?.to_string(),
+    );
+    let number = i64_param(&p, "number")?;
+    let job_id = i64_param(&p, "job_id")?;
+    let hub = st.hub.clone();
+    let (o, r) = (owner.clone(), repo.clone());
+    let (project, pr_number, check) =
+        tokio::task::spawn_blocking(move || -> Result<_, (i64, String)> {
+            let e = |e: ct_ledger::LedgerError| (-32000, e.to_string());
+            let h = hub.lock();
+            let project = h
+                .find_project(&o, &r)
+                .map_err(e)?
+                .ok_or_else(|| (-32000, format!("projeto {o}/{r} não está no hub")))?;
+            let wi = h
+                .find_work_item(&o, &r, number)
+                .map_err(e)?
+                .ok_or_else(|| (-32000, format!("{o}/{r}#{number} não está no hub")))?;
+            for c in h.pr_checks_for_work_item(wi.id).map_err(e)? {
+                if let Some(check) = c.checks.into_iter().find(|x| x.job_id == Some(job_id)) {
+                    return Ok((project, c.pr_number, check));
+                }
+            }
+            Err((
+                -32000,
+                format!(
+                    "o job {job_id} não está nos checks dos PRs abertos de {o}/{r}#{number} no \
+                     espelho do hub"
+                ),
+            ))
+        })
+        .await
+        .map_err(|e| (-32603, e.to_string()))??;
+    if project.forge.kind() == ct_core::ForgeKind::Gitlab {
+        // Job do pipeline do MR (#134): o hub não alcança o GitLab; o
+        // ambiente de sync do projeto lê pelo glab e confere de novo que o
+        // job está no espelho dele.
+        let env = project.sync_env_id.clone().ok_or_else(|| {
+            (
+                -32000,
+                "projeto GitLab sem ambiente de sync: o log é lido por ele".to_string(),
+            )
+        })?;
+        let params = json!({
+            "owner": project.gh_owner, "repo": project.gh_repo, "number": number,
+            "job_id": job_id, "max_bytes": CHECK_LOG_BYTES,
+        });
+        let v = call_env(st, env, "tracker.check_log", params).await?;
+        return Ok(json!(HubCheckLog {
+            pr_number,
+            job_id,
+            name: check.name,
+            url: check.url,
+            text: v
+                .get("text")
+                .and_then(Value::as_str)
+                .map(|t| last_lines(t, CHECK_LOG_LINES).to_string()),
+        }));
+    }
+    let gh = st.github.clone().ok_or_else(|| {
+        (
+            -32000,
+            "integração com o GitHub desativada no hub".to_string(),
+        )
+    })?;
+    let client = gh.client_for(&project);
+    let (o, r) = (project.gh_owner.clone(), project.gh_repo.clone());
+    let tail =
+        tokio::task::spawn_blocking(move || client.job_log_tail(&o, &r, job_id, CHECK_LOG_BYTES))
+            .await
+            .map_err(|e| (-32603, e.to_string()))?
+            .map_err(|e| (-32000, format!("GitHub: {e}")))?;
+    Ok(json!(HubCheckLog {
+        pr_number,
+        job_id,
+        name: check.name,
+        url: check.url,
+        text: tail.map(|t| last_lines(&t, CHECK_LOG_LINES).to_string()),
+    }))
+}
+
 /// `hub.workitem.body { owner, repo, number }` (#434): passagem de leitura,
 /// sem gravar nada. GitHub pela API, com o token do hub; Jira pelo ambiente
 /// de sync do projeto (o hub não alcança o Jira), com a descrição convertida
@@ -843,6 +977,7 @@ async fn call(st: &HubState, method: &str, p: Value, web_session: Option<&str>) 
         // Log do hub (#65): as últimas linhas, mascaradas.
         "hub.logs.tail" => ct_http::logs::rpc_tail(ct_http::logs::global(), &p).await,
         "hub.workitem.body" => workitem_body(st, p).await,
+        "hub.workitem.check_log" => workitem_check_log(st, p).await,
         "hub.release.status" => crate::release::status(st, p).await,
         "hub.control_room.projects" => {
             let (st, web) = (st.clone(), web_session.is_some());
@@ -1185,7 +1320,8 @@ fn hub_call_locked(st: &HubState, method: &str, p: &Value) -> RpcResult {
                 .ok_or_else(|| (-32000, format!("{owner}/{repo}#{number} não está no hub")))
         }
         // Feedback de review dos PRs do item no espelho (#130): threads não
-        // resolvidas e pedidos de mudança, com a marca de autor externo.
+        // resolvidas e pedidos de mudança, com a marca de autor externo; e
+        // os checks do head dos PRs abertos (#131).
         "hub.workitem.pr_feedback" => {
             let (owner, repo) = (str_param(p, "owner")?, str_param(p, "repo")?);
             let number = i64_param(p, "number")?;
@@ -1193,7 +1329,10 @@ fn hub_call_locked(st: &HubState, method: &str, p: &Value) -> RpcResult {
                 .find_work_item(owner, repo, number)
                 .map_err(e)?
                 .ok_or_else(|| (-32000, format!("{owner}/{repo}#{number} não está no hub")))?;
-            Ok(json!({ "prs": h.pr_feedback_for_work_item(wi.id).map_err(e)? }))
+            Ok(json!(HubPrFeedback {
+                prs: h.pr_feedback_for_work_item(wi.id).map_err(e)?,
+                checks: h.pr_checks_for_work_item(wi.id).map_err(e)?,
+            }))
         }
         "hub.workitem.set_status" => {
             let (owner, repo) = (str_param(p, "owner")?, str_param(p, "repo")?);
@@ -2298,6 +2437,8 @@ mod export {
         SecretChanged::export_all_to(&dir).unwrap();
         WebSessionsRevoked::export_all_to(&dir).unwrap();
         HubWorkItemBody::export_all_to(&dir).unwrap();
+        HubPrFeedback::export_all_to(&dir).unwrap();
+        HubCheckLog::export_all_to(&dir).unwrap();
         crate::release::HubReleaseStatus::export_all_to(&dir).unwrap();
         crate::push::PushVapidKey::export_all_to(&dir).unwrap();
         crate::channel::EnvPush::export_all_to(&dir).unwrap();
@@ -2815,6 +2956,169 @@ pub(crate) mod tests {
             )
             .await;
         assert_eq!(v["error"]["code"], -32602);
+    }
+
+    /// #131: o PR 40 aberto do item 5 de `deep-ion-ai/demo`, com o check
+    /// `build` (job 7) falho e o `lint` (commit status, sem job) passando.
+    fn com_checks(st: &HubState) {
+        use ct_ledger::{
+            CheckSource, ChecksRead, GithubSnapshot, PrCheck, PrChecksFetch, PrChecksSnapshot,
+            PrRow,
+        };
+        let h = st.hub.lock();
+        let pid = h.find_project("deep-ion-ai", "demo").unwrap().unwrap().id;
+        let wi = h
+            .find_work_item("deep-ion-ai", "demo", 5)
+            .unwrap()
+            .unwrap()
+            .id;
+        let check = |name: &str, source, conclusion: &str, job_id| PrCheck {
+            name: name.into(),
+            source,
+            conclusion: Some(conclusion.into()),
+            url: Some(format!("https://github.example/checks/{name}")),
+            job_id,
+        };
+        h.apply_github(
+            &GithubSnapshot {
+                project_id: pid,
+                prs: vec![PrRow {
+                    number: 40,
+                    work_item_id: wi,
+                    head: "feat/5-x".into(),
+                    base: "develop".into(),
+                    state: ct_core::PrState::Open,
+                    url: "https://github.example/deep-ion-ai/demo/pull/40".into(),
+                    updated_at: 10,
+                    head_sha: Some("sha-40".into()),
+                }],
+                pr_checks: Some(PrChecksSnapshot {
+                    open: vec![40],
+                    updates: vec![PrChecksFetch {
+                        pr_number: 40,
+                        head: "feat/5-x".into(),
+                        base: "develop".into(),
+                        head_sha: "sha-40".into(),
+                        runs: Some(ChecksRead {
+                            checks: vec![check("build", CheckSource::CheckRun, "failure", Some(7))],
+                            etag: None,
+                        }),
+                        statuses: Some(ChecksRead {
+                            checks: vec![check("lint", CheckSource::Status, "success", None)],
+                            etag: None,
+                        }),
+                    }],
+                }),
+                synced_at: 10,
+                ..Default::default()
+            },
+            "hub-id",
+        )
+        .unwrap();
+    }
+
+    /// #131: o `pr_feedback` traz os checks do head dos PRs abertos, também
+    /// na web.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn feedback_traz_os_checks_tambem_na_web() {
+        let mut st = hub_com_dados();
+        com_checks(&st);
+        st.web = hub_web_options(&st);
+        let cookie = web_cookie(&st);
+        let url = spawn_server(&st).await;
+        let mut ui = Ui::new(&url).await;
+        let mut web = web_ui(&url, &cookie).await;
+        let p = json!({ "owner": "deep-ion-ai", "repo": "demo", "number": 5 });
+        for c in [&mut ui, &mut web] {
+            let v = c.call("hub.workitem.pr_feedback", p.clone()).await;
+            let r = &v["result"];
+            assert_eq!(r["prs"][0]["pr"]["number"], 40, "{v}");
+            assert_eq!(r["checks"][0]["pr_number"], 40, "{v}");
+            assert_eq!(r["checks"][0]["state"], "failure", "{v}");
+            assert_eq!(r["checks"][0]["checks"][0]["job_id"], 7, "{v}");
+            assert_eq!(r["checks"][0]["checks"][1]["source"], "status", "{v}");
+            // ETags são do sync: não saem.
+            assert!(r["checks"][0].get("runs_etag").is_none(), "{v}");
+        }
+    }
+
+    /// #131: o fim do log de um job do espelho, lido na hora e não gravado;
+    /// job fora do espelho é recusado sem chamar o GitHub.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn check_log_de_passagem_e_so_do_espelho() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut st, gh) = hub_com_github(tmp.path());
+        com_checks(&st);
+        st.web = hub_web_options(&st);
+        let cookie = web_cookie(&st);
+        let url = spawn_server(&st).await;
+        let mut ui = Ui::new(&url).await;
+        let mut web = web_ui(&url, &cookie).await;
+        let log: String = (1..=300).map(|i| format!("linha {i}\n")).collect();
+        // Como no GitHub: a API redireciona para o arquivo do log.
+        gh.set_redirect(
+            "/repos/deep-ion-ai/demo/actions/jobs/7/logs",
+            "/blob/logs/7.txt",
+        );
+        gh.set_text("/blob/logs/7.txt", &log);
+        let p = json!({ "owner": "deep-ion-ai", "repo": "demo", "number": 5, "job_id": 7 });
+        for c in [&mut ui, &mut web] {
+            let v = c.call("hub.workitem.check_log", p.clone()).await;
+            let r = &v["result"];
+            assert_eq!(r["pr_number"], 40, "{v}");
+            assert_eq!(r["name"], "build", "{v}");
+            assert_eq!(r["url"], "https://github.example/checks/build", "{v}");
+            let text = r["text"].as_str().unwrap();
+            assert_eq!(text.lines().count(), CHECK_LOG_LINES, "{v}");
+            assert!(text.starts_with("linha 101\n") && text.ends_with("linha 300\n"));
+        }
+        // Nada do log ficou no hub.
+        let fb = ui
+            .call(
+                "hub.workitem.pr_feedback",
+                json!({ "owner": "deep-ion-ai", "repo": "demo", "number": 5 }),
+            )
+            .await;
+        assert!(!fb.to_string().contains("linha 300"), "{fb}");
+
+        // Job fora do espelho (ou commit status, sem job): recusa, sem rede.
+        gh.clear_requests();
+        let v = ui
+            .call(
+                "hub.workitem.check_log",
+                json!({ "owner": "deep-ion-ai", "repo": "demo", "number": 5, "job_id": 8 }),
+            )
+            .await;
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("não está nos checks"),
+            "{v}"
+        );
+        assert!(gh.requests().is_empty());
+        // Log que sumiu do GitHub: `text` nulo, não erro.
+        gh.fail_next("/blob/logs/7.txt", 404, &[]);
+        let v = ui.call("hub.workitem.check_log", p.clone()).await;
+        assert!(v["result"]["text"].is_null(), "{v}");
+        assert_eq!(v["result"]["name"], "build", "{v}");
+        // Sem `job_id`: parâmetro inválido.
+        let v = ui
+            .call(
+                "hub.workitem.check_log",
+                json!({ "owner": "deep-ion-ai", "repo": "demo", "number": 5 }),
+            )
+            .await;
+        assert_eq!(v["error"]["code"], -32602, "{v}");
+    }
+
+    #[test]
+    fn last_lines_corta_do_fim() {
+        assert_eq!(last_lines("a\nb\nc\n", 2), "b\nc\n");
+        assert_eq!(last_lines("a\nb\nc", 2), "b\nc");
+        assert_eq!(last_lines("a\nb\n", 5), "a\nb\n");
+        assert_eq!(last_lines("a\nb\n", 0), "");
+        assert_eq!(last_lines("", 3), "");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5236,6 +5540,13 @@ pub(crate) mod tests {
                 }
                 let r = if v["method"] == "session.kill" {
                     json!({ "id": v["id"], "error": { "code": -32000, "message": "sessão não está rodando" } })
+                } else if v["method"] == "tracker.check_log" {
+                    // Log de um job do GitLab (#134): 300 linhas.
+                    let text: String = (1..=300).map(|i| format!("linha {i}\n")).collect();
+                    json!({ "id": v["id"], "result": {
+                        "pr_number": 77, "job_id": v["params"]["job_id"], "name": "test",
+                        "url": null, "text": text,
+                    } })
                 } else if v["method"] == "tracker.issue_body" {
                     // "Ver issue" de projeto Jira (#434): 7 com descrição em
                     // wiki markup, 8 sem descrição, o resto com a senha recusada.
@@ -5568,6 +5879,129 @@ pub(crate) mod tests {
                 .as_str()
                 .unwrap()
                 .contains("GitHub desativada"),
+            "{v}"
+        );
+    }
+
+    /// #134: o log de um job do pipeline do MR do GitLab vem do ambiente de
+    /// sync pelo canal, só para um job que está nos checks do espelho.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn check_log_do_gitlab_pelo_ambiente_de_sync() {
+        let (st, _cookie) = hub_web();
+        let url = spawn_server(&st).await;
+        let mut ui = Ui::new(&url).await;
+        let (jira, gitlab) = conexoes_acme(&st);
+        let v = ui
+            .call(
+                "hub.projects.add",
+                json!({
+                    "tracker": { "kind": "jira", "project_key": "PROJ", "jql": "",
+                                 "active_sprint_only": true, "connection": jira },
+                    "forge": { "kind": "gitlab", "clone_url": "git@gitlab.example.com:acme/app.git",
+                               "connection": gitlab }
+                }),
+            )
+            .await;
+        assert!(v["result"].is_object(), "{v}");
+        st.hub.lock().ingest("env-x", "x", &[]).unwrap();
+        let v = ui
+            .call(
+                "hub.assignments.add",
+                json!({ "owner": "acme", "repo": "app", "env": "env-x" }),
+            )
+            .await;
+        assert_eq!(v["result"]["sync_env"], true, "{v}");
+        // O MR com o job falho chega pelo espelho do ambiente de sync.
+        let check = ct_ledger::PrCheck {
+            name: "test".into(),
+            source: ct_ledger::CheckSource::CheckRun,
+            conclusion: Some("failure".into()),
+            url: Some("https://gitlab.example.com/acme/app/-/jobs/31".into()),
+            job_id: Some(31),
+        };
+        let mr = ct_ledger::SyncChange::PrMirror(ct_ledger::PrMirrorChange {
+            owner: "acme".into(),
+            repo: "app".into(),
+            gh_number: 5,
+            pr: ct_ledger::MirrorPr {
+                number: 77,
+                head: "PROJ-5".into(),
+                base: "develop".into(),
+                state: ct_core::PrState::Open,
+                url: "https://gitlab.example.com/acme/app/-/merge_requests/77".into(),
+                updated_at: 1,
+                head_sha: Some("abc".into()),
+            },
+            feedback: Some(ct_ledger::MirrorFeedback {
+                checks: Some(ct_ledger::PrChecks {
+                    pr_number: 77,
+                    head: "PROJ-5".into(),
+                    base: "develop".into(),
+                    head_sha: "abc".into(),
+                    state: ct_ledger::ChecksState::Failure,
+                    checks: vec![check],
+                    synced_at: 1,
+                    runs_etag: None,
+                    status_etag: None,
+                }),
+                reviews_read_at: None,
+                threads: vec![],
+                changes_requested: vec![],
+            }),
+        });
+        let r = st
+            .hub
+            .lock()
+            .ingest(
+                "env-x",
+                "x",
+                &[ct_ledger::OutboxEntry {
+                    seq: 1,
+                    created_at: 1,
+                    change: mr,
+                }],
+            )
+            .unwrap();
+        assert_eq!(r.applied, 1);
+        let p = |job: i64| json!({ "owner": "acme", "repo": "app", "number": 5, "job_id": job });
+        let fb = ui
+            .call(
+                "hub.workitem.pr_feedback",
+                json!({ "owner": "acme", "repo": "app", "number": 5 }),
+            )
+            .await;
+        assert_eq!(fb["result"]["checks"][0]["checks"][0]["job_id"], 31, "{fb}");
+
+        // Ambiente de sync fora do ar: o erro do canal.
+        let v = ui.call("hub.workitem.check_log", p(31)).await;
+        assert_eq!(
+            v["error"]["code"],
+            crate::channel::CHANNEL_ENV_OFFLINE,
+            "{v}"
+        );
+        let _env = fake_env(&st, &url, "env-x").await;
+        let v = ui.call("hub.workitem.check_log", p(31)).await;
+        let r = &v["result"];
+        assert_eq!(
+            (r["pr_number"].as_i64(), r["job_id"].as_i64()),
+            (Some(77), Some(31)),
+            "{v}"
+        );
+        assert_eq!(r["name"], "test", "{v}");
+        assert_eq!(
+            r["url"], "https://gitlab.example.com/acme/app/-/jobs/31",
+            "{v}"
+        );
+        let text = r["text"].as_str().unwrap();
+        assert_eq!(text.lines().count(), CHECK_LOG_LINES, "{v}");
+        assert!(text.ends_with("linha 300\n"));
+        // Job fora do espelho: recusa no hub, sem ir ao ambiente.
+        let v = ui.call("hub.workitem.check_log", p(32)).await;
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("não está nos checks"),
             "{v}"
         );
     }

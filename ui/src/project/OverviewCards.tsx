@@ -25,6 +25,7 @@ import type { Clone } from "./clones";
 import { entryName, markPr, markReviewed, openPr, projectEntries, useReviewEntries, type ReviewEntry } from "../review/entries";
 import { noteReviewed, reviewKey, useReviews, wasReviewed } from "../review/ui-store";
 import { ExternalLink } from "../shell/ExternalLink";
+import { PrFeedbackView } from "../review/PrFeedbackView";
 
 /**
  * Saúde do projeto: os sinais de aviso e críticos do hub com este
@@ -458,6 +459,10 @@ export function ProjectProposalsCard({ owner, repo }: { owner: string; repo: str
  * Visão geral; o item marcado sai do cartão e só volta com decisão nova. Não
  * há reprovar: o usuário só confirma que revisou. Na web, os botões ficam
  * desabilitados com o aviso padrão das ações só do desktop.
+ *
+ * "Checks e review" (#131), recolhido em cada linha de issue: os checks e as
+ * threads não resolvidas do PR do item, do espelho do hub (também na web),
+ * com o log do job sob demanda. Só lê ao abrir.
  */
 export function ProjectReviewsCard({ clones }: { clones: readonly Clone[] }) {
   const { api, web } = useTower();
@@ -474,6 +479,7 @@ export function ProjectReviewsCard({ clones }: { clones: readonly Clone[] }) {
   const multiEnv = clones.length > 1;
   const envName = (id: string) => clones.find((c) => c.env === id)?.name ?? id;
   const [width, setWidth] = useCardWidth("reviews", "normal");
+  const [feedbackOpen, setFeedbackOpen] = useState<Record<string, boolean>>({});
 
   const mark = async (e: ReviewEntry) => {
     const name = entryName(e);
@@ -547,8 +553,14 @@ export function ProjectReviewsCard({ clones }: { clones: readonly Clone[] }) {
         <ul className="hub-card-list" aria-label="Itens em revisão do projeto">
           {list.map((e) => {
             const name = entryName(e);
+            const k = reviewKey(e.env, e.workItemId);
+            // Só issue com projeto: o gestor, o planejamento e a release não têm PR de item.
+            const fb =
+              e.project && !e.gestor && e.ghNumber !== undefined && !noIssue(e.ghNumber)
+                ? { project: e.project, number: e.ghNumber }
+                : null;
             return (
-              <li key={reviewKey(e.env, e.workItemId)} aria-label={`Revisão de ${name}`}>
+              <li key={k} className={fb ? "pf-li" : undefined} aria-label={`Revisão de ${name}`}>
                 <span className="badge" data-tone={e.count > 0 ? "attention" : undefined}>
                   {e.count}
                 </span>
@@ -573,6 +585,28 @@ export function ProjectReviewsCard({ clones }: { clones: readonly Clone[] }) {
                 >
                   Marcar como revisada
                 </button>
+                {fb && (
+                  <details
+                    className="pf-details"
+                    open={!!feedbackOpen[k]}
+                    onToggle={(ev) => {
+                      const isOpen = (ev.currentTarget as HTMLDetailsElement).open;
+                      setFeedbackOpen((o) => (!!o[k] === isOpen ? o : { ...o, [k]: isOpen }));
+                    }}
+                  >
+                    <summary>Checks e review do {changeLabel(fb.project)}</summary>
+                    {feedbackOpen[k] && (
+                      <PrFeedbackView
+                        owner={fb.project.gh_owner}
+                        repo={fb.project.gh_repo}
+                        number={fb.number}
+                        project={fb.project}
+                        refresh={String(e.count)}
+                        headingLevel={4}
+                      />
+                    )}
+                  </details>
+                )}
               </li>
             );
           })}

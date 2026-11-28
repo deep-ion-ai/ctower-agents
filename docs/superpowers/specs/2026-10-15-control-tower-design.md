@@ -270,7 +270,7 @@ Servidor MCP em `/mcp` (transporte HTTP streamable). A sessão é identificada p
 | `ledger_set_status` | `status` (`bloqueado`\|`pausado`\|`em_execucao`), `reason` | muda status do work item + evento |
 | `ledger_get_context` | — | retorna work item, branch, branch protegidas, issue pai (épico) |
 | `pr_feedback` | — | checks e review do PR do work item, do espelho (#133); sem PR, `has_pr: false` |
-| `pr_check_log` | `check` (nome ou `job_id`) \| `job_id`, `max_bytes?` (padrão 24 KiB, até 32 KiB) | trecho final do log de um check do espelho, lido na hora no Actions (#133) |
+| `pr_check_log` | `check` (nome ou `job_id`) \| `job_id`, `max_bytes?` (padrão 24 KiB, até 32 KiB) | trecho final do log de um check do espelho, lido na hora no Actions (#133) ou no job do GitLab (#134) |
 
 Instruções do servidor MCP orientam o agente: usar `orientada` quando a decisão veio do humano na conversa, `autonoma` caso contrário. A lista completa e atual das ferramentas está em docs/ambiente.md ("Ferramentas MCP do agente").
 

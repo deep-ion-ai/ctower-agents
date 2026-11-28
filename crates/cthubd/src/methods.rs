@@ -110,12 +110,20 @@ pub const METHODS: &[MethodSpec] = &[
         result: "HubWorkItemBody",
         scopes: UI_WEB,
     },
-    // Feedback de review dos PRs (#130): a tela da revisão entra na web depois.
+    // Checks e feedback de review dos PRs (#130, #131), também na web.
     MethodSpec {
         name: "hub.workitem.pr_feedback",
         params: "{ owner: string; repo: string; number: number }",
-        result: "{ prs: unknown }",
-        scopes: UI,
+        result: "HubPrFeedback",
+        scopes: UI_WEB,
+    },
+    // Fim do log de um job do Actions de um check do item (#131), lido na
+    // hora com o token do hub e não gravado.
+    MethodSpec {
+        name: "hub.workitem.check_log",
+        params: "{ owner: string; repo: string; number: number; job_id: number }",
+        result: "HubCheckLog",
+        scopes: UI_WEB,
     },
     MethodSpec {
         name: "hub.workitem.set_status",

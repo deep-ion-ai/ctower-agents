@@ -77,7 +77,7 @@ pub const METHODS: &[MethodSpec] = &[
     MethodSpec { name: "session.context", params: "{ session_id: string }", result: "ContextUsage", scopes: UI_WEB_CHANNEL },
     MethodSpec {
         name: "session.start",
-        params: "{ project_id?: number | null; owner?: string | null; repo?: string | null; gh_number: number; kind?: \"epic\" | \"issue\" | null; title?: string | null; labels?: string[] | null; prompt?: string | null; autonomous?: boolean | null; override_approval?: boolean | null; epic_run?: { base: string } | null; cols?: number | null; rows?: number | null; model?: string | null; effort?: string | null; mode?: \"native\" | \"subagents\" | null; remote_control?: boolean | null }",
+        params: "{ project_id?: number | null; owner?: string | null; repo?: string | null; gh_number: number; kind?: \"epic\" | \"issue\" | null; title?: string | null; labels?: string[] | null; prompt?: string | null; autonomous?: boolean | null; override_approval?: boolean | null; epic_run?: { base: string } | null; cols?: number | null; rows?: number | null; model?: string | null; effort?: string | null; mode?: \"native\" | \"subagents\" | null; remote_control?: boolean | null; feedback?: FeedbackSent | null }",
         result: "Session",
         scopes: UI_WEB_CHANNEL,
     },
@@ -114,6 +114,12 @@ pub const METHODS: &[MethodSpec] = &[
     MethodSpec {
         name: "tracker.issue_body",
         params: "{ project_id?: number | null; owner?: string | null; repo?: string | null; number: number }",
+        result: "unknown",
+        scopes: UI_WEB_CHANNEL,
+    },
+    MethodSpec {
+        name: "tracker.check_log",
+        params: "{ project_id?: number | null; owner?: string | null; repo?: string | null; number: number; job_id: number; max_bytes?: number | null }",
         result: "unknown",
         scopes: UI_WEB_CHANNEL,
     },
@@ -167,8 +173,14 @@ pub const METHODS: &[MethodSpec] = &[
     },
     MethodSpec {
         name: "session.resume",
-        params: "{ session_id: string; prompt?: string | null; remote_control?: boolean | null }",
+        params: "{ session_id: string; prompt?: string | null; remote_control?: boolean | null; feedback?: FeedbackSent | null }",
         result: "Session",
+        scopes: UI_WEB_CHANNEL,
+    },
+    MethodSpec {
+        name: "session.feedback",
+        params: "{ session_id: string; text: string; sent: FeedbackSent }",
+        result: "{ sent: boolean }",
         scopes: UI_WEB_CHANNEL,
     },
     MethodSpec { name: "session.continue", params: "{ session_id: string; text?: string | null }", result: "{ continued: boolean }", scopes: UI_WEB_CHANNEL },

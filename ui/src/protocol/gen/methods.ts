@@ -18,6 +18,7 @@ import type { EnvConnection } from "./EnvConnection";
 import type { EnvInfo } from "./EnvInfo";
 import type { EpicBranch } from "./EpicBranch";
 import type { Event } from "./Event";
+import type { FeedbackSent } from "./FeedbackSent";
 import type { GestorScope } from "./GestorScope";
 import type { HubSyncResult } from "./HubSyncResult";
 import type { Marked } from "./Marked";
@@ -68,6 +69,7 @@ export const METHOD_SCOPES = {
     "autonomy.align",
     "sync.now",
     "tracker.issue_body",
+    "tracker.check_log",
     "tracker.add_issue",
     "github.pr.comment",
     "tree.get",
@@ -82,6 +84,7 @@ export const METHOD_SCOPES = {
     "events.list",
     "review.mark_reviewed",
     "session.resume",
+    "session.feedback",
     "session.continue",
     "session.remote_control.enable",
     "session.get",
@@ -124,6 +127,7 @@ export const METHOD_SCOPES = {
     "session.start_gestor",
     "autonomy.align",
     "tracker.issue_body",
+    "tracker.check_log",
     "tracker.add_issue",
     "tree.get",
     "file.read",
@@ -136,6 +140,7 @@ export const METHOD_SCOPES = {
     "events.list",
     "review.mark_reviewed",
     "session.resume",
+    "session.feedback",
     "session.continue",
     "session.remote_control.enable",
     "session.get",
@@ -162,6 +167,7 @@ export const METHOD_SCOPES = {
     "session.start_gestor",
     "autonomy.align",
     "tracker.issue_body",
+    "tracker.check_log",
     "tracker.add_issue",
     "tree.get",
     "file.read",
@@ -174,6 +180,7 @@ export const METHOD_SCOPES = {
     "events.list",
     "review.mark_reviewed",
     "session.resume",
+    "session.feedback",
     "session.continue",
     "session.remote_control.enable",
     "session.get",
@@ -206,13 +213,14 @@ export interface DaemonMethods {
   "transcript.tail": { params: { session_id: string; entries?: number | null }; result: TranscriptTail };
   "session.usage": { params: { session_id: string }; result: SessionUsage | null };
   "session.context": { params: { session_id: string }; result: ContextUsage };
-  "session.start": { params: { project_id?: number | null; owner?: string | null; repo?: string | null; gh_number: number; kind?: "epic" | "issue" | null; title?: string | null; labels?: string[] | null; prompt?: string | null; autonomous?: boolean | null; override_approval?: boolean | null; epic_run?: { base: string } | null; cols?: number | null; rows?: number | null; model?: string | null; effort?: string | null; mode?: "native" | "subagents" | null; remote_control?: boolean | null }; result: Session };
+  "session.start": { params: { project_id?: number | null; owner?: string | null; repo?: string | null; gh_number: number; kind?: "epic" | "issue" | null; title?: string | null; labels?: string[] | null; prompt?: string | null; autonomous?: boolean | null; override_approval?: boolean | null; epic_run?: { base: string } | null; cols?: number | null; rows?: number | null; model?: string | null; effort?: string | null; mode?: "native" | "subagents" | null; remote_control?: boolean | null; feedback?: FeedbackSent | null }; result: Session };
   "session.start_project": { params: { project_id?: number | null; owner?: string | null; repo?: string | null; prompt: string; analysis?: boolean | null; epic_plan?: number | null; cols?: number | null; rows?: number | null; model?: string | null; effort?: string | null; mode?: "native" | "subagents" | null; remote_control?: boolean | null }; result: Session };
   "session.start_release": { params: { project_id?: number | null; owner?: string | null; repo?: string | null; prompt: string; cols?: number | null; rows?: number | null; model?: string | null; effort?: string | null; mode?: "native" | "subagents" | null; remote_control?: boolean | null }; result: Session };
   "session.start_gestor": { params: { scope: GestorScope; prompt?: string | null; cols?: number | null; rows?: number | null; model?: string | null; effort?: string | null; mode?: "native" | "subagents" | null; remote_control?: boolean | null }; result: Session };
   "autonomy.align": { params: { project_id?: number | null; owner?: string | null; repo?: string | null }; result: AutonomyReport };
   "sync.now": { params: { project_id?: number | null } | null; result: ProjectSync[] };
   "tracker.issue_body": { params: { project_id?: number | null; owner?: string | null; repo?: string | null; number: number }; result: unknown };
+  "tracker.check_log": { params: { project_id?: number | null; owner?: string | null; repo?: string | null; number: number; job_id: number; max_bytes?: number | null }; result: unknown };
   "tracker.add_issue": { params: { project_id?: number | null; owner?: string | null; repo?: string | null; key: string | number }; result: TrackerIssueAdded };
   "github.pr.comment": { params: { project_id?: number | null; owner?: string | null; repo?: string | null; pr: number; body: string }; result: PrComment };
   "tree.get": { params: { project_id: number }; result: ProjectTree };
@@ -226,7 +234,8 @@ export interface DaemonMethods {
   "review.get": { params: { work_item_id: number }; result: Review };
   "events.list": { params: { work_item_id: number; before?: number | null; limit?: number | null }; result: Event[] };
   "review.mark_reviewed": { params: { work_item_id: number; pr?: number | null; decision_ids?: number[] | null }; result: Marked };
-  "session.resume": { params: { session_id: string; prompt?: string | null; remote_control?: boolean | null }; result: Session };
+  "session.resume": { params: { session_id: string; prompt?: string | null; remote_control?: boolean | null; feedback?: FeedbackSent | null }; result: Session };
+  "session.feedback": { params: { session_id: string; text: string; sent: FeedbackSent }; result: { sent: boolean } };
   "session.continue": { params: { session_id: string; text?: string | null }; result: { continued: boolean } };
   "session.remote_control.enable": { params: { session_id: string }; result: RemoteControlEnable };
   "session.get": { params: { session_id: string }; result: Session & { work_item_concluded: boolean } };
