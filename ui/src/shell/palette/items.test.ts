@@ -246,6 +246,7 @@ test("ambientes (#23): o detalhe de cada um e, só buscando, cada seção; na we
   const env = items.filter((i) => i.id.startsWith("env:"));
   expect(env.map((i) => [i.label, i.browse ?? true])).toEqual([
     ["Ambiente: WSL", true],
+    ["Ambiente: Recursos — WSL", false],
     ["Ambiente: Hub — WSL", false],
     ["Ambiente: Projetos atribuídos — WSL", false],
     ["Ambiente: Atualização — WSL", false],
@@ -253,13 +254,20 @@ test("ambientes (#23): o detalhe de cada um e, só buscando, cada seção; na we
     ["Ambiente: Limpeza — WSL", false],
   ]);
   expect(env[0]).toMatchObject({ detail: "conectado", action: { type: "tab", tab: { screen: { name: "env", env: "wsl" } } } });
-  expect(env[3].action).toEqual({
+  expect(env[4].action).toEqual({
     type: "tab",
     tab: { screen: { name: "env", env: "wsl", section: "update" }, title: "WSL · Atualização" },
   });
+  // Recursos (#381): achada por disco, memória e cpu.
+  expect(env[1].keywords).toMatch(/disco.*memória.*cpu/);
 
   const web = paletteItems(src({ envs, status, web: true })).filter((i) => i.id.startsWith("env:"));
-  expect(web.map((i) => i.label)).toEqual(["Ambiente: WSL", "Ambiente: Hub — WSL", "Ambiente: Projetos atribuídos — WSL"]);
+  expect(web.map((i) => i.label)).toEqual([
+    "Ambiente: WSL",
+    "Ambiente: Recursos — WSL",
+    "Ambiente: Hub — WSL",
+    "Ambiente: Projetos atribuídos — WSL",
+  ]);
 });
 
 test("atalhos (#27): o comando abre a folha, no desktop e na web", () => {
