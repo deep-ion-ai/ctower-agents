@@ -92,8 +92,8 @@ pub use env_keys::{EnvAssignmentRev, EnvPubkey, EnvSecretsInput};
 pub use epic_run::{
     EpicApproval, EpicDecision, EpicNode, EpicNodePatch, EpicPlan, EpicPlanDraft, EpicPlanEdge,
     EpicPlanNode, EpicPlanNodeInput, EpicPlanSessionInput, EpicPlanSessionNode, EpicProposal,
-    EpicRun, EpicRunEvent, EpicSessionInfo, NewEpicRun, DECISION_BY_ENGINE, DECISION_RESOLVED,
-    EPIC_PLAN_MAX_NODES, EPIC_PLAN_MAX_PROPOSALS,
+    EpicRun, EpicRunEvent, EpicRunLog, EpicRunLogLevel, EpicSessionInfo, NewEpicRun,
+    DECISION_BY_ENGINE, DECISION_RESOLVED, EPIC_PLAN_MAX_NODES, EPIC_PLAN_MAX_PROPOSALS,
 };
 pub use health::{
     HealthCounts, HealthFilter, HealthKind, HealthSignal, HealthThresholds, HubHealth, Severity,
@@ -1111,6 +1111,22 @@ CREATE TABLE project_delivery (
     r#"
 ALTER TABLE env ADD COLUMN resources TEXT;
 ALTER TABLE env ADD COLUMN resources_reported_at INTEGER;
+"#,
+    // 52: log do motor de execução de épico (#395): avisos e erros do ciclo
+    // de cada execução, uma linha por mensagem seguida (a repetição só soma
+    // `count` e move `last_at`). `resolved_at` nulo = ainda ativo.
+    r#"
+CREATE TABLE epic_run_log (
+  id          INTEGER PRIMARY KEY,
+  run_id      INTEGER NOT NULL REFERENCES epic_run(id) ON DELETE CASCADE,
+  level       TEXT NOT NULL,
+  message     TEXT NOT NULL,
+  first_at    INTEGER NOT NULL,
+  last_at     INTEGER NOT NULL,
+  count       INTEGER NOT NULL DEFAULT 1,
+  resolved_at INTEGER
+);
+CREATE INDEX epic_run_log_run ON epic_run_log (run_id, id);
 "#,
 ];
 
@@ -5770,7 +5786,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, HUB_MIGRATIONS.len() as i64);
-        assert_eq!(v, 51);
+        assert_eq!(v, 52);
         let k = hub.env_pubkey("env-nb").unwrap().unwrap();
         assert_eq!(k.pubkey, "age1chave");
         assert_eq!(k.delivered.as_deref(), Some("age1chave"));

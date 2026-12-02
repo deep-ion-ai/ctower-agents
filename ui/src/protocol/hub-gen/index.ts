@@ -69,6 +69,8 @@ export type { EpicPlanState } from "./EpicPlanState";
 export type { EpicProposal } from "./EpicProposal";
 export type { EpicRun } from "./EpicRun";
 export type { EpicRunEvent } from "./EpicRunEvent";
+export type { EpicRunLog } from "./EpicRunLog";
+export type { EpicRunLogLevel } from "./EpicRunLogLevel";
 export type { EpicRunStatus } from "./EpicRunStatus";
 export type { EpicRunView } from "./EpicRunView";
 export type { ForgeConfig } from "./ForgeConfig";

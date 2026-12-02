@@ -4,6 +4,7 @@ import type { EpicNode } from "./EpicNode";
 import type { EpicPlan } from "./EpicPlan";
 import type { EpicRun } from "./EpicRun";
 import type { EpicRunEvent } from "./EpicRunEvent";
+import type { EpicRunLog } from "./EpicRunLog";
 import type { PrRow } from "./PrRow";
 
 /**
@@ -38,4 +39,13 @@ last_tick_at: number | null,
  * O PR do épico (`wip` → base), do espelho: o aberto ou, sem ele, o
  * mais recente (#341). `None` = ainda não aberto.
  */
-epic_pr: PrRow | null, };
+epic_pr: PrRow | null, 
+/**
+ * Log do motor (#395): os avisos e erros do ciclo desta execução, da
+ * linha mais nova à mais antiga (até 50).
+ */
+log: Array<EpicRunLog>, 
+/**
+ * O erro ativo do ciclo: o motor não avança. `None` = o ciclo passa.
+ */
+cycle_error: EpicRunLog | null, };
