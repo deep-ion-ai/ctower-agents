@@ -696,6 +696,43 @@ fn merge_encerra_a_sessao_e_remove_o_worktree_uma_vez() {
     assert_eq!(starts(&o), vec![12]);
 }
 
+/// #395: a sub-issue mesclada na `wip` fora do motor (nó `pendente` ou
+/// `pronta`, nunca iniciado) vira `mesclada` com o PR, sem sessão a
+/// encerrar, e libera quem ela bloqueia no mesmo ciclo.
+#[test]
+fn mesclada_fora_do_motor_vira_mesclada_de_pendente_ou_pronta() {
+    for from in [EpicNodeState::Pendente, EpicNodeState::Pronta] {
+        let mut s = snap(
+            EpicRunStatus::Executando,
+            vec![pnode(11, &[]), pnode(12, &[])],
+            vec![edge(12, 11)],
+        );
+        set(&mut s, 11, |x| x.state = from);
+        s.items.get_mut(&11).unwrap().merged = Some(13);
+        let o = decide(&s);
+        assert!(o.actions.iter().any(|a| matches!(
+            a,
+            Action::Node {
+                number: 11,
+                to: EpicNodeState::Mesclada,
+                pr: Some(13),
+                ..
+            }
+        )));
+        assert!(!starts(&o).contains(&11), "{from}");
+        assert!(!o
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::End { number: 11, .. })));
+        assert!(
+            node_moves(&o).contains(&(12, EpicNodeState::Pronta)),
+            "{from}"
+        );
+        // A transição que o motor pede é aceita.
+        assert!(from.can_transition(EpicNodeState::Mesclada));
+    }
+}
+
 #[test]
 fn merge_pede_rebase_aos_nos_em_pr() {
     let mut s = snap(

@@ -6,7 +6,7 @@
 // integração (checklist e o PR do épico com os Closes). Lê
 // `hub.epic_run.list|status` e relê no push `hub.epic_run.changed`.
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { EpicDecision, EpicNode, EpicPlan, EpicRun, EpicRunView } from "../protocol/hub-gen";
+import type { EpicDecision, EpicNode, EpicPlan, EpicRun, EpicRunLog, EpicRunView } from "../protocol/hub-gen";
 import { useNav } from "../state/nav";
 import { useTower } from "../state/tower";
 import { changeUrl } from "../util/item";
@@ -268,6 +268,7 @@ function RunHead({ view, children }: { view: EpicRunView; children?: React.React
         </div>
         <div className="actions">{children}</div>
       </div>
+      {view.cycle_error && isActive(run.status) && <StuckBanner error={view.cycle_error} />}
       {env.known && !env.online && isActive(run.status) && (
         <p className="banner" aria-label="Ambiente fora do ar">
           O ambiente {env.name} está fora do ar. O motor não inicia nem retoma sessões até o canal reabrir; quando
@@ -300,6 +301,7 @@ function RunDetail({ view, now, act, busy }: { view: EpicRunView; now: number; a
         </p>
         <Decisions run={run} pending={pending} act={act} busy={busy} />
         <Events view={view} />
+        <EngineLog log={view.log ?? []} />
       </div>
     );
   }
@@ -754,6 +756,7 @@ function Execution({ view, now, act, busy }: { view: EpicRunView; now: number; a
             ))}
           </div>
           <Events view={view} />
+          <EngineLog log={view.log ?? []} />
         </div>
         <aside className="er-side">
           <Decisions run={run} pending={pending} act={act} busy={busy} />
@@ -869,6 +872,55 @@ function Events({ view }: { view: EpicRunView }) {
   );
 }
 
+/**
+ * Faixa do motor travado (#395): o ciclo desta execução falha a cada rodada.
+ * Some quando o ciclo volta a passar.
+ */
+function StuckBanner({ error }: { error: EpicRunLog }) {
+  const times = error.count > 1 ? ` (${error.count} vezes, a última às ${clock(error.last_at)})` : "";
+  return (
+    <div className="er-stuck" role="alert" aria-label="Motor travado">
+      <p>
+        <span className="strong">O motor não consegue avançar:</span> {error.message}
+      </p>
+      <p className="small">
+        {`O ciclo falha desde ${clock(error.first_at)}${times}. `}
+        Pausar, retomar ou disparar de novo não resolve: corrija a causa (veja o "Log do motor" abaixo). As outras
+        execuções seguem; esta volta sozinha quando o ciclo passar.
+      </p>
+    </div>
+  );
+}
+
+const LOG_LEVEL_TEXT: Record<EpicRunLog["level"], string> = { aviso: "Aviso", erro: "Erro" };
+
+/** Log do motor (#395): avisos e erros do ciclo desta execução, com as repetições. */
+function EngineLog({ log }: { log: EpicRunLog[] }) {
+  if (log.length === 0) return null;
+  return (
+    <section className="er-box" aria-label="Log do motor">
+      <h4>Log do motor</h4>
+      <ol className="er-events er-log">
+        {log.slice(0, 20).map((l) => (
+          <li key={l.id} data-active={l.resolved_at === null}>
+            <span className="mono muted">{clock(l.last_at)}</span>
+            <span className="badge" data-tone={l.level === "erro" ? "error" : "attention"}>
+              {LOG_LEVEL_TEXT[l.level]}
+            </span>
+            <span>
+              {l.message}
+              <span className="muted small">
+                {l.count > 1 && ` · ${l.count} vezes desde ${clock(l.first_at)}`}
+                {l.resolved_at !== null ? ` · resolvido às ${clock(l.resolved_at)}` : " · ativo"}
+              </span>
+            </span>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
 // --- Integração -----------------------------------------------------------
 
 /** O que é a sessão de integração (#302), no botão que a abre. */
@@ -951,6 +1003,7 @@ function Integration({ view, act, busy }: { view: EpicRunView; act: Act; busy: b
             )}
           </section>
           <Events view={view} />
+          <EngineLog log={view.log ?? []} />
         </div>
         <aside className="er-side">
           <section className="er-box" aria-label="Sub-issues">

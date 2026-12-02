@@ -120,33 +120,100 @@ struct RunCtx {
     epic_title: String,
 }
 
-/// Um ciclo de todas as execuções ativas.
+/// Um ciclo de todas as execuções ativas. O erro de uma execução não para
+/// as outras (#395): fica no log do motor da execução, com um evento
+/// `cycle_failed` quando a mensagem muda e um `cycle_recovered` quando o
+/// ciclo volta a passar.
 pub async fn tick(hub: &SharedHub, port: &dyn EnvPort, now: i64) -> Result<TickResult, String> {
     let runs = hub.lock().active_epic_runs().map_err(ledger_err)?;
     let mut out = TickResult::default();
     let mut protocols: BTreeMap<String, Option<(u32, u32)>> = BTreeMap::new();
     for run in runs {
-        let Some(ctx) = run_ctx(&hub.lock(), run).map_err(ledger_err)? else {
-            continue;
-        };
-        let env = ctx.run.env_id.clone();
-        let protocol = if port.online(&env) {
-            match protocols.get(&env) {
-                Some(p) => *p,
-                None => {
-                    let p = env_protocol(port, &env).await;
-                    protocols.insert(env.clone(), p);
-                    p
-                }
-            }
-        } else {
-            None
-        };
-        let r = tick_run(hub, port, &ctx, protocol, now).await?;
-        out.changed += r.changed;
-        out.decisions += r.decisions;
+        let r = run_cycle(hub, port, run.clone(), &mut protocols, now).await;
+        if let Err(e) = cycle_outcome(&hub.lock(), &run, r, now, &mut out) {
+            tracing::warn!(
+                "execução de épico {}/{}#{}: log do motor falhou: {e}",
+                run.owner,
+                run.repo,
+                run.epic
+            );
+        }
     }
     Ok(out)
+}
+
+/// O ciclo de uma execução, com o protocolo do ambiente (lido uma vez por
+/// ciclo e ambiente).
+async fn run_cycle(
+    hub: &SharedHub,
+    port: &dyn EnvPort,
+    run: EpicRun,
+    protocols: &mut BTreeMap<String, Option<(u32, u32)>>,
+    now: i64,
+) -> Result<TickResult, String> {
+    let Some(ctx) = run_ctx(&hub.lock(), run).map_err(ledger_err)? else {
+        return Ok(TickResult::default());
+    };
+    let env = ctx.run.env_id.clone();
+    let protocol = if port.online(&env) {
+        match protocols.get(&env) {
+            Some(p) => *p,
+            None => {
+                let p = env_protocol(port, &env).await;
+                protocols.insert(env.clone(), p);
+                p
+            }
+        }
+    } else {
+        None
+    };
+    tick_run(hub, port, &ctx, protocol, now).await
+}
+
+/// Soma o resultado do ciclo da execução e grava o log do motor: o erro
+/// (sem repetir o evento enquanto a mensagem for a mesma) ou a volta.
+fn cycle_outcome(
+    h: &Hub,
+    run: &EpicRun,
+    r: Result<TickResult, String>,
+    now: i64,
+    out: &mut TickResult,
+) -> ct_ledger::Result<()> {
+    match r {
+        Ok(r) => {
+            out.changed += r.changed;
+            out.decisions += r.decisions;
+            if h.resolve_epic_run_log(run.id, now)? {
+                h.add_epic_run_event(&ev(
+                    run,
+                    now,
+                    "cycle_recovered",
+                    None,
+                    "o ciclo do motor voltou a passar".into(),
+                ))?;
+                out.changed += 1;
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                "execução de épico {}/{}#{}: ciclo falhou: {e}",
+                run.owner,
+                run.repo,
+                run.epic
+            );
+            if h.note_epic_run_log(run.id, ct_hub_store::EpicRunLogLevel::Erro, &e, now)? {
+                h.add_epic_run_event(&ev(
+                    run,
+                    now,
+                    "cycle_failed",
+                    None,
+                    format!("o motor não consegue avançar: {e}"),
+                ))?;
+                out.changed += 1;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_ctx(h: &Hub, run: EpicRun) -> ct_ledger::Result<Option<RunCtx>> {
@@ -2376,6 +2443,136 @@ mod tests {
         assert!(ev.iter().any(|e| e.kind == "decided"
             && e.number == Some(11)
             && e.message.contains("mesclada")));
+    }
+
+    /// O espelho com o PR `pr` da sub-issue `n` mesclado na `wip/10-x`.
+    fn merged_in_wip(h: &Hub, pid: i64, n: i64, pr: i64) {
+        h.conn()
+            .execute(
+                "INSERT INTO work_item (project_id, gh_number, kind, status, created_at)
+                 VALUES (?1, ?2, 'issue', 'em_execucao', 1)",
+                rusqlite::params![pid, n],
+            )
+            .unwrap();
+        let wi = h.find_work_item("acme", "acme-web", n).unwrap().unwrap().id;
+        h.apply_github(
+            &GithubSnapshot {
+                project_id: pid,
+                issues: vec![issue(10, None), issue(11, Some(10)), issue(12, Some(10))],
+                prs: vec![ct_ledger::PrRow {
+                    number: pr,
+                    work_item_id: wi,
+                    head: format!("feat/{n}"),
+                    base: "wip/10-x".into(),
+                    state: PrState::Merged,
+                    url: String::new(),
+                    updated_at: 1,
+                    head_sha: None,
+                }],
+                ..Default::default()
+            },
+            "env-a",
+        )
+        .unwrap();
+    }
+
+    /// #395: sub-issue com o nó `pendente` e PR já mesclado na `wip` fora
+    /// do motor (sessão manual): o nó vira `mesclada` e a execução segue,
+    /// sem erro de ciclo.
+    #[tokio::test]
+    async fn sub_issue_mesclada_fora_do_motor_vira_mesclada() {
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let pid = setup(&hub.lock());
+        let run = approved(&hub.lock(), pid);
+        merged_in_wip(&hub.lock(), pid, 11, 13);
+        let port = FakePort::default();
+        tick(&hub, &port, T + 1).await.unwrap();
+        let h = hub.lock();
+        let n = h.epic_node(run.id, 11).unwrap().unwrap();
+        assert_eq!((n.state, n.pr), (EpicNodeState::Mesclada, Some(13)));
+        // A 12 (bloqueada pela 11) já começa no mesmo ciclo.
+        assert_eq!(
+            h.epic_node(run.id, 12).unwrap().unwrap().state,
+            EpicNodeState::EmExecucao
+        );
+        assert!(h.epic_run_cycle_error(run.id).unwrap().is_none());
+        assert!(!kinds(&h, run.id).contains(&"cycle_failed".to_string()));
+    }
+
+    /// #395: com o PR mesclado antes da aprovação, o nó já nasce `mesclada`.
+    #[tokio::test]
+    async fn sub_issue_mesclada_antes_da_aprovacao_nasce_mesclada() {
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let pid = setup(&hub.lock());
+        merged_in_wip(&hub.lock(), pid, 11, 13);
+        let run = approved(&hub.lock(), pid);
+        let n = hub.lock().epic_node(run.id, 11).unwrap().unwrap();
+        assert_eq!((n.state, n.pr), (EpicNodeState::Mesclada, Some(13)));
+        tick(&hub, &FakePort::default(), T + 1).await.unwrap();
+        assert!(hub.lock().epic_run_cycle_error(run.id).unwrap().is_none());
+    }
+
+    /// #395: o ciclo que falha numa execução não para a outra; o erro vai
+    /// para o log do motor com um evento só enquanto repete, e sai quando o
+    /// ciclo volta a passar.
+    #[tokio::test]
+    async fn erro_de_uma_execucao_nao_para_as_outras() {
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let pid = setup(&hub.lock());
+        let a = approved(&hub.lock(), pid);
+        let b = {
+            let h = hub.lock();
+            h.conn()
+                .execute(
+                    "INSERT INTO work_item (project_id, gh_number, kind, status, branch, created_at)
+                     VALUES (?1, 20, 'epic', 'em_execucao', 'wip/20-y', 1)",
+                    rusqlite::params![pid],
+                )
+                .unwrap();
+            h.create_epic_run(
+                &NewEpicRun {
+                    epic: 20,
+                    ..new_run(pid)
+                },
+                T,
+            )
+            .unwrap()
+        };
+        assert!(a.id < b.id, "a com erro vem antes na lista");
+        let set_state = |s: &str| {
+            hub.lock()
+                .conn()
+                .execute(
+                    "UPDATE epic_node SET state = ?2 WHERE run_id = ?1 AND number = 11",
+                    rusqlite::params![a.id, s],
+                )
+                .unwrap();
+        };
+        set_state("quebrado");
+        let port = FakePort::default();
+        tick(&hub, &port, T + 1).await.unwrap();
+        tick(&hub, &port, T + 60_000).await.unwrap();
+        {
+            let h = hub.lock();
+            // A outra execução foi processada: a sessão de plano começou.
+            assert_eq!(kinds(&h, b.id), vec!["plan_started"]);
+            let failed: Vec<_> = kinds(&h, a.id)
+                .into_iter()
+                .filter(|k| k == "cycle_failed")
+                .collect();
+            assert_eq!(failed.len(), 1);
+            let e = h.epic_run_cycle_error(a.id).unwrap().unwrap();
+            assert_eq!((e.count, e.first_at, e.last_at), (2, T + 1, T + 60_000));
+            assert!(h.epic_run_cycle_error(b.id).unwrap().is_none());
+        }
+        set_state("pendente");
+        tick(&hub, &port, T + 120_000).await.unwrap();
+        let h = hub.lock();
+        assert!(h.epic_run_cycle_error(a.id).unwrap().is_none());
+        assert_eq!(
+            kinds(&h, a.id).last().map(String::as_str),
+            Some("cycle_recovered")
+        );
     }
 
     /// #341: a sessão de plano interrompida (ambiente reiniciado) é retomada,

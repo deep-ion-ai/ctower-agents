@@ -136,7 +136,10 @@ use tokio::sync::broadcast;
 /// 1.32 (#379): `hub.resources.get` (recursos da máquina do hub, também na
 /// web) e `HubEnv.resources` (último retrato dos recursos que o ambiente
 /// enviou, com `reported_at`) em `hub.envs.list` e `hub.dashboard.get`.
-pub const PROTOCOL_VERSION: &str = "1.32";
+/// 1.33 (#395): `log` e `cycle_error` (log do motor e erro ativo do ciclo)
+/// no `hub.epic_run.status`, os eventos `cycle_failed` e `cycle_recovered` e
+/// a parada `motor_travado` no `hub.control_room.projects`.
+pub const PROTOCOL_VERSION: &str = "1.33";
 
 /// Push `hub.control_room.changed` (#354): os PRs/MRs abertos, os checks
 /// ou uma execução de épico mudaram; a UI relê `hub.control_room.projects`.

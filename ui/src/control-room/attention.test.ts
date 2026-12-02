@@ -456,6 +456,49 @@ describe("hub: check vermelho e bloqueada pelo piloto (#360)", () => {
     expect(run(room({ pilotSessions: [{ owner: "acme", repo: "acme-web", gh_number: 99 }] }))).toHaveLength(1);
   });
 
+  test("execução de épico com o motor travado (#395) aparece e abre a execução", () => {
+    const epicRun = (stop: ControlRoomProject["epic_runs"][number]["stop"]) => ({
+      run_id: 7,
+      epic: 10,
+      epic_ref: "#10",
+      title: "Login novo",
+      status: "executando" as const,
+      env_id: "env-a",
+      env_online: true,
+      plan_version: 1,
+      done: 0,
+      total: 2,
+      current: [],
+      next: null,
+      pending_decisions: 0,
+      stop,
+      updated_at: NOW - 30 * MIN,
+    });
+    const stuck = epicRun({
+      kind: "motor_travado",
+      reason: "transição inválida do nó #12: pendente -> mesclada",
+      number: null,
+      until: null,
+      since: NOW - 3 * MIN,
+    });
+    const items = run(room({ projects: [{ ...proj([]), epic_runs: [stuck] }] }));
+    expect(items).toEqual([
+      expect.objectContaining({
+        kind: "epic_stuck",
+        label: "Épico travado",
+        project: "acme-web",
+        item: "#10 Login novo",
+        detail: "O motor não consegue avançar: transição inválida do nó #12: pendente -> mesclada",
+        since: NOW - 3 * MIN,
+        actionLabel: "Abrir a execução",
+        action: { to: "epic_run", run: 7, epic: 10 },
+      }),
+    ]);
+    // Parada por outro motivo (ou andando) não entra.
+    const paused = epicRun({ kind: "pausado", reason: null, number: null, until: null, since: NOW });
+    expect(run(room({ projects: [{ ...proj([]), epic_runs: [paused, epicRun(null)] }] }))).toEqual([]);
+  });
+
   const blockedRoom = (reason: string | null = "CI falhou 3 vezes") =>
     room({
       projects: [proj([])],

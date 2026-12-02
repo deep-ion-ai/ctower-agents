@@ -7,8 +7,8 @@ use crate::HubState;
 use ct_core::{EpicNodeState, EpicRunStatus, PrState};
 use ct_http::rpc::{i64_param, invalid, str_param, RpcResult};
 use ct_hub_store::{
-    EpicApproval, EpicDecision, EpicNode, EpicNodePatch, EpicPlan, EpicRun, EpicRunEvent, Hub,
-    NewEpicRun,
+    EpicApproval, EpicDecision, EpicNode, EpicNodePatch, EpicPlan, EpicRun, EpicRunEvent,
+    EpicRunLog, Hub, NewEpicRun,
 };
 use ct_ledger::LedgerError;
 use serde::Serialize;
@@ -37,6 +37,13 @@ pub struct EpicRunView {
     /// mais recente (#341). `None` = ainda não aberto.
     #[serde(default)]
     pub epic_pr: Option<ct_ledger::PrRow>,
+    /// Log do motor (#395): os avisos e erros do ciclo desta execução, da
+    /// linha mais nova à mais antiga (até 50).
+    #[serde(default)]
+    pub log: Vec<EpicRunLog>,
+    /// O erro ativo do ciclo: o motor não avança. `None` = o ciclo passa.
+    #[serde(default)]
+    pub cycle_error: Option<EpicRunLog>,
 }
 
 fn ledger(e: LedgerError) -> (i64, String) {
@@ -109,6 +116,8 @@ pub fn view(h: &Hub, run: EpicRun, last_tick_at: Option<i64>) -> ct_ledger::Resu
         nodes: h.epic_nodes(run.id)?,
         decisions: h.epic_decisions(run.id, false)?,
         events: h.epic_run_events_tail(run.id, 100)?,
+        log: h.epic_run_log(run.id, 50)?,
+        cycle_error: h.epic_run_cycle_error(run.id)?,
         plan,
         approved,
         titles,

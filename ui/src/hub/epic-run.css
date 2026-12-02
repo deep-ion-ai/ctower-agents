@@ -337,6 +337,28 @@
   flex: 0 0 44px;
 }
 
+.er-stuck {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--attention-border);
+  border-radius: 8px;
+  background: var(--attention-bg);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.er-stuck p {
+  margin: 0;
+  line-height: 1.5;
+}
+.er-log li {
+  align-items: baseline;
+}
+.er-log li[data-active="false"] {
+  opacity: 0.7;
+}
+
 .er-checklist {
   margin: 0;
   padding: 0;

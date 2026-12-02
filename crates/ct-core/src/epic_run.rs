@@ -62,33 +62,28 @@ impl EpicNodeState {
         matches!(self, EmExecucao | EmPr | Assumida | Estacionada)
     }
 
-    /// Transição permitida de `self` para `to`. `mesclada` é final; um nó
-    /// `assumida` ou `estacionada` volta ao estado anterior (guardado no
-    /// nó); `bloqueada` volta para onde a resposta da decisão mandar.
+    /// Transição permitida de `self` para `to`. `mesclada` é final e vale de
+    /// qualquer outro estado: o PR mesclado na `wip` é fato, mesmo de um nó
+    /// que o motor nunca iniciou (sub-issue resolvida numa sessão manual,
+    /// #395). Um nó `assumida` ou `estacionada` volta ao estado anterior
+    /// (guardado no nó); `bloqueada` volta para onde a resposta da decisão
+    /// mandar.
     pub fn can_transition(self, to: EpicNodeState) -> bool {
         use EpicNodeState::*;
         if self == to || self == Mesclada {
             return false;
         }
+        if to == Mesclada {
+            return true;
+        }
         match self {
             Pendente => matches!(to, Pronta | Bloqueada),
             Pronta => matches!(to, Pendente | EmExecucao | Bloqueada),
-            EmExecucao => matches!(
-                to,
-                Pronta | EmPr | Mesclada | Assumida | Estacionada | Bloqueada
-            ),
-            EmPr => matches!(
-                to,
-                EmExecucao | Mesclada | Assumida | Estacionada | Bloqueada
-            ),
-            // O PR mesclado na `wip` é fato: marca o nó de qualquer estado
-            // com sessão ou bloqueado.
-            Estacionada => matches!(to, EmExecucao | EmPr | Assumida | Bloqueada | Mesclada),
-            Assumida => matches!(to, Pronta | EmExecucao | EmPr | Mesclada | Bloqueada),
-            Bloqueada => matches!(
-                to,
-                Pendente | Pronta | EmExecucao | EmPr | Assumida | Mesclada
-            ),
+            EmExecucao => matches!(to, Pronta | EmPr | Assumida | Estacionada | Bloqueada),
+            EmPr => matches!(to, EmExecucao | Assumida | Estacionada | Bloqueada),
+            Estacionada => matches!(to, EmExecucao | EmPr | Assumida | Bloqueada),
+            Assumida => matches!(to, Pronta | EmExecucao | EmPr | Bloqueada),
+            Bloqueada => matches!(to, Pendente | Pronta | EmExecucao | EmPr | Assumida),
             Mesclada => false,
         }
     }
@@ -226,10 +221,12 @@ mod tests {
         for s in EpicNodeState::ALL {
             assert!(!Mesclada.can_transition(*s));
         }
-        for s in [EmExecucao, EmPr, Assumida, Estacionada, Bloqueada] {
-            assert!(s.can_transition(Mesclada), "{s} -> mesclada");
+        // O merge na `wip` é fato, de qualquer estado (#395).
+        for s in EpicNodeState::ALL {
+            if *s != Mesclada {
+                assert!(s.can_transition(Mesclada), "{s} -> mesclada");
+            }
         }
-        assert!(!Pendente.can_transition(Mesclada) && !Pronta.can_transition(Mesclada));
         assert!(EmPr.is_live() && !Pronta.is_live() && !Mesclada.is_live());
     }
 
