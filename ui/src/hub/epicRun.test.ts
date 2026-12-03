@@ -1,5 +1,5 @@
-import type { EpicNode, EpicPlan } from "../protocol/hub-gen";
-import { areaOverlaps, closesLines, overlapPairs, overlaps, readyWait, runTone, waves } from "./epicRun";
+import type { EpicNode, EpicPlan, HubEnv } from "../protocol/hub-gen";
+import { areaOverlaps, closesLines, overlapPairs, overlaps, readyWait, runnableEnvs, runTone, waves } from "./epicRun";
 
 function plan(nodes: [number, string[]][], edges: [number, number][]): EpicPlan {
   return {
@@ -120,4 +120,21 @@ test("pronta que espera: áreas em comum com uma viva, ou o paralelismo cheio", 
   expect(readyWait(p, [bloqueada(null), n(2, "pronta")], 2, 2)).toBeNull();
   // A mesclada não segura ninguém.
   expect(readyWait(p, [n(1, "mesclada"), n(2, "pronta")], 2, 2)).toBeNull();
+});
+
+test("ambientes do disparo: atribuído, online e com o protocolo do plano", () => {
+  const env = (env_id: string, online: boolean, protocol: string | null) =>
+    ({ env_id, name: env_id, online, protocol }) as HubEnv;
+  const envs = [
+    env("ok", true, "2.40"),
+    env("offline", false, "2.40"),
+    env("velho", true, "2.3"),
+    env("mudo", true, null),
+    env("sem-projeto", true, "2.25"),
+    env("limite", true, "2.25"),
+    env("major-novo", true, "3.0"),
+  ];
+  const assigned = ["ok", "offline", "velho", "mudo", "limite", "major-novo"].map((env_id) => ({ env_id }));
+  expect(runnableEnvs(envs, assigned).map((e) => e.env_id)).toEqual(["ok", "limite", "major-novo"]);
+  expect(runnableEnvs(envs, [])).toEqual([]);
 });

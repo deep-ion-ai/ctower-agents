@@ -73,6 +73,12 @@ pub const RESUME_MARGIN_MS: i64 = 5 * 60_000;
 /// Sessão rodando parada num pedido ao humano (permissão, pergunta) por
 /// este tempo vira pedido de decisão (#341).
 pub const WAITING_HUMAN_MS: i64 = 5 * 60_000;
+/// Sessão de plano (ou de integração sem PR) ociosa por este tempo, sem
+/// gravar o plano (abrir o PR), vira pedido de decisão (#400).
+pub const IDLE_NO_SAVE_MS: i64 = 15 * 60_000;
+/// Teto de duração da sessão de plano (#400): passou disso, vira pedido de
+/// decisão, mesmo que a sessão pareça trabalhar.
+pub const PLAN_SESSION_MAX_MS: i64 = 60 * 60_000;
 /// Retomadas automáticas de sessão interrompida por nó, por hora (#341):
 /// além disso, a sessão que cai de novo vira pedido de decisão.
 pub const REVIVE_MAX_PER_HOUR: usize = 3;
@@ -130,6 +136,65 @@ pub struct SessionSnap {
     pub waiting: Option<(i64, String)>,
     /// A última vez que a sessão passou a `running` (#341).
     pub running_at: Option<i64>,
+    /// Quando a sessão começou (#400); `None` = desconhecido.
+    pub started_at: Option<i64>,
+}
+
+/// A sessão de plano ou de integração da execução parada sem avisar (#400):
+/// o texto do pedido `sem_progresso` (da execução, sem sub-issue), ou `None`
+/// se a sessão segue bem.
+///
+/// - parada num pedido ao humano (permissão, pergunta) por
+///   [`WAITING_HUMAN_MS`] sem entrada humana depois;
+/// - ociosa por [`IDLE_NO_SAVE_MS`] (só com `check_idle`: a integração com o
+///   PR aberto fica ociosa à espera do CI e do merge);
+/// - mais de `max_ms` de duração (`None` = sem teto).
+///
+/// `floor` = quando o desenvolvedor respondeu o último pedido deste tipo
+/// (assumir): os prazos contam daí, para o pedido não voltar na hora.
+pub fn run_session_stall(
+    now: i64,
+    x: &SessionSnap,
+    label: &str,
+    floor: i64,
+    check_idle: bool,
+    max_ms: Option<i64>,
+) -> Option<String> {
+    if let Some((at, message)) = &x.waiting {
+        let answered = x.human_input_at.is_some_and(|h| h >= *at);
+        if !answered && now - (*at).max(floor) >= WAITING_HUMAN_MS {
+            let what = if message.is_empty() {
+                "pediu uma resposta".to_string()
+            } else {
+                format!("pediu uma resposta (\"{message}\")")
+            };
+            return Some(format!(
+                "{label}: a sessão {what} e está parada esperando você. Assuma para responder \
+                 no terminal ou reinicie a sessão; para desistir, cancele a execução."
+            ));
+        }
+    }
+    if check_idle && x.state == SessionState::Idle {
+        if let Some(since) = x.idle_since {
+            if now - since.max(floor) >= IDLE_NO_SAVE_MS {
+                return Some(format!(
+                    "{label}: a sessão está ociosa há mais de {} min e não terminou o trabalho. \
+                     Assuma para ver o que houve, reinicie a sessão ou cancele a execução.",
+                    IDLE_NO_SAVE_MS / 60_000
+                ));
+            }
+        }
+    }
+    if let (Some(max), Some(start)) = (max_ms, x.started_at) {
+        if now - start.max(floor) >= max {
+            return Some(format!(
+                "{label}: a sessão passou de {} min sem terminar. Assuma para ver o que houve, \
+                 reinicie a sessão ou cancele a execução.",
+                max / 60_000
+            ));
+        }
+    }
+    None
 }
 
 /// O que o hub sabe de uma sub-issue do plano.
@@ -190,6 +255,10 @@ pub struct Snapshot {
     pub integration: IntegrationSnap,
     /// Retomadas automáticas de cada nó na última hora (#341).
     pub revivals: BTreeMap<i64, usize>,
+    /// Quando o desenvolvedor respondeu o último `sem_progresso` da execução
+    /// (sem sub-issue; #400): os prazos da sessão de plano e da de
+    /// integração contam daí. 0 = nunca.
+    pub stall_floor: i64,
 }
 
 /// Uma ação do ciclo. `message` vai para os eventos da execução.
@@ -790,6 +859,30 @@ fn integration_step(s: &Snapshot, status: EpicRunStatus, exhausted: bool, out: &
             format!("{epic}: o PR #{pr} do épico foi mesclado; execução concluída"),
         ));
         return;
+    }
+    // Sessão de integração parada sem avisar (#400): o mesmo pedido das
+    // sub-issues, da execução inteira.
+    if let Some(x) = i.session.as_ref().filter(|x| {
+        x.state.is_live()
+            && !s
+                .pending
+                .contains(&(None, EpicDecisionOrigin::SemProgresso))
+    }) {
+        if let Some(text) = run_session_stall(
+            now,
+            x,
+            &format!("{epic} (sessão de integração)"),
+            s.stall_floor,
+            i.open.is_none(),
+            None,
+        ) {
+            out.actions.push(Action::Ask {
+                number: None,
+                origin: EpicDecisionOrigin::SemProgresso,
+                block: false,
+                text,
+            });
+        }
     }
     if let Some(c) = &i.open {
         if status == EpicRunStatus::Integrando {
