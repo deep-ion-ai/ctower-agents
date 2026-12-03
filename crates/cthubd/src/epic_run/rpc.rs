@@ -2,10 +2,11 @@
 //! acompanhamento das execuções de épico, e as respostas aos pedidos de
 //! decisão. O app desktop e a UI web chamam igual.
 
-use crate::autopilot::runner::{EnvPort, HubPort};
+use crate::autopilot::runner::{info_protocol, EnvPort, HubPort};
 use crate::HubState;
 use ct_core::{EpicDecisionOrigin, EpicNodeState, EpicRunStatus, PrState};
 use ct_http::rpc::{i64_param, invalid, str_param, RpcResult};
+use ct_http::sync::{CHANNEL_ENV_OFFLINE, CHANNEL_TIMEOUT};
 use ct_hub_store::{
     EpicApproval, EpicDecision, EpicNode, EpicNodePatch, EpicPlan, EpicRun, EpicRunEvent,
     EpicRunLog, Hub, NewEpicRun,
@@ -54,15 +55,15 @@ fn ledger(e: LedgerError) -> (i64, String) {
     }
 }
 
-/// O ambiente do disparo (#400): conhecido, com o projeto atribuído, com o
-/// canal aberto e com o protocolo do plano. Sem isso a execução nasceria e
-/// falharia no primeiro ciclo.
+/// O ambiente do disparo (#400), parte local: conhecido, com o projeto
+/// atribuído e com o canal aberto. Devolve o nome do ambiente. O protocolo
+/// vem de [`check_protocol`], que fala com o ambiente.
 fn check_env(
     st: &HubState,
     h: &Hub,
     project: &ct_hub_store::HubProject,
     env_id: &str,
-) -> Result<(), (i64, String)> {
+) -> Result<String, (i64, String)> {
     let envs = h.list_envs().map_err(ledger)?;
     let Some(env) = envs.iter().find(|e| e.env_id == env_id) else {
         return Err(invalid(format!("ambiente desconhecido: {env_id}")));
@@ -84,20 +85,88 @@ fn check_env(
             env.name
         )));
     }
-    let protocol = env
-        .protocol
-        .as_deref()
-        .and_then(crate::autopilot::plan::parse_protocol);
-    if !protocol.is_some_and(|p| p >= super::runner::PLAN_PROTOCOL) {
+    Ok(env.name.clone())
+}
+
+/// O protocolo RPC do ambiente (#416), pelo `env.info`, o mesmo que o motor
+/// usa a cada ciclo. `HubEnv.protocol` não serve: guarda o protocolo de
+/// sync do handshake, de outra numeração. A mensagem distingue o canal
+/// fora do ar, a resposta que não veio no prazo e o erro do ambiente (um
+/// ctowerd antigo, sem o método): esperar só ajuda no primeiro caso.
+async fn check_protocol(port: &dyn EnvPort, env_id: &str, name: &str) -> Result<(), (i64, String)> {
+    let info = match port.call(env_id.to_string(), "env.info", json!({})).await {
+        Ok(v) => v,
+        Err((code, _)) if code == CHANNEL_ENV_OFFLINE => {
+            return Err(invalid(format!(
+                "o ambiente {name} está offline: espere o canal reabrir ou escolha outro"
+            )))
+        }
+        Err((code, _)) if code == CHANNEL_TIMEOUT => return Err(invalid(format!(
+            "o ambiente {name} não respondeu ao env.info a tempo: tente de novo ou escolha outro"
+        ))),
+        Err((_, msg)) => {
+            return Err(invalid(format!(
+                "o ambiente {name} não informou a versão pelo env.info ({msg}): atualize-o para \
+                 a sessão de plano"
+            )))
+        }
+    };
+    let protocol = info_protocol(&info);
+    if protocol < super::runner::PLAN_PROTOCOL {
         return Err(invalid(format!(
-            "o ambiente {} está desatualizado (anterior ao protocolo {}.{}): atualize-o para \
-             a sessão de plano",
-            env.name,
+            "o ambiente {name} está desatualizado (anterior ao protocolo {}.{}): atualize-o \
+             para a sessão de plano",
             super::runner::PLAN_PROTOCOL.0,
             super::runner::PLAN_PROTOCOL.1
         )));
     }
     Ok(())
+}
+
+/// O épico precisa ter sub-issues no espelho do hub.
+fn check_sub_issues(
+    h: &Hub,
+    project: &ct_hub_store::HubProject,
+    epic: i64,
+) -> Result<(), (i64, String)> {
+    if h.epic_sub_issues(project.id, epic)
+        .map_err(ledger)?
+        .is_empty()
+    {
+        return Err(invalid(format!(
+            "{}: sem sub-issues no espelho do hub",
+            project.item_ref(epic)
+        )));
+    }
+    Ok(())
+}
+
+/// Antes de criar a execução: os parâmetros e a parte local do ambiente (os
+/// baratos primeiro, para um erro deles não esperar o ambiente) e, por
+/// último, o protocolo pelo `env.info`. O ambiente pode mudar entre esta
+/// conferência e a criação da execução (o canal cai, o ambiente é trocado
+/// por um mais antigo): aí a execução nasce e o motor a recusa no primeiro
+/// ciclo (`env_outdated`), como já recusava antes. A parte local roda de
+/// novo sob o lock da criação, para a atribuição e o canal valerem nela.
+async fn precheck_start(st: &HubState, p: &Value) -> Result<(), (i64, String)> {
+    let owner = str_param(p, "owner")?.to_string();
+    let repo = str_param(p, "repo")?.to_string();
+    let epic = i64_param(p, "epic")?;
+    let env_id = str_param(p, "env_id")?.to_string();
+    let (st2, env2) = (st.clone(), env_id.clone());
+    let name = tokio::task::spawn_blocking(move || {
+        let h = st2.hub.lock();
+        let project = h
+            .find_project(&owner, &repo)
+            .map_err(ledger)?
+            .ok_or_else(|| invalid(format!("projeto {owner}/{repo} não está no hub")))?;
+        let name = check_env(&st2, &h, &project, &env2)?;
+        check_sub_issues(&h, &project, epic)?;
+        Ok::<_, (i64, String)>(name)
+    })
+    .await
+    .map_err(|e| (-32603, e.to_string()))??;
+    check_protocol(&HubPort(st.clone()), &env_id, &name).await
 }
 
 fn run_of(h: &Hub, p: &Value) -> Result<EpicRun, (i64, String)> {
@@ -220,6 +289,8 @@ pub(crate) async fn call(st: &HubState, method: &str, p: Value, web: bool) -> Rp
         "hub.epic_run.interrupt" => return interrupt(st, &p, now).await,
         "hub.epic_run.cancel" => return cancel(st, &p, now).await,
         "hub.epic_run.decide" => return decide(st, &p, started_by, now).await,
+        // O protocolo vem do `env.info` (#416): assíncrono, fora do lock.
+        "hub.epic_run.start" => precheck_start(st, &p).await?,
         _ => {}
     }
     let (st2, method2) = (st.clone(), method.to_string());
@@ -278,16 +349,9 @@ pub(crate) async fn call(st: &HubState, method: &str, p: Value, web: bool) -> Rp
                             .ok_or_else(|| {
                                 invalid(format!("projeto {owner}/{repo} não está no hub"))
                             })?;
+                    // O protocolo já foi conferido em `precheck_start`.
                     check_env(&st2, &h, &project, &env_id)?;
-                    if h.epic_sub_issues(project.id, epic)
-                        .map_err(ledger)?
-                        .is_empty()
-                    {
-                        return Err(invalid(format!(
-                            "{}: sem sub-issues no espelho do hub",
-                            project.item_ref(epic)
-                        )));
-                    }
+                    check_sub_issues(&h, &project, epic)?;
                     // Sem a `wip`, o motor pede ao ambiente que a crie
                     // antes da sessão de plano (#341).
                     let run = h
@@ -951,14 +1015,19 @@ mod tests {
                        VALUES ({pid}, 10, 'epic', 'em_execucao', {branch}, 1);"
                 ))
                 .unwrap();
-            // O ambiente do disparo (#400): atribuído, em dia e online.
-            h.set_env_version("env-a", Some("2.99"), Some("9.9.9"))
+            // O ambiente do disparo (#400): atribuído, em dia e online. O
+            // handshake grava o protocolo de sync, não o RPC (#416).
+            h.set_env_version("env-a", Some(SYNC), Some("9.9.9"))
                 .unwrap();
             h.add_assignment("acme", "acme-web", "env-a", None).unwrap();
         }
-        st.channels.open_for_test("env-a");
+        st.channels
+            .open_for_test_with_protocol("env-a", Some("2.99"));
         st
     }
+
+    /// O protocolo de sync que o handshake real grava em `HubEnv.protocol`.
+    const SYNC: &str = ct_http::sync::SYNC_PROTOCOL_VERSION;
 
     async fn rpc(st: &HubState, m: &str, p: Value) -> RpcResult {
         call(st, m, p, false).await
@@ -972,35 +1041,44 @@ mod tests {
         let runs = |st: &HubState| st.hub.lock().active_epic_runs().unwrap().len();
         {
             let h = st.hub.lock();
-            for e in ["env-sem", "env-off", "env-velho", "env-mudo"] {
+            for e in [
+                "env-sem",
+                "env-off",
+                "env-velho",
+                "env-mudo",
+                "env-mudo-rpc",
+            ] {
                 h.ingest(e, e, &[]).unwrap();
+                // Todos gravam o protocolo de sync, como o handshake real:
+                // a recusa por versão vem do `env.info`.
+                h.set_env_version(e, Some(SYNC), Some("9.9.9")).unwrap();
             }
             // Online e em dia, mas sem o projeto atribuído.
-            h.set_env_version("env-sem", Some("2.99"), Some("9.9.9"))
-                .unwrap();
             // Atribuído e em dia, mas sem canal aberto.
-            h.set_env_version("env-off", Some("2.99"), Some("9.9.9"))
-                .unwrap();
             h.add_assignment("acme", "acme-web", "env-off", None)
                 .unwrap();
-            // Atribuído e online, mas anterior ao protocolo do plano.
-            h.set_env_version("env-velho", Some("2.1"), Some("0.1.0"))
-                .unwrap();
+            // Atribuído e online, mas com RPC anterior ao protocolo do plano.
             h.add_assignment("acme", "acme-web", "env-velho", None)
                 .unwrap();
-            // E um que nunca informou o protocolo (anterior ao handshake).
-            h.set_env_version("env-mudo", None, None).unwrap();
+            // Atribuído e online, mas o `env.info` não informa o protocolo.
             h.add_assignment("acme", "acme-web", "env-mudo", None)
                 .unwrap();
+            // Atribuído, com o canal aberto, mas que não responde ao `env.info`.
+            h.add_assignment("acme", "acme-web", "env-mudo-rpc", None)
+                .unwrap();
         }
-        for e in ["env-sem", "env-velho", "env-mudo"] {
-            st.channels.open_for_test(e);
-        }
+        st.channels
+            .open_for_test_with_protocol("env-sem", Some("2.99"));
+        st.channels
+            .open_for_test_with_protocol("env-velho", Some("2.1"));
+        st.channels.open_for_test_with_protocol("env-mudo", None);
+        st.channels.open_for_test_with_info("env-mudo-rpc", None);
         for (env, texto) in [
             ("env-sem", "não está atribuído"),
             ("env-off", "offline"),
             ("env-velho", "desatualizado"),
             ("env-mudo", "desatualizado"),
+            ("env-mudo-rpc", "não informou a versão pelo env.info"),
         ] {
             let e = rpc(&st, "hub.epic_run.start", start(env))
                 .await
@@ -1492,8 +1570,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn propostas_viram_sub_issues_depois_da_aprovacao() {
+    #[tokio::test]
+    async fn propostas_viram_sub_issues_depois_da_aprovacao() {
         let st = state(true);
         let id = {
             let h = st.hub.lock();

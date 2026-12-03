@@ -131,7 +131,7 @@ export function RunEpicDialog({
             </select>
             {envs && envs.length === 0 && (
               <p className="muted small" role="status">
-                Nenhum ambiente pode executar o épico agora: é preciso um ambiente online, atualizado e com o projeto
+                Nenhum ambiente pode executar o épico agora: é preciso um ambiente online e com o projeto
                 atribuído (Hub › Ambientes).
               </p>
             )}
