@@ -304,6 +304,56 @@ impl HubGithub {
         Ok(result)
     }
 
+    /// Uma rodada da consulta dirigida aos PRs em revisão da execução de
+    /// épico ([`crate::epic_run::watch`], #403): sem execução ativa com PR
+    /// aberto na `wip`, nenhuma consulta. Cada projeto com PR que deixou de
+    /// estar aberto passa pelo sync completo (um por vez com o periódico).
+    /// Síncrono: chame fora do runtime.
+    pub fn watch_once(
+        &self,
+        etags: &mut crate::epic_run::watch::Etags,
+    ) -> ct_ledger::Result<Vec<ProjectSync>> {
+        use crate::epic_run::watch;
+        let (targets, projects) = {
+            let h = self.hub.lock();
+            let targets = watch::targets(&h)?;
+            if targets.is_empty() {
+                etags.clear();
+                return Ok(Vec::new());
+            }
+            (targets, h.list_projects()?)
+        };
+        let changed = watch::poll(
+            &targets,
+            |id| {
+                projects
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| self.client_for(p))
+            },
+            etags,
+        );
+        let mut out = Vec::new();
+        for project_id in changed {
+            let _one = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            let r = self.sync_one(project_id).unwrap_or_else(|e| ProjectSync {
+                project_id,
+                ok: false,
+                error: Some(e.to_string()),
+                ..ProjectSync::default()
+            });
+            if r.skipped {
+                continue;
+            }
+            let _ = self.events.send(json!({
+                "event": "hub_sync_status",
+                "data": { "project_id": project_id, "ok": r.ok, "error": r.error },
+            }));
+            out.push(r);
+        }
+        Ok(out)
+    }
+
     /// Última release e entregas na base sem release (#355), depois do
     /// espelho aplicado: duas consultas condicionais por projeto (em `304`
     /// quando nada mudou), sem o lock do `hub.db` durante a rede, e aplicado
@@ -500,6 +550,35 @@ pub fn spawn_periodic(
     });
 }
 
+/// A consulta dirigida (#403) a cada `interval`, com os ETags em memória.
+/// `after` recebe o resultado dos syncs que ela disparou (o motor da
+/// execução de épico acorda).
+pub fn spawn_watch(
+    sync: Arc<HubGithub>,
+    interval: Duration,
+    after: impl Fn(&[ProjectSync]) + Send + 'static,
+) {
+    tokio::spawn(async move {
+        let etags = Arc::new(Mutex::new(crate::epic_run::watch::Etags::new()));
+        loop {
+            tokio::time::sleep(interval).await;
+            let s = Arc::clone(&sync);
+            let e = Arc::clone(&etags);
+            let r = tokio::task::spawn_blocking(move || {
+                let mut e = e.lock().unwrap_or_else(|x| x.into_inner());
+                s.watch_once(&mut e)
+            })
+            .await;
+            match r {
+                Ok(Ok(r)) if !r.is_empty() => after(&r),
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::warn!("github: consulta aos PRs da execução de épico: {e}"),
+                Err(e) => tracing::warn!("github: consulta aos PRs da execução de épico: {e}"),
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,6 +681,76 @@ mod tests {
         let ev = rx.try_recv().unwrap();
         assert_eq!(ev["event"], "hub_sync_status");
         assert!(rx.try_recv().is_err());
+    }
+
+    /// #403: sem execução ativa, a consulta dirigida não chama o GitHub;
+    /// com ela, o PR aberto na `wip` é relido pelo número (`304` sem
+    /// mudança) e o merge dispara o sync do projeto, que grava o PR
+    /// mesclado no espelho.
+    #[test]
+    fn consulta_dirigida_aos_prs_da_execucao_de_epico() {
+        use crate::epic_run::watch::tests::{hub_with, start_run};
+        use ct_core::PrState;
+        use ct_gh::sync::pulls_base_path;
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = FakeGitHub::start("tok");
+        let bin = fake_gh(tmp.path(), "tok");
+        let client = GhClient::new(
+            GhConfig::new(&gh.url(), bin.to_str().unwrap())
+                .with_token_timeout(ct_gh::fake::FAKE_GH_TOKEN_TIMEOUT),
+        );
+        let (h, pid) = hub_with(&[(21, "wip/10-x", PrState::Open)]);
+        let hub = SharedHub::new(h);
+        let (events, _rx) = broadcast::channel(16);
+        let sync = HubGithub::new(hub.clone(), client, "hub-id", events);
+        let mut etags = crate::epic_run::watch::Etags::new();
+        assert!(sync.watch_once(&mut etags).unwrap().is_empty());
+        assert!(gh.requests().is_empty());
+
+        start_run(&hub.lock(), pid);
+        let (o, r) = ("acme", "acme-web");
+        let open = json!({ "number": 21, "state": "open", "merged_at": null,
+                "head": { "ref": "feat/11" }, "base": { "ref": "wip/10-x" },
+                "html_url": "https://github.com/x/pull/21",
+                "updated_at": "2026-12-01T10:00:00Z" });
+        gh.set(&pull_path(o, r, 21), open.clone());
+        assert!(sync.watch_once(&mut etags).unwrap().is_empty());
+        assert!(sync.watch_once(&mut etags).unwrap().is_empty());
+        assert_eq!(
+            gh.requests()
+                .iter()
+                .filter(|(p, inm)| p == &pull_path(o, r, 21) && inm.is_some())
+                .count(),
+            1
+        );
+
+        // Merge na `wip`: o sync completo do projeto aplica.
+        let mut merged = open.clone();
+        merged["state"] = json!("closed");
+        merged["merged_at"] = json!("2026-12-01T10:05:00Z");
+        merged["updated_at"] = json!("2026-12-01T10:05:00Z");
+        gh.set(&pull_path(o, r, 21), merged.clone());
+        gh.set(&issues_path(o, r, "open", None), json!([]));
+        gh.set(
+            &issues_path(o, r, "closed", Some(&closed_since(now_ms()))),
+            json!([]),
+        );
+        gh.set(&pulls_path(o, r, "feat/11"), json!([merged.clone()]));
+        gh.set(&pulls_path(o, r, "wip/10-x"), json!([]));
+        gh.set(&pulls_base_path(o, r, "wip/10-x"), json!([merged]));
+        let res = sync.watch_once(&mut etags).unwrap();
+        assert_eq!(res.len(), 1, "{res:?}");
+        assert!(res[0].ok && res[0].prs > 0, "{res:?}");
+        let h = hub.lock();
+        let wi = h.find_work_item(o, r, 11).unwrap().unwrap();
+        let prs = h.prs_for_work_item(wi.id).unwrap();
+        assert_eq!(prs[0].state, PrState::Merged);
+        assert!(h.open_prs(pid).unwrap().is_empty());
+        drop(h);
+        // Fora dos alvos: nenhuma consulta a mais.
+        gh.clear_requests();
+        assert!(sync.watch_once(&mut etags).unwrap().is_empty());
+        assert!(gh.requests().is_empty());
     }
 
     /// #355: o sync do hub guarda a última release e os PRs mesclados na base
