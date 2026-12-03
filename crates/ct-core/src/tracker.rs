@@ -728,6 +728,21 @@ pub struct TrackerIssueAdded {
     pub warning: Option<String>,
 }
 
+/// Hash do corpo (descrição) de uma issue, para saber se o texto mudou sem
+/// guardá-lo no espelho (#397). Ignora o que não é mudança de texto: fim de
+/// linha `\r\n` e espaços das pontas. Corpo vazio = `None`-equivalente, mas
+/// ainda com hash (a issue sem corpo é leitura válida). FNV-1a de 64 bits,
+/// estável entre versões.
+pub fn body_hash(body: &str) -> String {
+    let text = body.replace("\r\n", "\n");
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.trim().as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
 /// Dois identificadores de usuário do rastreador são a mesma pessoa:
 /// iguais sem diferenciar maiúsculas, depois de tirar os espaços das pontas
 /// (#149). Vazio nunca bate.
@@ -749,6 +764,15 @@ pub fn is_assignee(assignees: &[String], me: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn body_hash_ignora_fim_de_linha_e_espacos_das_pontas() {
+        let base = body_hash("linha 1\nlinha 2");
+        assert_eq!(body_hash("linha 1\r\nlinha 2\r\n"), base);
+        assert_eq!(body_hash("\n  linha 1\nlinha 2  \n"), base);
+        assert_ne!(body_hash("linha 1\nlinha 3"), base);
+        assert_eq!(base.len(), 16);
+    }
 
     fn jira() -> TrackerConfig {
         TrackerConfig::Jira(JiraConfig {

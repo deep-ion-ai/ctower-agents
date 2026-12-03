@@ -170,8 +170,9 @@ pub fn retry_key(owner: &str, repo: &str) -> String {
 /// Versão do que a leitura extrai de cada issue. Subir o número faz a
 /// marca da última reconciliação deixar de bater e o próximo ciclo reler o
 /// projeto uma vez (como mudar a configuração): 2 = com as sprints; 3 = com
-/// os metadados (`meta`); 4 = com os responsáveis (`assignees`, #149).
-pub const MIRROR_VERSION: i64 = 4;
+/// os metadados (`meta`); 4 = com os responsáveis (`assignees`, #149); 5 =
+/// com o hash da descrição (`body_hash`, #397).
+pub const MIRROR_VERSION: i64 = 5;
 
 /// Chave, no `gh_etag`, das issues fora do JQL que ficam no espelho por
 /// ter work item (separadas por espaço): cada ciclo as lê pela chave, como

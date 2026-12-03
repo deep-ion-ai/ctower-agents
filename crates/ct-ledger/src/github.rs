@@ -45,6 +45,12 @@ pub struct IssueRow {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(as = "Option<Vec<String>>", optional))]
     pub assignees: Vec<String>,
+    /// Hash do corpo da issue (`ct_core::body_hash`), para a execução de
+    /// épico saber se o texto mudou sem guardá-lo no espelho (#397). `None`
+    /// = espelho anterior à coluna; ausente no protocolo = `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub body_hash: Option<String>,
 }
 
 /// Um metadado do tracker: `field` é o ID no tracker (`status`,
@@ -176,7 +182,7 @@ const SYNC_COLS: &str =
 
 const ISSUE_COLS: &str =
     "gh_number, title, state, labels, parent_number, has_sub_issues, url, updated_at, sprints, meta,
-     assignees";
+     assignees, body_hash";
 pub(crate) const PR_COLS: &str =
     "number, work_item_id, head, base, state, url, updated_at, head_sha";
 
@@ -193,6 +199,7 @@ fn row_to_issue(r: &Row) -> rusqlite::Result<IssueRow> {
         sprints: json_col(r, 8)?,
         meta: json_col(r, 9)?,
         assignees: json_col(r, 10)?,
+        body_hash: r.get(11)?,
     })
 }
 
@@ -359,14 +366,14 @@ impl GhMirror<'_> {
         self.0.execute(
             "INSERT INTO issue_cache (project_id, gh_number, title, state, labels, parent_number,
                                       has_sub_issues, url, updated_at, synced_at, sprints, meta,
-                                      assignees)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                                      assignees, body_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT (project_id, gh_number) DO UPDATE SET
                 title = excluded.title, state = excluded.state, labels = excluded.labels,
                 parent_number = excluded.parent_number, has_sub_issues = excluded.has_sub_issues,
                 url = excluded.url, updated_at = excluded.updated_at, synced_at = excluded.synced_at,
                 sprints = excluded.sprints, meta = excluded.meta,
-                assignees = excluded.assignees",
+                assignees = excluded.assignees, body_hash = excluded.body_hash",
             params![
                 project_id,
                 i.gh_number,
@@ -380,7 +387,8 @@ impl GhMirror<'_> {
                 synced_at,
                 sprints,
                 meta,
-                assignees
+                assignees,
+                i.body_hash
             ],
         )?;
         Ok(prev)
@@ -995,6 +1003,27 @@ mod tests {
         }];
         let back: IssueRow = serde_json::from_value(serde_json::to_value(&com).unwrap()).unwrap();
         assert_eq!(back, com);
+    }
+
+    /// #397: o hash do corpo vai e volta do cache; `None` fica `None` e some
+    /// do JSON do protocolo.
+    #[test]
+    fn hash_do_corpo_no_cache() {
+        let (l, p) = ledger_with_project();
+        let mut i = issue(1, "open");
+        i.body_hash = Some("abcdef0123456789".into());
+        let s = snap(p.id, vec![i, issue(2, "open")], vec![]);
+        l.apply_github(&s).unwrap();
+        assert_eq!(
+            l.get_issue(p.id, 1).unwrap().unwrap().body_hash.as_deref(),
+            Some("abcdef0123456789")
+        );
+        let sem = l.get_issue(p.id, 2).unwrap().unwrap();
+        assert_eq!(sem.body_hash, None);
+        assert!(serde_json::to_value(&sem)
+            .unwrap()
+            .get("body_hash")
+            .is_none());
     }
 
     /// #149: os responsáveis vão e voltam do cache; o `me` da rodada vai ao

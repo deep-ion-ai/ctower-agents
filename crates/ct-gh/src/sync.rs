@@ -22,8 +22,8 @@ const CLOSED_WINDOW_MS: i64 = 30 * 86_400_000;
 /// responsáveis (`assignees`, #149); 3 = com os checks do head dos PRs
 /// (#129): a releitura traz também, sem ETag, o PR da branch de integração
 /// do modo autônomo, que não fica no `pr_cache` e cujo head os checks
-/// precisam conhecer.
-pub const MIRROR_VERSION: i64 = 3;
+/// precisam conhecer; 4 = com o hash do corpo (`body_hash`, #397).
+pub const MIRROR_VERSION: i64 = 4;
 
 /// Chave, no `gh_etag`, da `MIRROR_VERSION` com que o espelho do projeto foi
 /// lido por último. Ausente = espelho anterior à versão 1.
@@ -303,6 +303,9 @@ pub fn issue_row(v: &Value) -> Option<IssueRow> {
             .unwrap_or(0),
         meta: issue_meta(v),
         assignees: assignee_logins(v),
+        body_hash: Some(ct_core::body_hash(
+            v.get("body").and_then(Value::as_str).unwrap_or(""),
+        )),
         ..Default::default()
     })
 }
@@ -1161,6 +1164,24 @@ mod tests {
 
     fn m(field: &str, label: &str, value: &str) -> (String, String, String) {
         (field.into(), label.into(), value.into())
+    }
+
+    /// #397: o hash do corpo muda com o texto e só com ele (o `updated_at`,
+    /// que comentário e PR ligado mexem, não entra); sem corpo, é o do vazio.
+    #[test]
+    fn hash_do_corpo_da_issue() {
+        let mut v = gh_issue(1, "open", None, 0);
+        v["body"] = "Corpo A".into();
+        let a = issue_row(&v).unwrap().body_hash.unwrap();
+        v["updated_at"] = "2026-12-01T10:00:00Z".into();
+        v["comments"] = json!(7);
+        assert_eq!(issue_row(&v).unwrap().body_hash.unwrap(), a);
+        v["body"] = "Corpo B".into();
+        assert_ne!(issue_row(&v).unwrap().body_hash.unwrap(), a);
+        v["body"] = Value::Null;
+        let vazio = issue_row(&v).unwrap().body_hash.unwrap();
+        v.as_object_mut().unwrap().remove("body");
+        assert_eq!(issue_row(&v).unwrap().body_hash.unwrap(), vazio);
     }
 
     /// #149: os `login` de `assignees`, um, vários ou nenhum.

@@ -448,6 +448,13 @@ UPDATE project
    SET forge_config = json_remove(forge_config, '$.host', '$.credential_cmd')
  WHERE forge_kind = 'gitlab' AND json_valid(forge_config);
 "#,
+    // 29: hash do corpo de cada issue do espelho (#397), para a execução de
+    // épico detectar mudança de texto sem o `updated_at` (que comentário e PR
+    // ligado também mexem). Nulo no que já estava gravado; o sync relê o
+    // projeto uma vez (`MIRROR_VERSION`) e preenche.
+    r#"
+ALTER TABLE issue_cache ADD COLUMN body_hash TEXT;
+"#,
 ];
 
 /// Aplica as migrações pendentes numa transação `IMMEDIATE`, relendo

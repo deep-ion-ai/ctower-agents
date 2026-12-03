@@ -2661,6 +2661,7 @@ mod tests {
                      ALTER TABLE env DROP COLUMN resources_reported_at;
                      DROP TABLE epic_run_log;
                      ALTER TABLE epic_run DROP COLUMN integration_pr_floor;
+                     ALTER TABLE issue_cache DROP COLUMN body_hash;
                      PRAGMA user_version = 48;",
                     e.id
                 ))

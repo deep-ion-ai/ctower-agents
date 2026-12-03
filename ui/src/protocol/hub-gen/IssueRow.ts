@@ -28,4 +28,10 @@ meta?: Array<IssueMeta>,
  * um de `assignees`. Vazio = sem responsável, ou espelho anterior à
  * coluna; ausente no protocolo = vazio, como `meta`.
  */
-assignees?: Array<string>, };
+assignees?: Array<string>, 
+/**
+ * Hash do corpo da issue (`ct_core::body_hash`), para a execução de
+ * épico saber se o texto mudou sem guardá-lo no espelho (#397). `None`
+ * = espelho anterior à coluna; ausente no protocolo = `None`.
+ */
+body_hash?: string, };
