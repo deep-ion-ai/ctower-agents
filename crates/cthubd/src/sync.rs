@@ -165,6 +165,11 @@ pub(crate) async fn push(State(st): State<HubState>, headers: HeaderMap, body: B
                 // Proposta de regras nova (#357): a UI relê as pendentes.
                 st.rules_changed();
             }
+            if !r.pr_merges_seen.is_empty() {
+                // Uma sessão acabou de rodar `gh pr merge` (#399): relê os
+                // PRs do projeto e acorda o motor da execução de épico.
+                merge_seen(&st, r.pr_merges_seen.clone());
+            }
             if r.pr_mirrors > 0 {
                 // MR novo ou mudado de projeto Jira (#354): a Sala de
                 // controle relê.
@@ -181,6 +186,26 @@ pub(crate) async fn push(State(st): State<HubState>, headers: HeaderMap, body: B
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+}
+
+/// Sync dos projetos com `gh pr merge` visto (#399), fora da resposta do
+/// push, e o motor da execução de épico acorda com o resultado.
+fn merge_seen(st: &HubState, keys: Vec<String>) {
+    let Some(gh) = st.github.clone() else {
+        return;
+    };
+    let epic_runs = std::sync::Arc::clone(&st.epic_runs);
+    tokio::spawn(async move {
+        match tokio::task::spawn_blocking(move || gh.merge_seen(&keys)).await {
+            Ok(Ok(r)) => {
+                if r.iter().any(|p| p.ok) {
+                    epic_runs.kick();
+                }
+            }
+            Ok(Err(e)) => tracing::warn!("github: releitura depois do gh pr merge falhou: {e}"),
+            Err(e) => tracing::warn!("github: releitura depois do gh pr merge falhou: {e}"),
+        }
+    });
 }
 
 #[derive(Debug, serde::Deserialize)]

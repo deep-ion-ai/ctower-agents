@@ -85,6 +85,8 @@ credential_cmd = "gh auth token"
 
 ### Permissões pela UI
 
+Cada sessão instala também o hook `PostToolUse` (matcher `Bash`, #399, ambiente 2.34): o `gh pr merge` que terminou bem (não interrompido) vira o evento `pr_merge_seen` no work item da sessão, sem o comando, e o daemon envia o outbox ao hub na hora, sem esperar o envio periódico de 5 s; o hub relê os PRs do projeto e o motor da execução de épico percebe o merge em segundos. Os outros comandos saem do hook sem falar com o daemon.
+
 Cada sessão instala o hook `PermissionRequest` do Claude Code. Quando uma UI acompanha os pedidos (`session.permission.watch`), o pedido aparece nela (push `permission_request`) e o agente espera até 2 min pela resposta (`session.permission.respond`: permitir, sempre nesta sessão, negar ou responder no terminal). Sem resposta nesse prazo, sem UI acompanhando ou com o daemon fora do ar, o Claude Code mostra o menu de sempre no terminal.
 
 ### Sincronização com o GitHub

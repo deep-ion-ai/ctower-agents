@@ -902,3 +902,48 @@ fn projeto_jira_bloqueia_transicao_e_pede_confirmacao_para_criar() {
         .code(2)
         .stderr(contains("o merge na base é feito pelo humano"));
 }
+
+/// #399: `PostToolUse` de um `gh pr merge` bem-sucedido vira `PrMergeSeen`
+/// (sem o comando); outro comando, o interrompido e fora do Bash, nada.
+#[test]
+fn post_tool_use_avisa_so_o_gh_pr_merge() {
+    let r = TempDir::new().unwrap();
+    let post = |payload: serde_json::Value, spool: &Path| {
+        ctower()
+            .args(["hook", "post-tool-use"])
+            .env("CTOWER_SESSION", "s1")
+            .env("CTOWER_SPOOL_DIR", spool)
+            .write_stdin(payload.to_string())
+            .assert()
+            .success()
+            .stdout("");
+    };
+    let bash = |cmd: &str, interrupted: bool| {
+        serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd },
+            "tool_response": { "stdout": "", "stderr": "", "interrupted": interrupted },
+            "cwd": r.path(),
+        })
+    };
+    let spool = TempDir::new().unwrap();
+    post(bash("gh pr merge 21 --rebase", false), spool.path());
+    let files = spool_files(spool.path());
+    assert_eq!(files.len(), 1);
+    let body: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(spool.path().join(&files[0])).unwrap())
+            .unwrap();
+    assert_eq!(body["event"], "PrMergeSeen");
+    assert_eq!(body["session"], "s1");
+    assert_eq!(body["payload"], serde_json::json!({}));
+
+    let none = TempDir::new().unwrap();
+    post(bash("gh pr view 21", false), none.path());
+    post(bash("gh pr merge 21", true), none.path());
+    post(
+        serde_json::json!({ "tool_name": "Edit", "tool_input": { "file_path": "x" } }),
+        none.path(),
+    );
+    assert!(spool_files(none.path()).is_empty());
+}

@@ -1262,6 +1262,10 @@ pub struct IngestResult {
     /// Linhas `pr_mirror` aplicadas (MRs de projeto Jira): a Sala de
     /// controle relê (#354).
     pub pr_mirrors: usize,
+    /// Projetos (`owner/repo`, minúsculas) com o evento `pr_merge_seen`
+    /// aplicado: uma sessão acabou de mesclar um PR, e o hub relê os PRs do
+    /// projeto na hora (#399).
+    pub pr_merges_seen: Vec<String>,
 }
 
 /// Situação de um projeto no hub para a ingestão.
@@ -1715,6 +1719,12 @@ impl Hub {
                         }
                         if matches!(e.change, SyncChange::PrMirror(_)) {
                             out.pr_mirrors += 1;
+                        }
+                        if matches!(&e.change, SyncChange::Event(ev)
+                            if ev.kind == ct_core::guard::PR_MERGE_SEEN_EVENT)
+                            && !out.pr_merges_seen.contains(&key)
+                        {
+                            out.pr_merges_seen.push(key.clone());
                         }
                     } else {
                         out.mirror_rejected += 1;
