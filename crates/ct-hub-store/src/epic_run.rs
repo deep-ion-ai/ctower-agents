@@ -274,6 +274,8 @@ pub struct EpicSessionInfo {
     pub cwd: String,
     /// Último evento de estado da sessão (os hooks do agente).
     pub last_event_at: i64,
+    /// Quando a sessão começou (ms, relógio do ambiente).
+    pub started_at: i64,
 }
 
 /// Resposta do pedido que o próprio motor encerrou: a sub-issue foi
@@ -1553,7 +1555,7 @@ impl Hub {
                                     AND e.type = 'session_state'
                                     AND json_extract(e.payload, '$.to') = 'idle'),
                                  s.last_event_at),
-                        s.cwd, s.last_event_at
+                        s.cwd, s.last_event_at, s.started_at
                  FROM session s WHERE s.id = ?1",
                 [id],
                 |r| {
@@ -1562,6 +1564,7 @@ impl Hub {
                         idle_since: r.get(1)?,
                         cwd: r.get(2)?,
                         last_event_at: r.get(3)?,
+                        started_at: r.get(4)?,
                     })
                 },
             )
@@ -1669,7 +1672,8 @@ impl Hub {
                         number,
                         origin.as_str(),
                         clip(text, LONG_MAX_CHARS),
-                        serde_json::to_string(origin.options()).unwrap_or_else(|_| "[]".into()),
+                        serde_json::to_string(origin.options_for(number))
+                            .unwrap_or_else(|_| "[]".into()),
                         now
                     ],
                 )?;

@@ -108,6 +108,17 @@ impl EpicDecisionOrigin {
             WipConflito => &["conferir_de_novo", "seguir"],
         }
     }
+
+    /// Respostas do pedido desta origem para `number` (`None` = a execução
+    /// inteira). O `sem_progresso` da sessão de plano ou de integração
+    /// (#400) não tem sub-issue nem plano a refazer: assumir ou reiniciar a
+    /// sessão (cancelar é a ação da execução).
+    pub fn options_for(self, number: Option<i64>) -> &'static [&'static str] {
+        match (self, number) {
+            (EpicDecisionOrigin::SemProgresso, None) => &["assumir", "reiniciar"],
+            _ => self.options(),
+        }
+    }
 }
 
 /// Normaliza uma área (caminho ou glob relativo à raiz do repositório):
@@ -248,6 +259,16 @@ mod tests {
         assert_eq!(
             EpicDecisionOrigin::WipConflito.options(),
             &["conferir_de_novo", "seguir"]
+        );
+        // Sessão de plano ou de integração parada (#400): sem sub-issue, sem
+        // replanejar.
+        assert_eq!(
+            EpicDecisionOrigin::SemProgresso.options_for(None),
+            &["assumir", "reiniciar"]
+        );
+        assert_eq!(
+            EpicDecisionOrigin::SemProgresso.options_for(Some(7)),
+            EpicDecisionOrigin::SemProgresso.options()
         );
         for o in EpicDecisionOrigin::ALL {
             if !matches!(

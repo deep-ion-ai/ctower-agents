@@ -9,11 +9,32 @@ import type {
   EpicPlan,
   EpicRun,
   EpicRunStatus,
+  HubAssignment,
   HubEnv,
 } from "../protocol/hub-gen";
 
 /** Protocolo do hub com a execução de épico (`hub.epic_run.*`). */
 export const EPIC_RUN_PROTOCOL = "1.26";
+
+/** Protocolo do ambiente com a sessão de plano (`PLAN_PROTOCOL` do motor). */
+export const EPIC_PLAN_PROTOCOL: [number, number] = [2, 25];
+
+function protocolAtLeast(v: string | null | undefined, min: [number, number]): boolean {
+  const m = /^(\d+)\.(\d+)/.exec((v ?? "").trim());
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  return a > min[0] || (a === min[0] && b >= min[1]);
+}
+
+/**
+ * Os ambientes em que dá para disparar a execução do épico (#400): com o
+ * projeto atribuído, online e com o protocolo da sessão de plano. O hub
+ * recusa os outros em `hub.epic_run.start`.
+ */
+export function runnableEnvs(envs: HubEnv[], assignments: Pick<HubAssignment, "env_id">[]): HubEnv[] {
+  const assigned = new Set(assignments.map((a) => a.env_id));
+  return envs.filter((e) => assigned.has(e.env_id) && e.online && protocolAtLeast(e.protocol, EPIC_PLAN_PROTOCOL));
+}
 
 export const RUN_STATUS_TEXT: Record<EpicRunStatus, string> = {
   planejando: "Planejando",
@@ -228,7 +249,10 @@ export const OPTION_TEXT: Record<string, { label: string; hint: string }> = {
   },
   assumir: { label: "Assumir", hint: "Você entra na sessão; o motor não manda nada até você devolver." },
   mais_tentativas: { label: "Mais tentativas", hint: "Zera as tentativas de correção do CI e volta a acompanhar o PR." },
-  reiniciar: { label: "Reiniciar a sessão", hint: "Encerra a sessão atual; a sub-issue começa de novo." },
+  reiniciar: {
+    label: "Reiniciar a sessão",
+    hint: "Encerra a sessão atual e o motor inicia outra (a sub-issue, o plano ou a integração recomeça).",
+  },
   manter: { label: "Manter o plano", hint: "Aceita a mudança da sub-issue e segue com o plano aprovado." },
   tentar_de_novo: {
     label: "Tentar de novo",

@@ -4,7 +4,7 @@
 
 use crate::autopilot::runner::{EnvPort, HubPort};
 use crate::HubState;
-use ct_core::{EpicNodeState, EpicRunStatus, PrState};
+use ct_core::{EpicDecisionOrigin, EpicNodeState, EpicRunStatus, PrState};
 use ct_http::rpc::{i64_param, invalid, str_param, RpcResult};
 use ct_hub_store::{
     EpicApproval, EpicDecision, EpicNode, EpicNodePatch, EpicPlan, EpicRun, EpicRunEvent,
@@ -52,6 +52,52 @@ fn ledger(e: LedgerError) -> (i64, String) {
         LedgerError::NotFound(what, id) => (-32004, format!("{what} não encontrado: {id}")),
         e => (-32000, e.to_string()),
     }
+}
+
+/// O ambiente do disparo (#400): conhecido, com o projeto atribuído, com o
+/// canal aberto e com o protocolo do plano. Sem isso a execução nasceria e
+/// falharia no primeiro ciclo.
+fn check_env(
+    st: &HubState,
+    h: &Hub,
+    project: &ct_hub_store::HubProject,
+    env_id: &str,
+) -> Result<(), (i64, String)> {
+    let envs = h.list_envs().map_err(ledger)?;
+    let Some(env) = envs.iter().find(|e| e.env_id == env_id) else {
+        return Err(invalid(format!("ambiente desconhecido: {env_id}")));
+    };
+    let assigned = h
+        .project_assignments(project.id)
+        .map_err(ledger)?
+        .iter()
+        .any(|a| a.env_id == env_id);
+    if !assigned {
+        return Err(invalid(format!(
+            "o projeto {}/{} não está atribuído ao ambiente {}: atribua-o antes de executar o épico",
+            project.gh_owner, project.gh_repo, env.name
+        )));
+    }
+    if !st.channels.is_online(env_id) {
+        return Err(invalid(format!(
+            "o ambiente {} está offline: espere o canal reabrir ou escolha outro",
+            env.name
+        )));
+    }
+    let protocol = env
+        .protocol
+        .as_deref()
+        .and_then(crate::autopilot::plan::parse_protocol);
+    if !protocol.is_some_and(|p| p >= super::runner::PLAN_PROTOCOL) {
+        return Err(invalid(format!(
+            "o ambiente {} está desatualizado (anterior ao protocolo {}.{}): atualize-o para \
+             a sessão de plano",
+            env.name,
+            super::runner::PLAN_PROTOCOL.0,
+            super::runner::PLAN_PROTOCOL.1
+        )));
+    }
+    Ok(())
 }
 
 fn run_of(h: &Hub, p: &Value) -> Result<EpicRun, (i64, String)> {
@@ -232,14 +278,7 @@ pub(crate) async fn call(st: &HubState, method: &str, p: Value, web: bool) -> Rp
                             .ok_or_else(|| {
                                 invalid(format!("projeto {owner}/{repo} não está no hub"))
                             })?;
-                    if !h
-                        .list_envs()
-                        .map_err(ledger)?
-                        .iter()
-                        .any(|e| e.env_id == env_id)
-                    {
-                        return Err(invalid(format!("ambiente desconhecido: {env_id}")));
-                    }
+                    check_env(&st2, &h, &project, &env_id)?;
                     if h.epic_sub_issues(project.id, epic)
                         .map_err(ledger)?
                         .is_empty()
@@ -751,6 +790,25 @@ pub(crate) fn apply_answer(
         }
         return Ok(None);
     }
+    // Sessão de plano ou de integração parada (#400): assumir deixa a sessão
+    // como está (o desenvolvedor responde no terminal); reiniciar a encerra,
+    // e o motor inicia outra no próximo ciclo.
+    if d.number.is_none() && d.origin == EpicDecisionOrigin::SemProgresso {
+        if answer != "reiniciar" {
+            return Ok(None);
+        }
+        return match run.status {
+            EpicRunStatus::Planejando | EpicRunStatus::Replanejando => {
+                h.set_epic_run_plan_session(run.id, None, now)?;
+                Ok(run.plan_session.clone())
+            }
+            EpicRunStatus::Integrando | EpicRunStatus::AguardandoMerge => {
+                h.set_epic_run_integration_session(run.id, None, now)?;
+                Ok(run.integration_session.clone())
+            }
+            _ => Ok(None),
+        };
+    }
     let Some(n) = d.number else {
         return Ok(None);
     };
@@ -893,12 +951,80 @@ mod tests {
                        VALUES ({pid}, 10, 'epic', 'em_execucao', {branch}, 1);"
                 ))
                 .unwrap();
+            // O ambiente do disparo (#400): atribuído, em dia e online.
+            h.set_env_version("env-a", Some("2.99"), Some("9.9.9"))
+                .unwrap();
+            h.add_assignment("acme", "acme-web", "env-a", None).unwrap();
         }
+        st.channels.open_for_test("env-a");
         st
     }
 
     async fn rpc(st: &HubState, m: &str, p: Value) -> RpcResult {
         call(st, m, p, false).await
+    }
+
+    #[tokio::test]
+    async fn start_recusa_ambiente_sem_o_projeto_offline_ou_desatualizado() {
+        let st = state(true);
+        let start =
+            |env: &str| json!({ "owner": "acme", "repo": "acme-web", "epic": 10, "env_id": env });
+        let runs = |st: &HubState| st.hub.lock().active_epic_runs().unwrap().len();
+        {
+            let h = st.hub.lock();
+            for e in ["env-sem", "env-off", "env-velho", "env-mudo"] {
+                h.ingest(e, e, &[]).unwrap();
+            }
+            // Online e em dia, mas sem o projeto atribuído.
+            h.set_env_version("env-sem", Some("2.99"), Some("9.9.9"))
+                .unwrap();
+            // Atribuído e em dia, mas sem canal aberto.
+            h.set_env_version("env-off", Some("2.99"), Some("9.9.9"))
+                .unwrap();
+            h.add_assignment("acme", "acme-web", "env-off", None)
+                .unwrap();
+            // Atribuído e online, mas anterior ao protocolo do plano.
+            h.set_env_version("env-velho", Some("2.1"), Some("0.1.0"))
+                .unwrap();
+            h.add_assignment("acme", "acme-web", "env-velho", None)
+                .unwrap();
+            // E um que nunca informou o protocolo (anterior ao handshake).
+            h.set_env_version("env-mudo", None, None).unwrap();
+            h.add_assignment("acme", "acme-web", "env-mudo", None)
+                .unwrap();
+        }
+        for e in ["env-sem", "env-velho", "env-mudo"] {
+            st.channels.open_for_test(e);
+        }
+        for (env, texto) in [
+            ("env-sem", "não está atribuído"),
+            ("env-off", "offline"),
+            ("env-velho", "desatualizado"),
+            ("env-mudo", "desatualizado"),
+        ] {
+            let e = rpc(&st, "hub.epic_run.start", start(env))
+                .await
+                .unwrap_err();
+            assert!(e.1.contains(texto), "{env}: {}", e.1);
+            // Recusado antes de criar a execução.
+            assert_eq!(runs(&st), 0, "{env}");
+        }
+        // Atribuição removida: recusa também o ambiente que servia.
+        st.hub
+            .lock()
+            .remove_assignment("acme", "acme-web", "env-a")
+            .unwrap();
+        let e = rpc(&st, "hub.epic_run.start", start("env-a"))
+            .await
+            .unwrap_err();
+        assert!(e.1.contains("não está atribuído"), "{}", e.1);
+        assert_eq!(runs(&st), 0);
+        st.hub
+            .lock()
+            .add_assignment("acme", "acme-web", "env-a", None)
+            .unwrap();
+        assert!(rpc(&st, "hub.epic_run.start", start("env-a")).await.is_ok());
+        assert_eq!(runs(&st), 1);
     }
 
     #[tokio::test]

@@ -370,6 +370,7 @@ pub(crate) fn snapshot(
                     human_input_at,
                     waiting,
                     running_at,
+                    started_at: Some(i.started_at),
                 },
             );
         }
@@ -396,9 +397,13 @@ pub(crate) fn snapshot(
             integration.session = Some(SessionSnap {
                 state: i.state,
                 idle_since: (i.state == ct_core::SessionState::Idle).then_some(i.idle_since),
-                human_input_at: None,
-                waiting: None,
+                human_input_at: h.last_human_input(id)?,
+                // O pedido ao humano vale se nada veio depois dele (#341, #400).
+                waiting: h.last_needs_human(id)?.filter(|(at, _)| {
+                    i.state == ct_core::SessionState::Running && *at >= i.last_event_at - 1_000
+                }),
                 running_at: None,
+                started_at: Some(i.started_at),
             });
         }
     }
@@ -442,7 +447,9 @@ pub(crate) fn snapshot(
             }
         }
     }
+    let stall_floor = stall_floor(&h.epic_decisions(run.id, false)?);
     Ok(Some(Snapshot {
+        stall_floor,
         revivals,
         integration,
         handback_at,
@@ -1244,6 +1251,17 @@ fn set_node_session(
     Ok(())
 }
 
+/// Quando o desenvolvedor respondeu o último pedido `sem_progresso` da
+/// execução inteira (sem sub-issue; #400). 0 = nunca.
+fn stall_floor(decisions: &[ct_hub_store::EpicDecision]) -> i64 {
+    decisions
+        .iter()
+        .filter(|d| d.number.is_none() && d.origin == EpicDecisionOrigin::SemProgresso)
+        .filter_map(|d| d.answered_at)
+        .max()
+        .unwrap_or(0)
+}
+
 /// Sessões de plano seguidas que terminam sem plano antes do pedido de
 /// decisão `plano_falhou` (#341).
 pub const PLAN_MAX_ATTEMPTS: usize = 2;
@@ -1534,6 +1552,72 @@ async fn prepare_wip(
     }
 }
 
+/// A sessão de plano viva parada sem avisar (#400): esperando uma resposta
+/// do humano, ociosa sem gravar o plano ou além do teto de duração. Abre o
+/// pedido `sem_progresso` da execução (assumir ou reiniciar a sessão;
+/// cancelar é a ação da execução).
+fn stalled_plan_session(
+    hub: &SharedHub,
+    run: &EpicRun,
+    id: &str,
+    info: Option<&ct_hub_store::EpicSessionInfo>,
+    now: i64,
+    out: &mut TickResult,
+) -> Result<(), String> {
+    let Some(i) = info else {
+        return Ok(());
+    };
+    let h = hub.lock();
+    let decisions = h.epic_decisions(run.id, false).map_err(ledger_err)?;
+    if decisions.iter().any(|d| {
+        d.answer.is_none() && d.number.is_none() && d.origin == EpicDecisionOrigin::SemProgresso
+    }) {
+        return Ok(());
+    }
+    let snap = super::plan::SessionSnap {
+        state: i.state,
+        idle_since: (i.state == ct_core::SessionState::Idle).then_some(i.idle_since),
+        human_input_at: h.last_human_input(id).map_err(ledger_err)?,
+        // O pedido ao humano vale se nada veio depois dele (#341).
+        waiting: h
+            .last_needs_human(id)
+            .map_err(ledger_err)?
+            .filter(|(at, _)| {
+                i.state == ct_core::SessionState::Running && *at >= i.last_event_at - 1_000
+            }),
+        running_at: None,
+        started_at: Some(i.started_at),
+    };
+    let label = format!("{}/{}#{}", run.owner, run.repo, run.epic);
+    let Some(text) = super::plan::run_session_stall(
+        now,
+        &snap,
+        &format!("{label} (sessão de plano)"),
+        stall_floor(&decisions),
+        true,
+        Some(super::plan::PLAN_SESSION_MAX_MS),
+    ) else {
+        return Ok(());
+    };
+    let d = h
+        .add_epic_decision(run.id, None, EpicDecisionOrigin::SemProgresso, &text, now)
+        .map_err(ledger_err)?;
+    h.add_epic_run_event(&EpicRunEvent {
+        reason: Some(EpicDecisionOrigin::SemProgresso.as_str().into()),
+        ..ev(
+            run,
+            now,
+            "decision_requested",
+            None,
+            format!("pedido {}: {text}", d.id),
+        )
+    })
+    .map_err(ledger_err)?;
+    out.changed += 1;
+    out.decisions += 1;
+    Ok(())
+}
+
 /// Inicia (ou reinicia) a sessão de plano da execução em `planejando` ou
 /// `replanejando`.
 async fn plan_session(
@@ -1564,6 +1648,7 @@ async fn plan_session(
             None => now - run.updated_at < PLAN_START_GRACE_MS,
         };
         if alive {
+            stalled_plan_session(hub, run, id, info.as_ref(), now, out)?;
             return Ok(());
         }
         // Interrompida (ambiente reiniciado): retoma a mesma conversa, sem
@@ -2556,6 +2641,148 @@ mod tests {
             hub.lock().epic_node(run.id, 11).unwrap().unwrap().state,
             EpicNodeState::Bloqueada
         );
+    }
+
+    /// A sessão de plano iniciada e conhecida do hub, no estado `state`
+    /// (#400).
+    async fn plan_running(hub: &SharedHub, port: &FakePort, state: &str) -> EpicRun {
+        let pid = setup(&hub.lock());
+        let run = hub.lock().create_epic_run(&new_run(pid), T).unwrap();
+        tick(hub, port, T).await.unwrap();
+        mirror_session(&hub.lock(), "s-plano-1", state);
+        hub.lock().epic_run(run.id).unwrap().unwrap()
+    }
+
+    fn pending_stalls(hub: &SharedHub, run: i64) -> Vec<ct_hub_store::EpicDecision> {
+        hub.lock()
+            .epic_decisions(run, true)
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.origin == EpicDecisionOrigin::SemProgresso)
+            .collect()
+    }
+
+    /// #400: a sessão de plano parada num pedido de permissão ou pergunta
+    /// vira o pedido `sem_progresso` da execução em 5 min.
+    #[tokio::test]
+    async fn sessao_de_plano_esperando_o_humano_pede_decisao_em_5_min() {
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let port = FakePort::default();
+        let run = plan_running(&hub, &port, "running").await;
+        {
+            let h = hub.lock();
+            let wi = h
+                .find_work_item("acme", "acme-web", 10)
+                .unwrap()
+                .unwrap()
+                .id;
+            h.conn()
+                .execute_batch(&format!(
+                    "UPDATE session SET last_event_at = {t} WHERE id = 's-plano-1';
+                     INSERT INTO event (uid, env_id, hlc, ts, project_id, work_item_id,
+                                        session_id, type, payload)
+                       VALUES ('u-nh', 'env-a', 1, {t}, {pid}, {wi}, 's-plano-1', 'needs_human',
+                               '{{\"message\":\"Claude needs your permission\"}}');",
+                    t = T + 10,
+                    pid = run.project_id,
+                ))
+                .unwrap();
+        }
+        let r = tick(&hub, &port, T + 60_000).await.unwrap();
+        assert_eq!(r.decisions, 0, "antes do prazo");
+        let r = tick(&hub, &port, T + 10 + super::plan::WAITING_HUMAN_MS)
+            .await
+            .unwrap();
+        assert_eq!(r.decisions, 1);
+        let d = pending_stalls(&hub, run.id);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].number, None);
+        assert_eq!(d[0].options, vec!["assumir", "reiniciar"]);
+        assert!(d[0].text.contains("sessão de plano"), "{d:?}");
+        assert!(d[0].text.contains("needs your permission"), "{d:?}");
+        // Sem repetir enquanto o pedido está pendente; a sessão segue viva.
+        let r = tick(&hub, &port, T + 20 * 60_000).await.unwrap();
+        assert_eq!(r.decisions, 0);
+        assert_eq!(pending_stalls(&hub, run.id).len(), 1);
+        assert_eq!(starts(&port), 1);
+    }
+
+    /// #400: ociosa sem gravar o plano (15 min) e o teto de 60 min.
+    #[tokio::test]
+    async fn sessao_de_plano_ociosa_ou_alem_do_teto_pede_decisao() {
+        // Ociosa: o último evento da sessão é a ociosidade.
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let port = FakePort::default();
+        let run = plan_running(&hub, &port, "idle").await;
+        let r = tick(&hub, &port, T + 14 * 60_000).await.unwrap();
+        assert_eq!(r.decisions, 0);
+        let r = tick(&hub, &port, T + super::plan::IDLE_NO_SAVE_MS)
+            .await
+            .unwrap();
+        assert_eq!(r.decisions, 1);
+        assert!(pending_stalls(&hub, run.id)[0].text.contains("ociosa"));
+        // Rodando (parece trabalhar) além do teto.
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let port = FakePort::default();
+        let run = plan_running(&hub, &port, "running").await;
+        // Dentro do teto, e as mensagens do agente mantêm a sessão rodando.
+        let r = tick(&hub, &port, T + super::plan::PLAN_SESSION_MAX_MS - 1)
+            .await
+            .unwrap();
+        assert_eq!(r.decisions, 0);
+        let r = tick(&hub, &port, T + super::plan::PLAN_SESSION_MAX_MS)
+            .await
+            .unwrap();
+        assert_eq!(r.decisions, 1);
+        assert!(pending_stalls(&hub, run.id)[0].text.contains("60 min"));
+    }
+
+    /// #400: "reiniciar" encerra a sessão de plano e o motor inicia outra;
+    /// "assumir" deixa a sessão e dá um prazo novo, sem o pedido voltar na
+    /// hora.
+    #[tokio::test]
+    async fn sessao_de_plano_parada_reiniciar_e_assumir() {
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let port = FakePort::default();
+        let run = plan_running(&hub, &port, "running").await;
+        let t1 = T + super::plan::PLAN_SESSION_MAX_MS;
+        tick(&hub, &port, t1).await.unwrap();
+        let d = pending_stalls(&hub, run.id).remove(0);
+        // Assumir: a sessão fica; o prazo conta da resposta.
+        {
+            let h = hub.lock();
+            let d = h
+                .answer_epic_decision(d.id, "assumir", "fulano", t1 + 1)
+                .unwrap();
+            let r = h.epic_run(run.id).unwrap().unwrap();
+            assert_eq!(
+                super::super::rpc::apply_answer(&h, &r, &d, None, t1 + 1).unwrap(),
+                None
+            );
+            assert_eq!(r.plan_session.as_deref(), Some("s-plano-1"));
+        }
+        let r = tick(&hub, &port, t1 + 2 * 60_000).await.unwrap();
+        assert_eq!(r.decisions, 0);
+        assert_eq!(starts(&port), 1);
+        // Passado o teto outra vez, pede de novo; agora reinicia.
+        let t2 = t1 + 1 + super::plan::PLAN_SESSION_MAX_MS;
+        let r = tick(&hub, &port, t2).await.unwrap();
+        assert_eq!(r.decisions, 1);
+        let d = pending_stalls(&hub, run.id).remove(0);
+        {
+            let h = hub.lock();
+            let d = h
+                .answer_epic_decision(d.id, "reiniciar", "fulano", t2 + 1)
+                .unwrap();
+            let r = h.epic_run(run.id).unwrap().unwrap();
+            assert_eq!(
+                super::super::rpc::apply_answer(&h, &r, &d, None, t2 + 1).unwrap(),
+                Some("s-plano-1".into())
+            );
+            assert_eq!(h.epic_run(run.id).unwrap().unwrap().plan_session, None);
+        }
+        tick(&hub, &port, t2 + 2).await.unwrap();
+        assert_eq!(starts(&port), 2);
     }
 
     /// #341: a sub-issue mesclada leva junto os pedidos pendentes dela; os

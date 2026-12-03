@@ -121,6 +121,7 @@ fn snap(status: EpicRunStatus, plan: Vec<EpicPlanNode>, edges: Vec<EpicPlanEdge>
         handback_at: BTreeMap::new(),
         integration: IntegrationSnap::default(),
         revivals: BTreeMap::new(),
+        stall_floor: 0,
     }
 }
 
@@ -143,6 +144,7 @@ fn with_session(s: &mut Snapshot, n: i64, state: EpicNodeState, sess: SessionSta
             human_input_at: None,
             waiting: None,
             running_at: None,
+            started_at: None,
         },
     );
 }
@@ -1106,6 +1108,7 @@ fn integ_session(s: &mut Snapshot, state: SessionState, idle_min: i64) {
         human_input_at: None,
         waiting: None,
         running_at: None,
+        started_at: None,
     });
 }
 
@@ -1188,6 +1191,73 @@ fn pr_do_epico_aguarda_o_merge_sem_pedir_e_devolve_o_ci() {
         asks(&decide(&s)),
         vec![(None, EpicDecisionOrigin::CiEsgotado, false)]
     );
+}
+
+/// #400: a sessão de integração parada sem avisar vira o pedido
+/// `sem_progresso` da execução.
+#[test]
+fn sessao_de_integracao_parada_pede_decisao() {
+    let ask = (None, EpicDecisionOrigin::SemProgresso, false);
+    // Esperando o humano (permissão): pede depois de 5 min, não antes.
+    let mut s = integrating(EpicRunStatus::Integrando);
+    integ_session(&mut s, SessionState::Running, 0);
+    s.integration.session.as_mut().unwrap().waiting = Some((T - 4 * 60_000, "permissão".into()));
+    assert!(asks(&decide(&s)).is_empty());
+    s.integration.session.as_mut().unwrap().waiting = Some((T - 5 * 60_000, "permissão".into()));
+    assert_eq!(asks(&decide(&s)), vec![ask]);
+    // Já pendente: não repete.
+    s.pending.insert((None, EpicDecisionOrigin::SemProgresso));
+    assert!(asks(&decide(&s)).is_empty());
+    // Respondido pelo teclado depois do pedido: não pede.
+    s.pending.clear();
+    s.integration.session.as_mut().unwrap().human_input_at = Some(T - 60_000);
+    assert!(asks(&decide(&s)).is_empty());
+    // Ociosa sem abrir o PR: 15 min.
+    let mut s = integrating(EpicRunStatus::Integrando);
+    integ_session(&mut s, SessionState::Idle, 14);
+    assert!(asks(&decide(&s)).is_empty());
+    integ_session(&mut s, SessionState::Idle, 15);
+    assert_eq!(asks(&decide(&s)), vec![ask]);
+    // Com o PR aberto a ociosidade é a espera do CI e do merge: não pede.
+    epic_pr(&mut s, "e1", "success", CloseState::default());
+    s.run.status = EpicRunStatus::AguardandoMerge;
+    integ_session(&mut s, SessionState::Idle, 600);
+    assert!(asks(&decide(&s)).is_empty());
+    // Mas o pedido de permissão parado vale com o PR aberto.
+    integ_session(&mut s, SessionState::Running, 0);
+    s.integration.session.as_mut().unwrap().waiting = Some((T - 6 * 60_000, String::new()));
+    assert_eq!(asks(&decide(&s)), vec![ask]);
+    // Respondido (assumir) há 1 min: os prazos contam da resposta.
+    s.stall_floor = T - 60_000;
+    assert!(asks(&decide(&s)).is_empty());
+}
+
+#[test]
+fn sessao_parada_prazos_e_teto() {
+    let x = |state, idle_min: i64, started_min: i64| SessionSnap {
+        state,
+        idle_since: (state == SessionState::Idle).then_some(T - idle_min * 60_000),
+        human_input_at: None,
+        waiting: None,
+        running_at: None,
+        started_at: Some(T - started_min * 60_000),
+    };
+    let stall = |x: &SessionSnap, floor, idle, max| run_session_stall(T, x, "r", floor, idle, max);
+    let max = Some(PLAN_SESSION_MAX_MS);
+    // Rodando e dentro do teto: segue.
+    assert!(stall(&x(SessionState::Running, 0, 59), 0, true, max).is_none());
+    // Teto de duração, mesmo rodando; sem teto, não.
+    assert!(stall(&x(SessionState::Running, 0, 60), 0, true, max)
+        .unwrap()
+        .contains("60 min"));
+    assert!(stall(&x(SessionState::Running, 0, 600), 0, true, None).is_none());
+    // Ociosa: 15 min, e só com `check_idle`.
+    assert!(stall(&x(SessionState::Idle, 14, 20), 0, true, max).is_none());
+    assert!(stall(&x(SessionState::Idle, 15, 20), 0, true, max).is_some());
+    assert!(stall(&x(SessionState::Idle, 15, 20), 0, false, max).is_none());
+    // Depois de "assumir", os prazos recomeçam da resposta.
+    assert!(stall(&x(SessionState::Idle, 90, 90), T - 60_000, true, max).is_none());
+    assert!(stall(&x(SessionState::Idle, 90, 90), T - 15 * 60_000, true, max).is_some());
 }
 
 #[test]
