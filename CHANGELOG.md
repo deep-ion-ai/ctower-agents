@@ -1,5 +1,36 @@
 # Changelog
 
+## [1.13.0](https://github.com/deep-ion-ai/ctower-agents/compare/v1.12.0...v1.13.0) (2026-12-03)
+
+
+### Features
+
+* **core:** coleta dos recursos da máquina (SO, CPU, memória e disco por volume) ([438ef71](https://github.com/deep-ion-ai/ctower-agents/commit/438ef71c2855dcdea7f989d5397eba6b91e03bf4)), closes [#377](https://github.com/deep-ion-ai/ctower-agents/issues/377)
+* **env:** env.resources com máquina, uso pelo Control Tower e processos das sessões ([c619832](https://github.com/deep-ion-ai/ctower-agents/commit/c61983299f54ec1a44ffc7db77da328b59d32685)), closes [#378](https://github.com/deep-ion-ai/ctower-agents/issues/378)
+* **gitlab:** pipelines e discussões do MR no mesmo fluxo ([c5aaedb](https://github.com/deep-ion-ai/ctower-agents/commit/c5aaedba3d029d3a4705ad54fc8dd5d488c85efa)), closes [#134](https://github.com/deep-ion-ai/ctower-agents/issues/134)
+* **hub:** a sessão avisa o hub do gh pr merge pelo hook PostToolUse ([#399](https://github.com/deep-ion-ai/ctower-agents/issues/399)) ([0bd4095](https://github.com/deep-ion-ai/ctower-agents/commit/0bd40951534f50b1924e2ea772c90eb6a8c8174f))
+* **hub:** consulta dirigida aos PRs em revisão da execução de épico ([#403](https://github.com/deep-ion-ai/ctower-agents/issues/403)) ([dab6ef2](https://github.com/deep-ion-ai/ctower-agents/commit/dab6ef2c0773ffd52ccf0f9e2068f1ca619ae76d))
+* **hub:** execução de épico inicia as prontas por onda e caminho crítico ([#398](https://github.com/deep-ion-ai/ctower-agents/issues/398)) ([af7b3f1](https://github.com/deep-ion-ai/ctower-agents/commit/af7b3f1041cc3e10b3b306255a6f8d0631d3f8be))
+* **hub:** retrato dos recursos de cada ambiente e hub.resources.get ([1fdeb01](https://github.com/deep-ion-ai/ctower-agents/commit/1fdeb01fe2a1b13297b0b7881b56e3f4a46834cf)), closes [#379](https://github.com/deep-ion-ai/ctower-agents/issues/379)
+* **hub:** sinais de saúde disco_baixo e memoria_alta ([a1ada91](https://github.com/deep-ion-ai/ctower-agents/commit/a1ada91ba1ef91d233e79f6c08330128c15e6f54)), closes [#380](https://github.com/deep-ion-ai/ctower-agents/issues/380)
+* recursos da máquina — disco, memória e CPU dos ambientes e do hub (épico [#376](https://github.com/deep-ion-ai/ctower-agents/issues/376)) ([566997c](https://github.com/deep-ion-ai/ctower-agents/commit/566997c485e33bf427790d71ae57f482b16d3c3a))
+* **sessions,ui:** "Enviar ao agente" com checks e review ([f110ba7](https://github.com/deep-ion-ai/ctower-agents/commit/f110ba7138bb23d8958c9ea2a8bc279de47ab74f)), closes [#132](https://github.com/deep-ion-ai/ctower-agents/issues/132)
+* **ui:** checks e threads na revisão do item, com o log do job sob demanda ([b8c7d6e](https://github.com/deep-ion-ai/ctower-agents/commit/b8c7d6e7bb2cf1bf7e3824c57edde9f0be348b13)), closes [#131](https://github.com/deep-ion-ai/ctower-agents/issues/131)
+* **ui:** recursos de todos os ambientes na Manutenção e seção Recursos do hub ([a772b89](https://github.com/deep-ion-ai/ctower-agents/commit/a772b89e8a2562f690e73cb69e034026658e4903)), closes [#382](https://github.com/deep-ion-ai/ctower-agents/issues/382)
+* **ui:** seção Recursos no detalhe do ambiente ([e367bfc](https://github.com/deep-ion-ai/ctower-agents/commit/e367bfc31fb8bb40cb15d5371024ca3a47401400)), closes [#381](https://github.com/deep-ion-ai/ctower-agents/issues/381)
+
+
+### Bug Fixes
+
+* **app:** hub.resources.get, hub.workitem.pr_feedback e check_log no gate do app ([716d347](https://github.com/deep-ion-ai/ctower-agents/commit/716d34763bd1aea783e597182a33caa1d375d2a6))
+* correções do code-review do épico [#136](https://github.com/deep-ion-ai/ctower-agents/issues/136) ([6b38e2f](https://github.com/deep-ion-ai/ctower-agents/commit/6b38e2f485f49d30a2ded83f8e46ff357c9b9d40))
+* correções do code-review do épico [#376](https://github.com/deep-ion-ai/ctower-agents/issues/376) ([c845f2b](https://github.com/deep-ion-ai/ctower-agents/commit/c845f2b17ab3bffdbfcf9c651536a0b661ba810c))
+* **hub:** execução de épico não trava com sub-issue já mesclada na wip ([#395](https://github.com/deep-ion-ai/ctower-agents/issues/395)) ([cb1badd](https://github.com/deep-ion-ai/ctower-agents/commit/cb1badd403d71e8a8b7ca593d4b2cf6da3a6947d))
+* **hub:** execução nova de épico já integrado confere a wip e só conclui pelo próprio PR ([20ed3e0](https://github.com/deep-ion-ai/ctower-agents/commit/20ed3e04c8e35457f2d958b8f7b889eb7307a11d)), closes [#396](https://github.com/deep-ion-ai/ctower-agents/issues/396)
+* **hub:** issue alterada na execução de épico não dispara com comentário ou PR ligado ([#397](https://github.com/deep-ion-ai/ctower-agents/issues/397)) ([cd97eed](https://github.com/deep-ion-ai/ctower-agents/commit/cd97eede90af3273697414503747eb27ecd212f4))
+* **hub:** sessão de plano parada gera pedido e o disparo checa o ambiente ([#400](https://github.com/deep-ion-ai/ctower-agents/issues/400)) ([e0bb3b0](https://github.com/deep-ion-ai/ctower-agents/commit/e0bb3b08c42f72fa244f6a6daaa8c0c381c2413c))
+* **sync:** relê pelo número todo PR aberto no espelho ([#349](https://github.com/deep-ion-ai/ctower-agents/issues/349)) ([488962a](https://github.com/deep-ion-ai/ctower-agents/commit/488962a4ea0c810a4b6aa05e5d3f6c81aaf179fb))
+
 ## [1.12.0](https://github.com/deep-ion-ai/ctower-agents/compare/v1.11.1...v1.12.0) (2026-11-28)
 
 
