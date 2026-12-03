@@ -153,6 +153,7 @@ str_enum!(EpicDecisionOrigin, "epic_decision_origin", {
     ConflitoRebase => "conflito_rebase",
     IssueAlterada => "issue_alterada",
     PlanoFalhou => "plano_falhou",
+    WipConflito => "wip_conflito",
 });
 
 // Como o agente executa o trabalho: direto na sessão (`native`) ou delegando

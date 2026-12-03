@@ -102,6 +102,10 @@ impl EpicDecisionOrigin {
             // A sessão de plano não gravou o plano (#341): cancelar é a
             // ação da execução.
             PlanoFalhou => &["tentar_de_novo"],
+            // A `wip` do épico conflita com a base na preparação da execução
+            // (#396): o motor confere de novo depois da correção, ou segue com
+            // ela atrás da base (a integração resolve no fim).
+            WipConflito => &["conferir_de_novo", "seguir"],
         }
     }
 }
@@ -241,8 +245,15 @@ mod tests {
             EpicDecisionOrigin::PlanoFalhou.options(),
             &["tentar_de_novo"]
         );
+        assert_eq!(
+            EpicDecisionOrigin::WipConflito.options(),
+            &["conferir_de_novo", "seguir"]
+        );
         for o in EpicDecisionOrigin::ALL {
-            if *o != EpicDecisionOrigin::PlanoFalhou {
+            if !matches!(
+                o,
+                EpicDecisionOrigin::PlanoFalhou | EpicDecisionOrigin::WipConflito
+            ) {
                 assert!(o.options().contains(&"replanejar"));
             }
         }

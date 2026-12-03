@@ -67,6 +67,12 @@ pub struct EpicRun {
     /// Sessão de integração em andamento (#302); `None` = nenhuma.
     #[serde(default)]
     pub integration_session: Option<String>,
+    /// Piso do PR de integração (#396): o maior número de PR do épico já
+    /// fechado ou mesclado quando a execução nasceu. Um PR `wip → base`
+    /// mesclado com número até ele é de uma execução anterior e não conclui
+    /// esta. `None` = sem piso (execução anterior à coluna, ou épico sem PR).
+    #[serde(default)]
+    pub integration_pr_floor: Option<i64>,
     /// Motivo da pausa ou do estacionamento.
     pub paused_reason: Option<String>,
     /// Estacionada: quando o motor retoma (ms).
@@ -388,7 +394,7 @@ const RUN_COLS: &str = "r.id, r.project_id, p.gh_owner, p.gh_repo, r.epic, r.env
                         r.plan_version, r.max_parallel, r.code_review, r.started_by, \
                         r.plan_session, r.paused_reason, r.resume_at, r.created_at, \
                         r.updated_at, r.ended_at, r.plan_model, r.plan_effort, \
-                        r.integration_session";
+                        r.integration_session, r.integration_pr_floor";
 const RUN_FROM: &str = "epic_run r JOIN project p ON p.id = r.project_id";
 const NODE_COLS: &str = "run_id, number, state, prev_state, session_id, worktree, pr, attempts, \
                          assumed_since, reason, rebase_head, rebase_at, updated_at";
@@ -432,6 +438,7 @@ fn row_to_run(r: &Row) -> rusqlite::Result<EpicRun> {
         plan_model: r.get(17)?,
         plan_effort: r.get(18)?,
         integration_session: r.get(19)?,
+        integration_pr_floor: r.get(20)?,
     })
 }
 
@@ -599,10 +606,19 @@ impl Hub {
                 n.epic, r.status
             )));
         }
+        // PRs do épico que já terminaram são de execuções anteriores (#396).
+        let floor: Option<i64> = self.conn.query_row(
+            "SELECT max(pc.number) FROM pr_cache pc
+               JOIN work_item w ON w.id = pc.work_item_id
+              WHERE w.project_id = ?1 AND w.gh_number = ?2 AND pc.state <> 'open'",
+            params![n.project_id, n.epic],
+            |r| r.get(0),
+        )?;
         self.conn.execute(
             "INSERT INTO epic_run (project_id, epic, env_id, status, max_parallel, started_by,
-                                   created_at, updated_at, plan_model, plan_effort)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9)",
+                                   created_at, updated_at, plan_model, plan_effort,
+                                   integration_pr_floor)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10)",
             params![
                 n.project_id,
                 n.epic,
@@ -612,7 +628,8 @@ impl Hub {
                 n.started_by,
                 now,
                 n.plan_model,
-                n.plan_effort
+                n.plan_effort,
+                floor
             ],
         )?;
         self.require_epic_run(self.conn.last_insert_rowid())
@@ -1598,6 +1615,16 @@ impl Hub {
     }
 
     /// O último evento `kind` do nó na execução (ms).
+    /// O último evento `kind` da execução, de qualquer nó ou dela mesma
+    /// (#396: o `wip_ready` da preparação).
+    pub fn epic_run_event_at(&self, run_id: i64, kind: &str) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT max(at) FROM epic_run_event WHERE run_id = ?1 AND kind = ?2",
+            params![run_id, kind],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn epic_node_event_at(&self, run_id: i64, number: i64, kind: &str) -> Result<Option<i64>> {
         Ok(self.conn.query_row(
             "SELECT max(at) FROM epic_run_event WHERE run_id = ?1 AND number = ?2 AND kind = ?3",
@@ -1977,6 +2004,37 @@ mod tests {
         )
         .unwrap();
         hub.approve_epic_plan(run.id, &approval(1), 3).unwrap()
+    }
+
+    /// #396: a execução nasce com o piso do PR de integração: o maior PR do
+    /// épico já fechado ou mesclado. PR aberto e PR de outro item não contam.
+    #[test]
+    fn piso_do_pr_de_integracao_na_criacao() {
+        let (hub, pid) = hub();
+        let r = hub.create_epic_run(&new_run(pid, 10, "env-a"), 1).unwrap();
+        assert_eq!(r.integration_pr_floor, None);
+        hub.set_epic_run_status(r.id, EpicRunStatus::Cancelado, None, None, 2)
+            .unwrap();
+        hub.conn
+            .execute_batch(&format!(
+                "INSERT INTO work_item (project_id, gh_number, kind, status, branch, created_at)
+                   VALUES ({pid}, 10, 'epic', 'em_execucao', 'wip/10-x', 1),
+                          ({pid}, 11, 'issue', 'em_execucao', 'feat/11', 1);
+                 INSERT INTO pr_cache (project_id, number, work_item_id, head, base, state, url,
+                                       updated_at, synced_at)
+                   SELECT {pid}, n, w.id, h, b, s, '', 1, 1
+                     FROM (SELECT 20 AS n, 10 AS g, 'wip/10-x' AS h, 'develop' AS b,
+                                  'merged' AS s
+                           UNION ALL SELECT 22, 10, 'wip/10-x', 'develop', 'closed'
+                           UNION ALL SELECT 25, 10, 'wip/10-x', 'develop', 'open'
+                           UNION ALL SELECT 30, 11, 'feat/11', 'wip/10-x', 'merged') x
+                     JOIN work_item w ON w.project_id = {pid} AND w.gh_number = x.g;"
+            ))
+            .unwrap();
+        let r = hub.create_epic_run(&new_run(pid, 10, "env-a"), 3).unwrap();
+        assert_eq!(r.integration_pr_floor, Some(22));
+        let r = hub.epic_run(r.id).unwrap().unwrap();
+        assert_eq!(r.integration_pr_floor, Some(22));
     }
 
     #[test]
@@ -2602,6 +2660,7 @@ mod tests {
                      ALTER TABLE env DROP COLUMN resources;
                      ALTER TABLE env DROP COLUMN resources_reported_at;
                      DROP TABLE epic_run_log;
+                     ALTER TABLE epic_run DROP COLUMN integration_pr_floor;
                      PRAGMA user_version = 48;",
                     e.id
                 ))

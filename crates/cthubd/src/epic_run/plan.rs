@@ -154,8 +154,9 @@ pub struct IntegrationSnap {
     pub session: Option<SessionSnap>,
     /// PR do épico (`wip` → base) aberto, com o fechamento.
     pub open: Option<Closing>,
-    /// PR do épico mesclado na base.
-    pub merged: bool,
+    /// PR do épico desta execução mesclado na base (o número). O de uma
+    /// execução anterior, até o piso da execução, não conta (#396).
+    pub merged: Option<i64>,
 }
 
 /// Fotografia de uma execução para uma decisão.
@@ -738,30 +739,35 @@ fn integration_step(s: &Snapshot, status: EpicRunStatus, exhausted: bool, out: &
     let i = &s.integration;
     let epic = format!("{}/{}#{}", s.run.owner, s.run.repo, s.run.epic);
     let sess_id = s.run.integration_session.clone();
-    let live = i.session.as_ref().is_some_and(|x| x.state.is_live());
     let status_to = |to: EpicRunStatus, message: String| Action::Status {
         to,
         reason: None,
         resume_at: None,
         message,
     };
-    if i.merged {
+    if let Some(pr) = i.merged {
         if status == EpicRunStatus::Integrando {
             out.actions.push(status_to(
                 EpicRunStatus::AguardandoMerge,
-                format!("{epic}: PR do épico aberto"),
+                format!("{epic}: PR #{pr} do épico aberto"),
             ));
+        }
+        // A sessão de integração termina antes (#396): o `concluido` vem
+        // depois do `integration_ended`, no ciclo seguinte, também com a
+        // sessão já parada.
+        if let Some(id) = sess_id {
+            out.actions.push(Action::EndIntegration {
+                session_id: id,
+                message: format!(
+                    "{epic}: PR #{pr} do épico mesclado; a sessão de integração foi encerrada"
+                ),
+            });
+            return;
         }
         out.actions.push(status_to(
             EpicRunStatus::Concluido,
-            format!("{epic}: o PR do épico foi mesclado; execução concluída"),
+            format!("{epic}: o PR #{pr} do épico foi mesclado; execução concluída"),
         ));
-        if let Some(id) = sess_id.filter(|_| live) {
-            out.actions.push(Action::EndIntegration {
-                session_id: id,
-                message: format!("{epic}: a sessão de integração foi encerrada"),
-            });
-        }
         return;
     }
     if let Some(c) = &i.open {

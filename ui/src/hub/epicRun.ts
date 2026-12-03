@@ -213,6 +213,7 @@ export const ORIGIN_TEXT: Record<EpicDecisionOrigin, string> = {
   conflito_rebase: "o rebase na wip não andou",
   issue_alterada: "a sub-issue mudou depois do plano",
   plano_falhou: "a sessão de plano não gravou o plano",
+  wip_conflito: "a wip do épico conflita com a base",
 };
 
 /** Texto e explicação de cada resposta. */
@@ -232,6 +233,14 @@ export const OPTION_TEXT: Record<string, { label: string; hint: string }> = {
   tentar_de_novo: {
     label: "Tentar de novo",
     hint: "Abre outra sessão de plano. Corrija antes o motivo; para desistir, cancele a execução.",
+  },
+  conferir_de_novo: {
+    label: "Conferir de novo",
+    hint: "Traga a base para a wip resolvendo o conflito; o motor confere a branch outra vez antes do plano.",
+  },
+  seguir: {
+    label: "Seguir assim",
+    hint: "O plano e as sub-issues saem da wip atrás da base; a sessão de integração resolve o conflito no fim.",
   },
 };
 

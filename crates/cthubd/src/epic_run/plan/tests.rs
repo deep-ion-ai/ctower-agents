@@ -24,6 +24,7 @@ fn run(status: EpicRunStatus) -> EpicRun {
         plan_model: None,
         plan_effort: None,
         integration_session: None,
+        integration_pr_floor: None,
         paused_reason: None,
         resume_at: None,
         created_at: 0,
@@ -1139,9 +1140,29 @@ fn pr_do_epico_aguarda_o_merge_sem_pedir_e_devolve_o_ci() {
 fn merge_do_epico_conclui_e_fechado_sem_merge_recomeca() {
     let mut s = integrating(EpicRunStatus::AguardandoMerge);
     integ_session(&mut s, SessionState::Idle, 1);
-    s.integration.merged = true;
+    s.integration.merged = Some(20);
+    // #396: primeiro a sessão de integração termina; a conclusão vem depois.
+    let o = decide(&s);
+    assert_eq!(status_to(&o), vec![]);
+    assert!(has(&o, |a| matches!(a, Action::EndIntegration { .. })));
+    // Sessão já parada também é encerrada (o `integration_ended` sai).
+    integ_session(&mut s, SessionState::Exited, 0);
+    let o = decide(&s);
+    assert_eq!(status_to(&o), vec![]);
+    assert!(has(&o, |a| matches!(a, Action::EndIntegration { .. })));
+    // Sem a sessão: conclui.
+    s.run.integration_session = None;
+    s.integration.session = None;
     let o = decide(&s);
     assert_eq!(status_to(&o), vec![(EpicRunStatus::Concluido, None)]);
+    assert!(!has(&o, |a| matches!(a, Action::EndIntegration { .. })));
+    // Em integrando, com o PR mesclado no mesmo ciclo: passa por
+    // aguardando_merge e encerra a sessão, sem concluir ainda.
+    let mut s = integrating(EpicRunStatus::Integrando);
+    integ_session(&mut s, SessionState::Running, 0);
+    s.integration.merged = Some(20);
+    let o = decide(&s);
+    assert_eq!(status_to(&o), vec![(EpicRunStatus::AguardandoMerge, None)]);
     assert!(has(&o, |a| matches!(a, Action::EndIntegration { .. })));
     // PR fechado sem merge: volta a integrando.
     let mut s = integrating(EpicRunStatus::AguardandoMerge);

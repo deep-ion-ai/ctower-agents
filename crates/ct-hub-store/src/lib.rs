@@ -1128,6 +1128,13 @@ CREATE TABLE epic_run_log (
 );
 CREATE INDEX epic_run_log_run ON epic_run_log (run_id, id);
 "#,
+    // 53: piso do PR de integração da execução de épico (#396): o maior
+    // número de PR já fechado ou mesclado do épico quando a execução nasceu.
+    // PR mesclado com número até ele é de uma execução anterior e não
+    // conclui esta. Nulo (execuções antigas) = sem piso.
+    r#"
+ALTER TABLE epic_run ADD COLUMN integration_pr_floor INTEGER;
+"#,
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -5786,7 +5793,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, HUB_MIGRATIONS.len() as i64);
-        assert_eq!(v, 52);
+        assert_eq!(v, 53);
         let k = hub.env_pubkey("env-nb").unwrap().unwrap();
         assert_eq!(k.pubkey, "age1chave");
         assert_eq!(k.delivered.as_deref(), Some("age1chave"));
