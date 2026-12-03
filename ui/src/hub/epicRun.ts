@@ -9,11 +9,32 @@ import type {
   EpicPlan,
   EpicRun,
   EpicRunStatus,
+  HubAssignment,
   HubEnv,
 } from "../protocol/hub-gen";
 
 /** Protocolo do hub com a execução de épico (`hub.epic_run.*`). */
 export const EPIC_RUN_PROTOCOL = "1.26";
+
+/** Protocolo do ambiente com a sessão de plano (`PLAN_PROTOCOL` do motor). */
+export const EPIC_PLAN_PROTOCOL: [number, number] = [2, 25];
+
+function protocolAtLeast(v: string | null | undefined, min: [number, number]): boolean {
+  const m = /^(\d+)\.(\d+)/.exec((v ?? "").trim());
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  return a > min[0] || (a === min[0] && b >= min[1]);
+}
+
+/**
+ * Os ambientes em que dá para disparar a execução do épico (#400): com o
+ * projeto atribuído, online e com o protocolo da sessão de plano. O hub
+ * recusa os outros em `hub.epic_run.start`.
+ */
+export function runnableEnvs(envs: HubEnv[], assignments: Pick<HubAssignment, "env_id">[]): HubEnv[] {
+  const assigned = new Set(assignments.map((a) => a.env_id));
+  return envs.filter((e) => assigned.has(e.env_id) && e.online && protocolAtLeast(e.protocol, EPIC_PLAN_PROTOCOL));
+}
 
 export const RUN_STATUS_TEXT: Record<EpicRunStatus, string> = {
   planejando: "Planejando",
@@ -103,10 +124,55 @@ export function blockersOf(plan: EpicPlan): Map<number, number[]> {
 }
 
 /**
+ * Quantas sub-issues do plano cada nó destrava (descendentes no grafo de
+ * bloqueio, sem contar ele mesmo): o segundo critério da ordem de início do
+ * motor (#398).
+ */
+export function unlocks(plan: EpicPlan): Map<number, number> {
+  const inPlan = new Set(plan.nodes.map((n) => n.number));
+  const dependents = new Map<number, number[]>();
+  for (const e of plan.edges) {
+    if (!inPlan.has(e.number) || !inPlan.has(e.blocker) || e.number === e.blocker) continue;
+    const l = dependents.get(e.blocker) ?? [];
+    l.push(e.number);
+    dependents.set(e.blocker, l);
+  }
+  const out = new Map<number, number>();
+  for (const { number: n } of plan.nodes) {
+    const seen = new Set<number>();
+    const stack = [n];
+    while (stack.length) {
+      const x = stack.pop()!;
+      for (const d of dependents.get(x) ?? []) {
+        if (d !== n && !seen.has(d)) {
+          seen.add(d);
+          stack.push(d);
+        }
+      }
+    }
+    out.set(n, seen.size);
+  }
+  return out;
+}
+
+/**
+ * Todas as sub-issues têm área em comum duas a duas: o motor roda uma por
+ * vez, qualquer que seja o paralelismo escolhido (#398).
+ */
+export function serialOnly(plan: EpicPlan): boolean {
+  const n = plan.nodes.length;
+  if (n < 2) return false;
+  const over = overlaps(plan);
+  return plan.nodes.every((x) => (over.get(x.number)?.with.length ?? 0) === n - 1);
+}
+
+/**
  * Ondas do plano: onda 1 = sem bloqueante dentro do plano; cada nó fica uma
  * onda depois do bloqueante mais tardio. Bloqueante fora do plano não conta
  * (o motor espera o merge dele na base). Ciclo: os nós dele ficam numa onda
- * final, para a tela não sumir com eles. Dentro da onda, a ordem do plano.
+ * final, para a tela não sumir com eles. Dentro da onda, a ordem prevista
+ * de início do motor (#398): primeiro a que destrava mais sub-issues,
+ * depois a posição no plano.
  */
 export function waves(plan: EpicPlan): number[][] {
   const order = plan.nodes.map((n) => n.number);
@@ -143,7 +209,14 @@ export function waves(plan: EpicPlan): number[][] {
     if (d === CYCLE) cyc.push(n);
     else out[d].push(n);
   }
-  const res = out.filter((w) => w.length > 0);
+  const un = unlocks(plan);
+  const pos = new Map(plan.nodes.map((n, i) => [n.number, [n.position, i] as const]));
+  const byStart = (a: number, b: number) => {
+    const [pa, ia] = pos.get(a)!;
+    const [pb, ib] = pos.get(b)!;
+    return (un.get(b) ?? 0) - (un.get(a) ?? 0) || pa - pb || ia - ib;
+  };
+  const res = out.filter((w) => w.length > 0).map((w) => w.sort(byStart));
   if (cyc.length) res.push(cyc);
   return res;
 }
@@ -213,6 +286,7 @@ export const ORIGIN_TEXT: Record<EpicDecisionOrigin, string> = {
   conflito_rebase: "o rebase na wip não andou",
   issue_alterada: "a sub-issue mudou depois do plano",
   plano_falhou: "a sessão de plano não gravou o plano",
+  wip_conflito: "a wip do épico conflita com a base",
 };
 
 /** Texto e explicação de cada resposta. */
@@ -227,11 +301,22 @@ export const OPTION_TEXT: Record<string, { label: string; hint: string }> = {
   },
   assumir: { label: "Assumir", hint: "Você entra na sessão; o motor não manda nada até você devolver." },
   mais_tentativas: { label: "Mais tentativas", hint: "Zera as tentativas de correção do CI e volta a acompanhar o PR." },
-  reiniciar: { label: "Reiniciar a sessão", hint: "Encerra a sessão atual; a sub-issue começa de novo." },
+  reiniciar: {
+    label: "Reiniciar a sessão",
+    hint: "Encerra a sessão atual e o motor inicia outra (a sub-issue, o plano ou a integração recomeça).",
+  },
   manter: { label: "Manter o plano", hint: "Aceita a mudança da sub-issue e segue com o plano aprovado." },
   tentar_de_novo: {
     label: "Tentar de novo",
     hint: "Abre outra sessão de plano. Corrija antes o motivo; para desistir, cancele a execução.",
+  },
+  conferir_de_novo: {
+    label: "Conferir de novo",
+    hint: "Traga a base para a wip resolvendo o conflito; o motor confere a branch outra vez antes do plano.",
+  },
+  seguir: {
+    label: "Seguir assim",
+    hint: "O plano e as sub-issues saem da wip atrás da base; a sessão de integração resolve o conflito no fim.",
   },
 };
 

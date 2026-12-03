@@ -67,6 +67,12 @@ pub struct EpicRun {
     /// Sessão de integração em andamento (#302); `None` = nenhuma.
     #[serde(default)]
     pub integration_session: Option<String>,
+    /// Piso do PR de integração (#396): o maior número de PR do épico já
+    /// fechado ou mesclado quando a execução nasceu. Um PR `wip → base`
+    /// mesclado com número até ele é de uma execução anterior e não conclui
+    /// esta. `None` = sem piso (execução anterior à coluna, ou épico sem PR).
+    #[serde(default)]
+    pub integration_pr_floor: Option<i64>,
     /// Motivo da pausa ou do estacionamento.
     pub paused_reason: Option<String>,
     /// Estacionada: quando o motor retoma (ms).
@@ -268,6 +274,8 @@ pub struct EpicSessionInfo {
     pub cwd: String,
     /// Último evento de estado da sessão (os hooks do agente).
     pub last_event_at: i64,
+    /// Quando a sessão começou (ms, relógio do ambiente).
+    pub started_at: i64,
 }
 
 /// Resposta do pedido que o próprio motor encerrou: a sub-issue foi
@@ -310,6 +318,53 @@ pub struct EpicRunEvent {
     pub message: String,
 }
 
+/// Nível de uma linha do log do motor ([`EpicRunLog`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum EpicRunLogLevel {
+    Aviso,
+    /// O ciclo da execução falhou: o motor não avança.
+    Erro,
+}
+
+impl EpicRunLogLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EpicRunLogLevel::Aviso => "aviso",
+            EpicRunLogLevel::Erro => "erro",
+        }
+    }
+}
+
+impl std::str::FromStr for EpicRunLogLevel {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s {
+            "aviso" => Ok(EpicRunLogLevel::Aviso),
+            "erro" => Ok(EpicRunLogLevel::Erro),
+            o => Err(format!("nível de log inválido: {o}")),
+        }
+    }
+}
+
+/// Uma linha do log do motor de uma execução (#395): o aviso ou erro do
+/// ciclo, com a primeira e a última ocorrência e quantas vezes repetiu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct EpicRunLog {
+    pub id: i64,
+    pub run_id: i64,
+    pub level: EpicRunLogLevel,
+    /// Texto do erro (pt-BR).
+    pub message: String,
+    pub first_at: i64,
+    pub last_at: i64,
+    pub count: u32,
+    /// Quando o ciclo voltou a passar; `None` = ainda ativo.
+    pub resolved_at: Option<i64>,
+}
+
 fn clip(s: &str, max: usize) -> String {
     let t = s.trim();
     match t.char_indices().nth(max) {
@@ -341,13 +396,27 @@ const RUN_COLS: &str = "r.id, r.project_id, p.gh_owner, p.gh_repo, r.epic, r.env
                         r.plan_version, r.max_parallel, r.code_review, r.started_by, \
                         r.plan_session, r.paused_reason, r.resume_at, r.created_at, \
                         r.updated_at, r.ended_at, r.plan_model, r.plan_effort, \
-                        r.integration_session";
+                        r.integration_session, r.integration_pr_floor";
 const RUN_FROM: &str = "epic_run r JOIN project p ON p.id = r.project_id";
 const NODE_COLS: &str = "run_id, number, state, prev_state, session_id, worktree, pr, attempts, \
                          assumed_since, reason, rebase_head, rebase_at, updated_at";
 const DECISION_COLS: &str = "id, run_id, number, origin, text, options, answer, created_at, \
                              answered_at, answered_by";
 const ACTIVE: &str = "status NOT IN ('concluido', 'cancelado')";
+const LOG_COLS: &str = "id, run_id, level, message, first_at, last_at, count, resolved_at";
+
+fn row_to_log(r: &Row) -> rusqlite::Result<EpicRunLog> {
+    Ok(EpicRunLog {
+        id: r.get(0)?,
+        run_id: r.get(1)?,
+        level: enum_col(r, 2)?,
+        message: r.get(3)?,
+        first_at: r.get(4)?,
+        last_at: r.get(5)?,
+        count: r.get::<_, i64>(6)?.clamp(0, u32::MAX as i64) as u32,
+        resolved_at: r.get(7)?,
+    })
+}
 
 fn row_to_run(r: &Row) -> rusqlite::Result<EpicRun> {
     Ok(EpicRun {
@@ -371,6 +440,7 @@ fn row_to_run(r: &Row) -> rusqlite::Result<EpicRun> {
         plan_model: r.get(17)?,
         plan_effort: r.get(18)?,
         integration_session: r.get(19)?,
+        integration_pr_floor: r.get(20)?,
     })
 }
 
@@ -538,10 +608,19 @@ impl Hub {
                 n.epic, r.status
             )));
         }
+        // PRs do épico que já terminaram são de execuções anteriores (#396).
+        let floor: Option<i64> = self.conn.query_row(
+            "SELECT max(pc.number) FROM pr_cache pc
+               JOIN work_item w ON w.id = pc.work_item_id
+              WHERE w.project_id = ?1 AND w.gh_number = ?2 AND pc.state <> 'open'",
+            params![n.project_id, n.epic],
+            |r| r.get(0),
+        )?;
         self.conn.execute(
             "INSERT INTO epic_run (project_id, epic, env_id, status, max_parallel, started_by,
-                                   created_at, updated_at, plan_model, plan_effort)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9)",
+                                   created_at, updated_at, plan_model, plan_effort,
+                                   integration_pr_floor)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10)",
             params![
                 n.project_id,
                 n.epic,
@@ -551,7 +630,8 @@ impl Hub {
                 n.started_by,
                 now,
                 n.plan_model,
-                n.plan_effort
+                n.plan_effort,
+                floor
             ],
         )?;
         self.require_epic_run(self.conn.last_insert_rowid())
@@ -900,7 +980,8 @@ impl Hub {
     /// Aprova o rascunho mais recente: congela as arestas ativas do projeto
     /// entre os nós e seus bloqueantes, marca a versão aprovada anterior como
     /// substituída, grava o paralelismo e o `/code-review` escolhidos, cria
-    /// os nós novos (`pendente`) e leva a execução a `executando`. Os nós
+    /// os nós novos (`pendente`, ou `mesclada` com o PR se a sub-issue já
+    /// tem PR mesclado na `wip`, #395) e leva a execução a `executando`. Os nós
     /// fora do novo plano que ainda não começaram saem; os demais ficam. Todo
     /// nó precisa de modelo.
     pub fn approve_epic_plan(&self, run_id: i64, a: &EpicApproval, now: i64) -> Result<EpicRun> {
@@ -983,12 +1064,24 @@ impl Hub {
                 )?;
             }
         }
+        let merged = self.merged_in_wip(&run, &numbers)?;
         for n in &numbers {
             self.conn.execute(
                 "INSERT INTO epic_node (run_id, number, state, updated_at)
                  VALUES (?1, ?2, ?3, ?4) ON CONFLICT (run_id, number) DO NOTHING",
                 params![run_id, n, EpicNodeState::Pendente.as_str(), now],
             )?;
+            // Já mesclada na `wip` fora do motor (#395): nasce `mesclada`.
+            // Só o nó parado e sem sessão; o com sessão o motor encerra.
+            if let Some(pr) = merged.get(n) {
+                self.conn.execute(
+                    "UPDATE epic_node SET state = ?3, prev_state = NULL, assumed_since = NULL,
+                            pr = ?4, updated_at = ?5
+                     WHERE run_id = ?1 AND number = ?2 AND session_id IS NULL
+                       AND state IN ('pendente', 'pronta', 'bloqueada')",
+                    params![run_id, n, EpicNodeState::Mesclada.as_str(), pr, now],
+                )?;
+            }
         }
         self.conn.execute(
             "UPDATE epic_run SET status = ?2, plan_version = ?3, max_parallel = ?4,
@@ -1005,6 +1098,34 @@ impl Hub {
         )?;
         tx.commit()?;
         self.require_epic_run(run_id)
+    }
+
+    /// As sub-issues de `numbers` com PR mesclado na `wip` da execução (a
+    /// branch do work item do épico), com o PR mais recente; vazio sem
+    /// `wip`.
+    fn merged_in_wip(&self, run: &EpicRun, numbers: &BTreeSet<i64>) -> Result<BTreeMap<i64, i64>> {
+        let mut out = BTreeMap::new();
+        let Some(wip) = self
+            .find_work_item(&run.owner, &run.repo, run.epic)?
+            .and_then(|w| w.branch)
+        else {
+            return Ok(out);
+        };
+        for n in numbers {
+            let Some(w) = self.find_work_item(&run.owner, &run.repo, *n)? else {
+                continue;
+            };
+            if let Some(pr) = self
+                .prs_for_work_item(w.id)?
+                .into_iter()
+                .filter(|pr| pr.state == ct_core::PrState::Merged && pr.base == wip)
+                .map(|pr| pr.number)
+                .max()
+            {
+                out.insert(*n, pr);
+            }
+        }
+        Ok(out)
     }
 
     /// Muda o modelo e o esforço de uma sub-issue no rascunho do plano
@@ -1434,7 +1555,7 @@ impl Hub {
                                     AND e.type = 'session_state'
                                     AND json_extract(e.payload, '$.to') = 'idle'),
                                  s.last_event_at),
-                        s.cwd, s.last_event_at
+                        s.cwd, s.last_event_at, s.started_at
                  FROM session s WHERE s.id = ?1",
                 [id],
                 |r| {
@@ -1443,6 +1564,7 @@ impl Hub {
                         idle_since: r.get(1)?,
                         cwd: r.get(2)?,
                         last_event_at: r.get(3)?,
+                        started_at: r.get(4)?,
                     })
                 },
             )
@@ -1496,6 +1618,16 @@ impl Hub {
     }
 
     /// O último evento `kind` do nó na execução (ms).
+    /// O último evento `kind` da execução, de qualquer nó ou dela mesma
+    /// (#396: o `wip_ready` da preparação).
+    pub fn epic_run_event_at(&self, run_id: i64, kind: &str) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT max(at) FROM epic_run_event WHERE run_id = ?1 AND kind = ?2",
+            params![run_id, kind],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn epic_node_event_at(&self, run_id: i64, number: i64, kind: &str) -> Result<Option<i64>> {
         Ok(self.conn.query_row(
             "SELECT max(at) FROM epic_run_event WHERE run_id = ?1 AND number = ?2 AND kind = ?3",
@@ -1540,7 +1672,8 @@ impl Hub {
                         number,
                         origin.as_str(),
                         clip(text, LONG_MAX_CHARS),
-                        serde_json::to_string(origin.options()).unwrap_or_else(|_| "[]".into()),
+                        serde_json::to_string(origin.options_for(number))
+                            .unwrap_or_else(|_| "[]".into()),
                         now
                     ],
                 )?;
@@ -1704,6 +1837,95 @@ impl Hub {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+
+    // --- log do motor (#395) ---------------------------------------------
+
+    /// Anota um aviso ou erro do ciclo da execução. A mesma mensagem da
+    /// linha ativa mais recente do nível só soma `count` e move `last_at`;
+    /// outra resolve as ativas do nível e abre uma linha nova. Devolve
+    /// `true` quando abriu linha nova (a mensagem mudou).
+    pub fn note_epic_run_log(
+        &self,
+        run_id: i64,
+        level: EpicRunLogLevel,
+        message: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let message = clip(message, LONG_MAX_CHARS);
+        let tx = self.tx()?;
+        let last: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, message FROM epic_run_log
+                 WHERE run_id = ?1 AND level = ?2 AND resolved_at IS NULL
+                 ORDER BY id DESC LIMIT 1",
+                params![run_id, level.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let new = match last {
+            Some((id, m)) if m == message => {
+                self.conn.execute(
+                    "UPDATE epic_run_log SET count = count + 1, last_at = ?2 WHERE id = ?1",
+                    params![id, now],
+                )?;
+                false
+            }
+            _ => {
+                self.conn.execute(
+                    "UPDATE epic_run_log SET resolved_at = ?3
+                     WHERE run_id = ?1 AND level = ?2 AND resolved_at IS NULL",
+                    params![run_id, level.as_str(), now],
+                )?;
+                self.conn.execute(
+                    "INSERT INTO epic_run_log (run_id, level, message, first_at, last_at)
+                     VALUES (?1, ?2, ?3, ?4, ?4)",
+                    params![run_id, level.as_str(), message, now],
+                )?;
+                true
+            }
+        };
+        tx.commit()?;
+        Ok(new)
+    }
+
+    /// O ciclo da execução voltou a passar: resolve as linhas ativas do log.
+    /// Devolve `true` se havia erro ativo.
+    pub fn resolve_epic_run_log(&self, run_id: i64, now: i64) -> Result<bool> {
+        let had_error = self.epic_run_cycle_error(run_id)?.is_some();
+        self.conn.execute(
+            "UPDATE epic_run_log SET resolved_at = ?2 WHERE run_id = ?1 AND resolved_at IS NULL",
+            params![run_id, now],
+        )?;
+        Ok(had_error)
+    }
+
+    /// O erro ativo do ciclo da execução (o mais recente); `None` = o ciclo
+    /// passa.
+    pub fn epic_run_cycle_error(&self, run_id: i64) -> Result<Option<EpicRunLog>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {LOG_COLS} FROM epic_run_log
+                     WHERE run_id = ?1 AND level = 'erro' AND resolved_at IS NULL
+                     ORDER BY id DESC LIMIT 1"
+                ),
+                params![run_id],
+                row_to_log,
+            )
+            .optional()?)
+    }
+
+    /// As `n` linhas mais recentes do log da execução, da mais nova à mais
+    /// antiga.
+    pub fn epic_run_log(&self, run_id: i64, n: usize) -> Result<Vec<EpicRunLog>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {LOG_COLS} FROM epic_run_log WHERE run_id = ?1 ORDER BY id DESC LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![run_id, n as i64], row_to_log)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }
 
 #[cfg(test)]
@@ -1786,6 +2008,37 @@ mod tests {
         )
         .unwrap();
         hub.approve_epic_plan(run.id, &approval(1), 3).unwrap()
+    }
+
+    /// #396: a execução nasce com o piso do PR de integração: o maior PR do
+    /// épico já fechado ou mesclado. PR aberto e PR de outro item não contam.
+    #[test]
+    fn piso_do_pr_de_integracao_na_criacao() {
+        let (hub, pid) = hub();
+        let r = hub.create_epic_run(&new_run(pid, 10, "env-a"), 1).unwrap();
+        assert_eq!(r.integration_pr_floor, None);
+        hub.set_epic_run_status(r.id, EpicRunStatus::Cancelado, None, None, 2)
+            .unwrap();
+        hub.conn
+            .execute_batch(&format!(
+                "INSERT INTO work_item (project_id, gh_number, kind, status, branch, created_at)
+                   VALUES ({pid}, 10, 'epic', 'em_execucao', 'wip/10-x', 1),
+                          ({pid}, 11, 'issue', 'em_execucao', 'feat/11', 1);
+                 INSERT INTO pr_cache (project_id, number, work_item_id, head, base, state, url,
+                                       updated_at, synced_at)
+                   SELECT {pid}, n, w.id, h, b, s, '', 1, 1
+                     FROM (SELECT 20 AS n, 10 AS g, 'wip/10-x' AS h, 'develop' AS b,
+                                  'merged' AS s
+                           UNION ALL SELECT 22, 10, 'wip/10-x', 'develop', 'closed'
+                           UNION ALL SELECT 25, 10, 'wip/10-x', 'develop', 'open'
+                           UNION ALL SELECT 30, 11, 'feat/11', 'wip/10-x', 'merged') x
+                     JOIN work_item w ON w.project_id = {pid} AND w.gh_number = x.g;"
+            ))
+            .unwrap();
+        let r = hub.create_epic_run(&new_run(pid, 10, "env-a"), 3).unwrap();
+        assert_eq!(r.integration_pr_floor, Some(22));
+        let r = hub.epic_run(r.id).unwrap().unwrap();
+        assert_eq!(r.integration_pr_floor, Some(22));
     }
 
     #[test]
@@ -1977,6 +2230,93 @@ mod tests {
         assert!(hub
             .set_epic_plan_node_agent(run.id, 11, &agent("opus", None))
             .is_err());
+    }
+
+    /// #395: a sub-issue com PR mesclado na `wip` fora do motor nasce
+    /// `mesclada` na aprovação, com o PR; a mesclada em outra base, não.
+    #[test]
+    fn aprovacao_com_sub_issue_ja_mesclada_na_wip() {
+        let (hub, pid) = hub();
+        let epic = hub.ensure_work_item("acme", "acme-web", 10).unwrap();
+        hub.conn()
+            .execute(
+                "UPDATE work_item SET branch = 'wip/10-x' WHERE id = ?1",
+                params![epic],
+            )
+            .unwrap();
+        let w11 = hub.ensure_work_item("acme", "acme-web", 11).unwrap();
+        let w12 = hub.ensure_work_item("acme", "acme-web", 12).unwrap();
+        let pr = |n: i64, wi: i64, base: &str| crate::PrRow {
+            number: n,
+            work_item_id: wi,
+            head: format!("feat/{n}"),
+            base: base.into(),
+            state: ct_core::PrState::Merged,
+            url: String::new(),
+            updated_at: n,
+            head_sha: None,
+        };
+        hub.apply_github(
+            &crate::GithubSnapshot {
+                project_id: pid,
+                prs: vec![pr(13, w11, "wip/10-x"), pr(14, w12, "develop")],
+                synced_at: 1,
+                ..Default::default()
+            },
+            "env-a",
+        )
+        .unwrap();
+        let run = running(&hub, pid);
+        let n11 = hub.epic_node(run.id, 11).unwrap().unwrap();
+        assert_eq!((n11.state, n11.pr), (EpicNodeState::Mesclada, Some(13)));
+        let n12 = hub.epic_node(run.id, 12).unwrap().unwrap();
+        assert_eq!((n12.state, n12.pr), (EpicNodeState::Pendente, None));
+    }
+
+    /// #395: o merge na `wip` é fato, de qualquer estado do nó.
+    #[test]
+    fn no_pendente_vai_direto_para_mesclada() {
+        let (hub, pid) = hub();
+        let run = running(&hub, pid);
+        let n = hub
+            .set_epic_node_state(run.id, 12, EpicNodeState::Mesclada, None, 4)
+            .unwrap();
+        assert_eq!(n.state, EpicNodeState::Mesclada);
+    }
+
+    /// #395: a mesma mensagem soma; outra abre linha nova; o ciclo que volta
+    /// a passar resolve.
+    #[test]
+    fn log_do_motor_soma_repeticoes_e_resolve() {
+        let (hub, pid) = hub();
+        let run = running(&hub, pid);
+        let erro = EpicRunLogLevel::Erro;
+        assert!(!hub.resolve_epic_run_log(run.id, 4).unwrap());
+        assert!(hub.note_epic_run_log(run.id, erro, "falhou A", 5).unwrap());
+        assert!(!hub.note_epic_run_log(run.id, erro, "falhou A", 6).unwrap());
+        assert!(!hub.note_epic_run_log(run.id, erro, "falhou A", 7).unwrap());
+        let e = hub.epic_run_cycle_error(run.id).unwrap().unwrap();
+        assert_eq!(
+            (e.message.as_str(), e.first_at, e.last_at, e.count),
+            ("falhou A", 5, 7, 3)
+        );
+        assert!(hub.note_epic_run_log(run.id, erro, "falhou B", 8).unwrap());
+        let log = hub.epic_run_log(run.id, 10).unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(
+            (log[0].message.as_str(), log[0].resolved_at),
+            ("falhou B", None)
+        );
+        assert_eq!(
+            (log[1].message.as_str(), log[1].resolved_at),
+            ("falhou A", Some(8))
+        );
+        assert!(hub.resolve_epic_run_log(run.id, 9).unwrap());
+        assert!(hub.epic_run_cycle_error(run.id).unwrap().is_none());
+        assert!(!hub.resolve_epic_run_log(run.id, 10).unwrap());
+        // O mesmo erro depois de resolvido abre linha nova.
+        assert!(hub.note_epic_run_log(run.id, erro, "falhou B", 11).unwrap());
+        assert_eq!(hub.epic_run_log(run.id, 10).unwrap().len(), 3);
     }
 
     #[test]
@@ -2323,6 +2663,9 @@ mod tests {
                      DROP TABLE project_delivery;
                      ALTER TABLE env DROP COLUMN resources;
                      ALTER TABLE env DROP COLUMN resources_reported_at;
+                     DROP TABLE epic_run_log;
+                     ALTER TABLE epic_run DROP COLUMN integration_pr_floor;
+                     ALTER TABLE issue_cache DROP COLUMN body_hash;
                      PRAGMA user_version = 48;",
                     e.id
                 ))

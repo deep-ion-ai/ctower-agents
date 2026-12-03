@@ -43,6 +43,13 @@ plan_model: string | null, plan_effort: string | null,
  */
 integration_session: string | null, 
 /**
+ * Piso do PR de integração (#396): o maior número de PR do épico já
+ * fechado ou mesclado quando a execução nasceu. Um PR `wip → base`
+ * mesclado com número até ele é de uma execução anterior e não conclui
+ * esta. `None` = sem piso (execução anterior à coluna, ou épico sem PR).
+ */
+integration_pr_floor: number | null, 
+/**
  * Motivo da pausa ou do estacionamento.
  */
 paused_reason: string | null, 

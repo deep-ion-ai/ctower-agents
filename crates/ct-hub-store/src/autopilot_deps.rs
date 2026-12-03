@@ -141,22 +141,70 @@ pub struct AnalysisRound {
     pub failed_at: Option<i64>,
 }
 
-/// Impressão digital de uma issue da fila: muda quando o título, a
-/// atualização no rastreador (corpo, rótulos, comentários), a prioridade ou
-/// os rótulos mudam. FNV-1a de 64 bits, estável entre versões.
+/// Impressão digital de uma issue da fila do piloto automático: muda quando
+/// o título, a atualização no rastreador (corpo, rótulos, comentários), a
+/// prioridade ou os rótulos mudam. A intenção aqui inclui os comentários;
+/// para a execução de épico, que só quer o texto da issue, veja
+/// [`epic_issue_fingerprint`]. FNV-1a de 64 bits, estável entre versões.
 pub fn issue_fingerprint(
     title: &str,
     updated_at: i64,
     priority: Option<&str>,
     labels: &[String],
 ) -> String {
+    fnv1a(&fingerprint_text(
+        title,
+        &updated_at.to_string(),
+        priority,
+        labels,
+    ))
+}
+
+/// Prefixo da impressão digital da execução de épico. Impressão sem ele é a
+/// antiga (com `updated_at`, anterior a #397): o motor a regrava na primeira
+/// leitura, sem pedir decisão ([`is_epic_fingerprint`]).
+pub const EPIC_FINGERPRINT_PREFIX: &str = "e2:";
+
+/// Impressão digital de uma sub-issue para a execução de épico (#397): só o
+/// que a pergunta "mudou depois da aprovação do plano?" promete (título,
+/// **hash do corpo**, rótulos e prioridade). Sem `updated_at`, que o
+/// rastreador também atualiza com comentário, PR ligado, milestone ou
+/// projeto. `None` quando o espelho ainda não tem o hash do corpo (espelho
+/// anterior à coluna): sem impressão não há comparação, e nada é pedido.
+pub fn epic_issue_fingerprint(
+    title: &str,
+    body_hash: Option<&str>,
+    priority: Option<&str>,
+    labels: &[String],
+) -> Option<String> {
+    let body = body_hash?;
+    Some(format!(
+        "{EPIC_FINGERPRINT_PREFIX}{}",
+        fnv1a(&fingerprint_text(title, body, priority, labels))
+    ))
+}
+
+/// A impressão é da execução de épico (`true`) ou do formato antigo?
+pub fn is_epic_fingerprint(fp: &str) -> bool {
+    fp.starts_with(EPIC_FINGERPRINT_PREFIX)
+}
+
+fn fingerprint_text(
+    title: &str,
+    variable: &str,
+    priority: Option<&str>,
+    labels: &[String],
+) -> String {
     let mut sorted: Vec<&str> = labels.iter().map(String::as_str).collect();
     sorted.sort_unstable();
-    let text = format!(
-        "{title}\u{1f}{updated_at}\u{1f}{}\u{1f}{}",
+    format!(
+        "{title}\u{1f}{variable}\u{1f}{}\u{1f}{}",
         priority.unwrap_or("-"),
         sorted.join("\u{1e}")
-    );
+    )
+}
+
+fn fnv1a(text: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in text.as_bytes() {
         h ^= u64::from(*b);
@@ -623,6 +671,45 @@ mod tests {
         assert_ne!(issue_fingerprint("Tela", 1, Some("p0"), &l), base);
         assert_ne!(issue_fingerprint("Tela", 1, Some("p1"), &l[..1]), base);
         assert_ne!(issue_fingerprint("Tela 2", 1, Some("p1"), &l), base);
+    }
+
+    #[test]
+    fn impressao_do_epico_ignora_atualizacao_e_pega_o_texto() {
+        let l = vec!["bug".to_string(), "ui".to_string()];
+        let base = epic_issue_fingerprint("Tela", Some("b1"), Some("p1"), &l).unwrap();
+        assert!(is_epic_fingerprint(&base));
+        // Ordem dos rótulos não conta.
+        let l2 = vec!["ui".to_string(), "bug".to_string()];
+        assert_eq!(
+            epic_issue_fingerprint("Tela", Some("b1"), Some("p1"), &l2).unwrap(),
+            base
+        );
+        // Título, corpo, rótulo e prioridade contam.
+        assert_ne!(
+            epic_issue_fingerprint("Tela 2", Some("b1"), Some("p1"), &l).unwrap(),
+            base
+        );
+        assert_ne!(
+            epic_issue_fingerprint("Tela", Some("b2"), Some("p1"), &l).unwrap(),
+            base
+        );
+        assert_ne!(
+            epic_issue_fingerprint("Tela", Some("b1"), Some("p0"), &l).unwrap(),
+            base
+        );
+        assert_ne!(
+            epic_issue_fingerprint("Tela", Some("b1"), Some("p1"), &l[..1]).unwrap(),
+            base
+        );
+        // Sem o hash do corpo no espelho, sem impressão.
+        assert_eq!(epic_issue_fingerprint("Tela", None, Some("p1"), &l), None);
+        // A impressão do piloto automático nunca é tomada pela da execução.
+        assert!(!is_epic_fingerprint(&issue_fingerprint(
+            "Tela",
+            1,
+            Some("p1"),
+            &l
+        )));
     }
 
     #[test]

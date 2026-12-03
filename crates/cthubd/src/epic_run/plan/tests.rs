@@ -24,6 +24,7 @@ fn run(status: EpicRunStatus) -> EpicRun {
         plan_model: None,
         plan_effort: None,
         integration_session: None,
+        integration_pr_floor: None,
         paused_reason: None,
         resume_at: None,
         created_at: 0,
@@ -40,7 +41,7 @@ fn pnode(n: i64, areas: &[&str]) -> EpicPlanNode {
         effort: Some("medium".into()),
         areas: areas.iter().map(|a| a.to_string()).collect(),
         reason: String::new(),
-        fingerprint: Some(format!("f{n}")),
+        fingerprint: Some(format!("e2:f{n}")),
     }
 }
 
@@ -120,6 +121,7 @@ fn snap(status: EpicRunStatus, plan: Vec<EpicPlanNode>, edges: Vec<EpicPlanEdge>
         handback_at: BTreeMap::new(),
         integration: IntegrationSnap::default(),
         revivals: BTreeMap::new(),
+        stall_floor: 0,
     }
 }
 
@@ -142,6 +144,7 @@ fn with_session(s: &mut Snapshot, n: i64, state: EpicNodeState, sess: SessionSta
             human_input_at: None,
             waiting: None,
             running_at: None,
+            started_at: None,
         },
     );
 }
@@ -312,6 +315,35 @@ fn inicia_na_ordem_do_plano_ate_o_paralelismo() {
     // Um nó vivo ocupa uma vaga.
     with_session(&mut s, 11, EpicNodeState::EmExecucao, SessionState::Running);
     assert_eq!(starts(&decide(&s)), vec![12]);
+}
+
+/// #398: entre as prontas, a onda vem primeiro, depois quantas sub-issues
+/// o nó destrava, depois a posição. O exemplo da issue: depois do merge da
+/// 11, ficam prontas 12 (onda 2), 13 e 14 (onda 1); a 14 destrava 15 e 16.
+#[test]
+fn inicia_por_onda_e_pelo_que_destrava() {
+    let shared = &["crates/schema/"][..];
+    let plan_nodes = || (11..=16).map(|n| pnode(n, shared)).collect::<Vec<_>>();
+    let edges = || vec![edge(12, 11), edge(15, 14), edge(16, 14)];
+    let mut s = snap(EpicRunStatus::Executando, plan_nodes(), edges());
+    set(&mut s, 11, |x| x.state = EpicNodeState::Mesclada);
+    let o = decide(&s);
+    assert_eq!(starts(&o), vec![14]);
+    for n in [12, 13, 14] {
+        assert!(node_moves(&o).contains(&(n, EpicNodeState::Pronta)), "{n}");
+    }
+    // A ordem completa: onda 1 (14 destrava duas, 11 uma, 13 nenhuma),
+    // depois a onda 2 pela posição.
+    let plan = s.plan.as_ref().unwrap();
+    assert_eq!(start_order(plan), vec![14, 11, 13, 12, 15, 16]);
+    // Empate em tudo: a posição do plano, mesmo fora da ordem do vetor.
+    let mut p = plan.clone();
+    p.edges.clear();
+    p.nodes.reverse();
+    assert_eq!(start_order(&p), vec![11, 12, 13, 14, 15, 16]);
+    // Bloqueante fora do plano não conta para a onda; ciclo vai para o fim.
+    p.edges = vec![edge(11, 99), edge(12, 13), edge(13, 12)];
+    assert_eq!(start_order(&p), vec![11, 14, 15, 16, 12, 13]);
 }
 
 #[test]
@@ -696,6 +728,71 @@ fn merge_encerra_a_sessao_e_remove_o_worktree_uma_vez() {
     assert_eq!(starts(&o), vec![12]);
 }
 
+/// #395: a sub-issue mesclada na `wip` fora do motor (nó `pendente` ou
+/// `pronta`, nunca iniciado) vira `mesclada` com o PR, sem sessão a
+/// encerrar, e libera quem ela bloqueia no mesmo ciclo.
+#[test]
+fn mesclada_fora_do_motor_vira_mesclada_de_pendente_ou_pronta() {
+    for from in [EpicNodeState::Pendente, EpicNodeState::Pronta] {
+        let mut s = snap(
+            EpicRunStatus::Executando,
+            vec![pnode(11, &[]), pnode(12, &[])],
+            vec![edge(12, 11)],
+        );
+        set(&mut s, 11, |x| x.state = from);
+        s.items.get_mut(&11).unwrap().merged = Some(13);
+        let o = decide(&s);
+        assert!(o.actions.iter().any(|a| matches!(
+            a,
+            Action::Node {
+                number: 11,
+                to: EpicNodeState::Mesclada,
+                pr: Some(13),
+                ..
+            }
+        )));
+        assert!(!starts(&o).contains(&11), "{from}");
+        assert!(!o
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::End { number: 11, .. })));
+        assert!(
+            node_moves(&o).contains(&(12, EpicNodeState::Pronta)),
+            "{from}"
+        );
+        // A transição que o motor pede é aceita.
+        assert!(from.can_transition(EpicNodeState::Mesclada));
+    }
+}
+
+/// #399: o evento do nó `mesclada` traz quanto o motor levou para perceber
+/// o merge (a hora do merge vem do espelho).
+#[test]
+fn mesclada_diz_quanto_levou_para_perceber() {
+    let mut s = snap(EpicRunStatus::Executando, vec![pnode(11, &[])], vec![]);
+    with_session(&mut s, 11, EpicNodeState::EmPr, SessionState::Idle);
+    let item = s.items.get_mut(&11).unwrap();
+    item.merged = Some(13);
+    item.merged_at = Some(T - 15_000);
+    let o = decide(&s);
+    let msg = o
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Node {
+                to: EpicNodeState::Mesclada,
+                message,
+                ..
+            } => Some(message.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        msg.ends_with("PR #13 mesclado na wip/10-epico (percebido 15 s depois do merge)"),
+        "{msg}"
+    );
+}
+
 #[test]
 fn merge_pede_rebase_aos_nos_em_pr() {
     let mut s = snap(
@@ -920,6 +1017,60 @@ fn sub_issue_alterada_pede_decisao_uma_vez() {
     assert!(asks(&decide(&s)).is_empty());
 }
 
+/// #397: a impressão congelada no formato antigo (com `updated_at`) é
+/// regravada no formato novo sem pedir decisão, mesmo que o valor difira.
+#[test]
+fn impressao_antiga_e_migrada_sem_pedir_decisao() {
+    let mut s = snap(EpicRunStatus::Executando, vec![pnode(11, &[])], vec![]);
+    with_session(&mut s, 11, EpicNodeState::EmExecucao, SessionState::Running);
+    s.plan.as_mut().unwrap().nodes[0].fingerprint = Some("0123456789abcdef".into());
+    let o = decide(&s);
+    assert!(asks(&o).is_empty());
+    let migrated: Vec<_> = o
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::MigrateFingerprint {
+                number,
+                fingerprint,
+                ..
+            } => Some((*number, fingerprint.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(migrated, vec![(11, "e2:f11")]);
+}
+
+/// #397: sem impressão atual (espelho ainda sem o hash do corpo), nada é
+/// migrado nem perguntado.
+#[test]
+fn sem_impressao_atual_nada_migra_nem_pergunta() {
+    let mut s = snap(EpicRunStatus::Executando, vec![pnode(11, &[])], vec![]);
+    with_session(&mut s, 11, EpicNodeState::EmExecucao, SessionState::Running);
+    s.plan.as_mut().unwrap().nodes[0].fingerprint = Some("0123456789abcdef".into());
+    s.items.get_mut(&11).unwrap().fingerprint = None;
+    let o = decide(&s);
+    assert!(asks(&o).is_empty());
+    assert!(!o
+        .actions
+        .iter()
+        .any(|a| matches!(a, Action::MigrateFingerprint { .. })));
+}
+
+/// #397: impressão no formato novo e igual à atual não pergunta nem migra
+/// (comentário e PR ligado não mudam a impressão).
+#[test]
+fn impressao_igual_nao_pergunta_nem_migra() {
+    let mut s = snap(EpicRunStatus::Executando, vec![pnode(11, &[])], vec![]);
+    with_session(&mut s, 11, EpicNodeState::EmExecucao, SessionState::Running);
+    let o = decide(&s);
+    assert!(asks(&o).is_empty());
+    assert!(!o
+        .actions
+        .iter()
+        .any(|a| matches!(a, Action::MigrateFingerprint { .. })));
+}
+
 #[test]
 fn todas_mescladas_vai_para_integrando() {
     let mut s = snap(
@@ -1014,6 +1165,7 @@ fn integ_session(s: &mut Snapshot, state: SessionState, idle_min: i64) {
         human_input_at: None,
         waiting: None,
         running_at: None,
+        started_at: None,
     });
 }
 
@@ -1098,13 +1250,100 @@ fn pr_do_epico_aguarda_o_merge_sem_pedir_e_devolve_o_ci() {
     );
 }
 
+/// #400: a sessão de integração parada sem avisar vira o pedido
+/// `sem_progresso` da execução.
+#[test]
+fn sessao_de_integracao_parada_pede_decisao() {
+    let ask = (None, EpicDecisionOrigin::SemProgresso, false);
+    // Esperando o humano (permissão): pede depois de 5 min, não antes.
+    let mut s = integrating(EpicRunStatus::Integrando);
+    integ_session(&mut s, SessionState::Running, 0);
+    s.integration.session.as_mut().unwrap().waiting = Some((T - 4 * 60_000, "permissão".into()));
+    assert!(asks(&decide(&s)).is_empty());
+    s.integration.session.as_mut().unwrap().waiting = Some((T - 5 * 60_000, "permissão".into()));
+    assert_eq!(asks(&decide(&s)), vec![ask]);
+    // Já pendente: não repete.
+    s.pending.insert((None, EpicDecisionOrigin::SemProgresso));
+    assert!(asks(&decide(&s)).is_empty());
+    // Respondido pelo teclado depois do pedido: não pede.
+    s.pending.clear();
+    s.integration.session.as_mut().unwrap().human_input_at = Some(T - 60_000);
+    assert!(asks(&decide(&s)).is_empty());
+    // Ociosa sem abrir o PR: 15 min.
+    let mut s = integrating(EpicRunStatus::Integrando);
+    integ_session(&mut s, SessionState::Idle, 14);
+    assert!(asks(&decide(&s)).is_empty());
+    integ_session(&mut s, SessionState::Idle, 15);
+    assert_eq!(asks(&decide(&s)), vec![ask]);
+    // Com o PR aberto a ociosidade é a espera do CI e do merge: não pede.
+    epic_pr(&mut s, "e1", "success", CloseState::default());
+    s.run.status = EpicRunStatus::AguardandoMerge;
+    integ_session(&mut s, SessionState::Idle, 600);
+    assert!(asks(&decide(&s)).is_empty());
+    // Mas o pedido de permissão parado vale com o PR aberto.
+    integ_session(&mut s, SessionState::Running, 0);
+    s.integration.session.as_mut().unwrap().waiting = Some((T - 6 * 60_000, String::new()));
+    assert_eq!(asks(&decide(&s)), vec![ask]);
+    // Respondido (assumir) há 1 min: os prazos contam da resposta.
+    s.stall_floor = T - 60_000;
+    assert!(asks(&decide(&s)).is_empty());
+}
+
+#[test]
+fn sessao_parada_prazos_e_teto() {
+    let x = |state, idle_min: i64, started_min: i64| SessionSnap {
+        state,
+        idle_since: (state == SessionState::Idle).then_some(T - idle_min * 60_000),
+        human_input_at: None,
+        waiting: None,
+        running_at: None,
+        started_at: Some(T - started_min * 60_000),
+    };
+    let stall = |x: &SessionSnap, floor, idle, max| run_session_stall(T, x, "r", floor, idle, max);
+    let max = Some(PLAN_SESSION_MAX_MS);
+    // Rodando e dentro do teto: segue.
+    assert!(stall(&x(SessionState::Running, 0, 59), 0, true, max).is_none());
+    // Teto de duração, mesmo rodando; sem teto, não.
+    assert!(stall(&x(SessionState::Running, 0, 60), 0, true, max)
+        .unwrap()
+        .contains("60 min"));
+    assert!(stall(&x(SessionState::Running, 0, 600), 0, true, None).is_none());
+    // Ociosa: 15 min, e só com `check_idle`.
+    assert!(stall(&x(SessionState::Idle, 14, 20), 0, true, max).is_none());
+    assert!(stall(&x(SessionState::Idle, 15, 20), 0, true, max).is_some());
+    assert!(stall(&x(SessionState::Idle, 15, 20), 0, false, max).is_none());
+    // Depois de "assumir", os prazos recomeçam da resposta.
+    assert!(stall(&x(SessionState::Idle, 90, 90), T - 60_000, true, max).is_none());
+    assert!(stall(&x(SessionState::Idle, 90, 90), T - 15 * 60_000, true, max).is_some());
+}
+
 #[test]
 fn merge_do_epico_conclui_e_fechado_sem_merge_recomeca() {
     let mut s = integrating(EpicRunStatus::AguardandoMerge);
     integ_session(&mut s, SessionState::Idle, 1);
-    s.integration.merged = true;
+    s.integration.merged = Some(20);
+    // #396: primeiro a sessão de integração termina; a conclusão vem depois.
+    let o = decide(&s);
+    assert_eq!(status_to(&o), vec![]);
+    assert!(has(&o, |a| matches!(a, Action::EndIntegration { .. })));
+    // Sessão já parada também é encerrada (o `integration_ended` sai).
+    integ_session(&mut s, SessionState::Exited, 0);
+    let o = decide(&s);
+    assert_eq!(status_to(&o), vec![]);
+    assert!(has(&o, |a| matches!(a, Action::EndIntegration { .. })));
+    // Sem a sessão: conclui.
+    s.run.integration_session = None;
+    s.integration.session = None;
     let o = decide(&s);
     assert_eq!(status_to(&o), vec![(EpicRunStatus::Concluido, None)]);
+    assert!(!has(&o, |a| matches!(a, Action::EndIntegration { .. })));
+    // Em integrando, com o PR mesclado no mesmo ciclo: passa por
+    // aguardando_merge e encerra a sessão, sem concluir ainda.
+    let mut s = integrating(EpicRunStatus::Integrando);
+    integ_session(&mut s, SessionState::Running, 0);
+    s.integration.merged = Some(20);
+    let o = decide(&s);
+    assert_eq!(status_to(&o), vec![(EpicRunStatus::AguardandoMerge, None)]);
     assert!(has(&o, |a| matches!(a, Action::EndIntegration { .. })));
     // PR fechado sem merge: volta a integrando.
     let mut s = integrating(EpicRunStatus::AguardandoMerge);

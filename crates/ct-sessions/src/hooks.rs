@@ -94,6 +94,13 @@ impl Sessions {
                 o
             }
             "SessionEnd" => self.transition(&s, SessionState::Exited)?,
+            // `gh pr merge` bem-sucedido na sessão (#399): o evento vai ao
+            // hub no outbox (o daemon o empurra na hora), e o hub relê os
+            // PRs do projeto.
+            "PrMergeSeen" => {
+                self.event(&s, ct_core::guard::PR_MERGE_SEEN_EVENT, json!({}))?;
+                HookOutcome::Applied
+            }
             "GuardBlocked" => {
                 self.event(
                     &s,
@@ -322,6 +329,8 @@ mod tests {
             "GuardBlocked",
             json!({ "command": "git push origin develop", "reason": "push para develop" }),
         );
+        // #399: `gh pr merge` visto pelo `PostToolUse`.
+        assert_eq!(ap("PrMergeSeen", json!({})), HookOutcome::Applied);
         ap("SessionEnd", json!({ "reason": "exit" }));
         assert_eq!(
             env.sessions.ledger().get_session(&s.id).unwrap().state,
@@ -340,6 +349,7 @@ mod tests {
             .collect();
         assert!(kinds.contains(&"needs_human".to_string()));
         assert!(kinds.contains(&"guard_blocked".to_string()));
+        assert!(kinds.contains(&"pr_merge_seen".to_string()));
         let names: Vec<_> = env.notices().into_iter().map(|(n, _)| n).collect();
         assert!(names.contains(&"needs_human".to_string()));
         assert!(names.contains(&"session_state".to_string()));

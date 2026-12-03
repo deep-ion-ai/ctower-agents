@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { DaemonApi } from "../api/daemon";
 import type { AttentionAction, AttentionItem } from "../control-room/attention";
+import { epicRunTab } from "../hub/sections";
 import { maintenanceTab } from "../maintenance/sections";
 import { useNav, type Nav } from "../state/nav";
 import { useTower } from "../state/tower";
@@ -84,6 +85,8 @@ export function goToAction(nav: Nav, a: AttentionAction, openUrl?: (url: string)
       return nav.go({ name: "recovery", env: a.env, session: a.session });
     case "maintenance":
       return nav.openTab(maintenanceTab(a.section));
+    case "epic_run":
+      return nav.openTab(epicRunTab({ id: a.run, epic: a.epic }));
     default:
       return nav.go({ name: a.to });
   }

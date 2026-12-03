@@ -35,6 +35,7 @@ pub enum HookEvent {
     SessionEnd,
     PreToolUse,
     PermissionRequest,
+    PostToolUse,
 }
 
 impl HookEvent {
@@ -47,6 +48,7 @@ impl HookEvent {
             HookEvent::SessionEnd => "SessionEnd",
             HookEvent::PreToolUse => "PreToolUse",
             HookEvent::PermissionRequest => "PermissionRequest",
+            HookEvent::PostToolUse => "PostToolUse",
         }
     }
 }
@@ -70,11 +72,33 @@ pub fn run(event: HookEvent) -> i32 {
     match event {
         HookEvent::PreToolUse => pre_tool_use(&session, &payload),
         HookEvent::PermissionRequest => permission_request(&session, &payload),
+        HookEvent::PostToolUse => {
+            if merge_seen(&payload) {
+                deliver(&session, "PrMergeSeen", &json!({}));
+            }
+            0
+        }
         other => {
             deliver(&session, other.wire_name(), &payload);
             0
         }
     }
+}
+
+/// `PostToolUse` de um `gh pr merge` que terminou (#399): o daemon grava o
+/// evento `pr_merge_seen` e o hub relê os PRs do projeto na hora, sem
+/// esperar o sync. O `PostToolUse` só vem com a ferramenta bem-sucedida; o
+/// interrompido não conta. Os outros comandos saem sem falar com ninguém.
+fn merge_seen(payload: &Value) -> bool {
+    payload.get("tool_name").and_then(Value::as_str) == Some("Bash")
+        && payload
+            .pointer("/tool_response/interrupted")
+            .and_then(Value::as_bool)
+            != Some(true)
+        && payload
+            .pointer("/tool_input/command")
+            .and_then(Value::as_str)
+            .is_some_and(ct_core::guard::is_gh_pr_merge)
 }
 
 /// Ferramentas de arquivo e o campo com o caminho, para o perfil `gestor`

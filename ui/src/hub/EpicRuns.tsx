@@ -6,7 +6,7 @@
 // integração (checklist e o PR do épico com os Closes). Lê
 // `hub.epic_run.list|status` e relê no push `hub.epic_run.changed`.
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { EpicDecision, EpicNode, EpicPlan, EpicRun, EpicRunView } from "../protocol/hub-gen";
+import type { EpicDecision, EpicNode, EpicPlan, EpicRun, EpicRunLog, EpicRunView } from "../protocol/hub-gen";
 import { useNav } from "../state/nav";
 import { useTower } from "../state/tower";
 import { changeUrl } from "../util/item";
@@ -36,6 +36,8 @@ import {
   overlaps,
   readyWait,
   runTone,
+  serialOnly,
+  unlocks,
   waves,
 } from "./epicRun";
 import "./epic-run.css";
@@ -268,6 +270,7 @@ function RunHead({ view, children }: { view: EpicRunView; children?: React.React
         </div>
         <div className="actions">{children}</div>
       </div>
+      {view.cycle_error && isActive(run.status) && <StuckBanner error={view.cycle_error} />}
       {env.known && !env.online && isActive(run.status) && (
         <p className="banner" aria-label="Ambiente fora do ar">
           O ambiente {env.name} está fora do ar. O motor não inicia nem retoma sessões até o canal reabrir; quando
@@ -300,6 +303,7 @@ function RunDetail({ view, now, act, busy }: { view: EpicRunView; now: number; a
         </p>
         <Decisions run={run} pending={pending} act={act} busy={busy} />
         <Events view={view} />
+        <EngineLog log={view.log ?? []} />
       </div>
     );
   }
@@ -356,6 +360,8 @@ function Approval({ view, plan, act, busy }: { view: EpicRunView; plan: EpicPlan
   const ws = useMemo(() => waves(plan), [plan]);
   const over = useMemo(() => overlaps(plan), [plan]);
   const blockers = useMemo(() => blockersOf(plan), [plan]);
+  const unlocked = useMemo(() => unlocks(plan), [plan]);
+  const serial = useMemo(() => serialOnly(plan), [plan]);
   const byNumber = new Map(plan.nodes.map((n) => [n.number, n]));
   const missing = plan.nodes.filter((n) => !n.model).map((n) => `#${n.number}`);
   return (
@@ -398,7 +404,10 @@ function Approval({ view, plan, act, busy }: { view: EpicRunView; plan: EpicPlan
       <div className="er-body">
         <div className="er-main">
           <h4>Ordem e paralelismo</h4>
-          <p className="muted small">Cada onda começa quando os bloqueantes estão mesclados na wip.</p>
+          <p className="muted small">
+            Cada onda começa quando os bloqueantes estão mesclados na wip. Dentro da onda, na ordem prevista de início:
+            primeiro a que destrava mais sub-issues.
+          </p>
           <div className="er-waves" role="list" aria-label="Ondas do plano">
             {ws.map((w, i) => (
               <div key={i} className="er-wave" role="listitem" aria-label={`Onda ${i + 1}`}>
@@ -406,17 +415,28 @@ function Approval({ view, plan, act, busy }: { view: EpicRunView; plan: EpicPlan
                   ONDA {i + 1}
                   {w.length > 1 && ` · ${w.length} em paralelo`}
                 </div>
-                {w.map((n) => {
+                {w.map((n, k) => {
                   const pn = byNumber.get(n)!;
                   const o = over.get(n);
                   const deps = blockers.get(n) ?? [];
+                  const opens = unlocked.get(n) ?? 0;
                   return (
                     <article key={n} className="er-card" data-tone={o ? "attention" : undefined} aria-label={`#${n}`}>
                       <div className="er-card-title">
+                        {w.length > 1 && (
+                          <span className="er-order small muted" title="Ordem prevista de início na onda">
+                            {k + 1}º{" "}
+                          </span>
+                        )}
                         <span className="mono muted">#{n}</span> {view.titles[n] ?? ""}
                       </div>
                       {deps.length > 0 && (
                         <div className="small muted">Depois de {deps.map((d) => `#${d}`).join(", ")}</div>
+                      )}
+                      {opens > 0 && (
+                        <div className="small muted">
+                          Destrava {opens} {opens === 1 ? "sub-issue" : "sub-issues"}
+                        </div>
                       )}
                       <NodeAgent run={run} node={pn} act={act} busy={busy} />
                       <div className="er-areas">
@@ -459,6 +479,11 @@ function Approval({ view, plan, act, busy }: { view: EpicRunView; plan: EpicPlan
                 onChange={(e) => setParallel(e.target.value)}
               />
             </label>
+            {serial && parallelOf(parallel, run.max_parallel) > 1 && (
+              <p className="small er-attention" role="note" aria-label="Paralelismo efetivo">
+                As áreas em comum fazem as sub-issues rodarem uma por vez: o paralelismo escolhido não muda nada.
+              </p>
+            )}
             <label className="er-check">
               <input type="checkbox" checked={codeReview} onChange={(e) => setCodeReview(e.target.checked)} />
               <span>
@@ -754,6 +779,7 @@ function Execution({ view, now, act, busy }: { view: EpicRunView; now: number; a
             ))}
           </div>
           <Events view={view} />
+          <EngineLog log={view.log ?? []} />
         </div>
         <aside className="er-side">
           <Decisions run={run} pending={pending} act={act} busy={busy} />
@@ -869,6 +895,55 @@ function Events({ view }: { view: EpicRunView }) {
   );
 }
 
+/**
+ * Faixa do motor travado (#395): o ciclo desta execução falha a cada rodada.
+ * Some quando o ciclo volta a passar.
+ */
+function StuckBanner({ error }: { error: EpicRunLog }) {
+  const times = error.count > 1 ? ` (${error.count} vezes, a última às ${clock(error.last_at)})` : "";
+  return (
+    <div className="er-stuck" role="alert" aria-label="Motor travado">
+      <p>
+        <span className="strong">O motor não consegue avançar:</span> {error.message}
+      </p>
+      <p className="small">
+        {`O ciclo falha desde ${clock(error.first_at)}${times}. `}
+        Pausar, retomar ou disparar de novo não resolve: corrija a causa (veja o "Log do motor" abaixo). As outras
+        execuções seguem; esta volta sozinha quando o ciclo passar.
+      </p>
+    </div>
+  );
+}
+
+const LOG_LEVEL_TEXT: Record<EpicRunLog["level"], string> = { aviso: "Aviso", erro: "Erro" };
+
+/** Log do motor (#395): avisos e erros do ciclo desta execução, com as repetições. */
+function EngineLog({ log }: { log: EpicRunLog[] }) {
+  if (log.length === 0) return null;
+  return (
+    <section className="er-box" aria-label="Log do motor">
+      <h4>Log do motor</h4>
+      <ol className="er-events er-log">
+        {log.slice(0, 20).map((l) => (
+          <li key={l.id} data-active={l.resolved_at === null}>
+            <span className="mono muted">{clock(l.last_at)}</span>
+            <span className="badge" data-tone={l.level === "erro" ? "error" : "attention"}>
+              {LOG_LEVEL_TEXT[l.level]}
+            </span>
+            <span>
+              {l.message}
+              <span className="muted small">
+                {l.count > 1 && ` · ${l.count} vezes desde ${clock(l.first_at)}`}
+                {l.resolved_at !== null ? ` · resolvido às ${clock(l.resolved_at)}` : " · ativo"}
+              </span>
+            </span>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
 // --- Integração -----------------------------------------------------------
 
 /** O que é a sessão de integração (#302), no botão que a abre. */
@@ -951,6 +1026,7 @@ function Integration({ view, act, busy }: { view: EpicRunView; act: Act; busy: b
             )}
           </section>
           <Events view={view} />
+          <EngineLog log={view.log ?? []} />
         </div>
         <aside className="er-side">
           <section className="er-box" aria-label="Sub-issues">

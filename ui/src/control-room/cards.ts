@@ -304,6 +304,8 @@ export function epicStep(run: ControlRoomEpicRun, project?: Project | HubProject
         return "Plano aguardando sua aprovação";
       case "falha":
         return `Falha do motor${why}`;
+      case "motor_travado":
+        return `Motor travado${why}`;
       case "ambiente_fora":
         return "Parada: o ambiente da execução está fora do ar";
     }

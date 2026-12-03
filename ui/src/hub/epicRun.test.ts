@@ -1,5 +1,16 @@
-import type { EpicNode, EpicPlan } from "../protocol/hub-gen";
-import { areaOverlaps, closesLines, overlapPairs, overlaps, readyWait, runTone, waves } from "./epicRun";
+import type { EpicNode, EpicPlan, HubEnv } from "../protocol/hub-gen";
+import {
+  areaOverlaps,
+  closesLines,
+  overlapPairs,
+  overlaps,
+  readyWait,
+  runnableEnvs,
+  runTone,
+  serialOnly,
+  unlocks,
+  waves,
+} from "./epicRun";
 
 function plan(nodes: [number, string[]][], edges: [number, number][]): EpicPlan {
   return {
@@ -53,6 +64,32 @@ test("ondas pelo bloqueante mais tardio; de fora do plano não conta; ciclo no f
     ],
   );
   expect(waves(c)).toEqual([[13], [11, 12]]);
+});
+
+test("#398: dentro da onda, a ordem de início do motor (destrava mais, depois a posição)", () => {
+  // O exemplo da issue: 12 depois de 11; 15 e 16 depois de 14.
+  const p = plan(
+    [11, 12, 13, 14, 15, 16].map((n) => [n, ["crates/schema/"]] as [number, string[]]),
+    [
+      [12, 11],
+      [15, 14],
+      [16, 14],
+    ],
+  );
+  expect(waves(p)).toEqual([
+    [14, 11, 13],
+    [12, 15, 16],
+  ]);
+  expect(unlocks(p).get(14)).toBe(2);
+  expect(unlocks(p).get(11)).toBe(1);
+  expect(unlocks(p).get(13)).toBe(0);
+});
+
+test("#398: paralelismo efetivo 1 quando todas as sub-issues têm área em comum", () => {
+  expect(serialOnly(plan([[11, ["crates/a/"]], [12, ["crates/a/x.rs"]], [13, ["crates/**"]]], []))).toBe(true);
+  expect(serialOnly(plan([[11, ["crates/a/"]], [12, ["crates/a/"]], [13, ["docs/"]]], []))).toBe(false);
+  expect(serialOnly(plan([[11, ["crates/a/"]], [12, []]], []))).toBe(false);
+  expect(serialOnly(plan([[11, ["crates/a/"]]], []))).toBe(false);
 });
 
 test("sobreposição de áreas: o critério do motor", () => {
@@ -120,4 +157,21 @@ test("pronta que espera: áreas em comum com uma viva, ou o paralelismo cheio", 
   expect(readyWait(p, [bloqueada(null), n(2, "pronta")], 2, 2)).toBeNull();
   // A mesclada não segura ninguém.
   expect(readyWait(p, [n(1, "mesclada"), n(2, "pronta")], 2, 2)).toBeNull();
+});
+
+test("ambientes do disparo: atribuído, online e com o protocolo do plano", () => {
+  const env = (env_id: string, online: boolean, protocol: string | null) =>
+    ({ env_id, name: env_id, online, protocol }) as HubEnv;
+  const envs = [
+    env("ok", true, "2.40"),
+    env("offline", false, "2.40"),
+    env("velho", true, "2.3"),
+    env("mudo", true, null),
+    env("sem-projeto", true, "2.25"),
+    env("limite", true, "2.25"),
+    env("major-novo", true, "3.0"),
+  ];
+  const assigned = ["ok", "offline", "velho", "mudo", "limite", "major-novo"].map((env_id) => ({ env_id }));
+  expect(runnableEnvs(envs, assigned).map((e) => e.env_id)).toEqual(["ok", "limite", "major-novo"]);
+  expect(runnableEnvs(envs, [])).toEqual([]);
 });

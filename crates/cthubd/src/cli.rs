@@ -960,17 +960,26 @@ pub async fn serve(dirs: Dirs) -> Result<(), Box<dyn std::error::Error>> {
     if cfg.gh_sync_interval_secs > 0 {
         // PR aberto ou mesclado no espelho: o motor da execução de épico
         // olha no mesmo instante, sem esperar o próprio ciclo (#341).
-        let epic_runs = Arc::clone(&state.epic_runs);
-        github::spawn_periodic(
-            Arc::clone(&gh),
-            Duration::from_secs(cfg.gh_sync_interval_secs),
-            move |r| {
+        let kick_on = |epic_runs: Arc<crate::epic_run::Engine>| {
+            move |r: &[github::ProjectSync]| {
                 if r.iter()
                     .any(|p| p.ok && (p.prs > 0 || p.status_changes > 0))
                 {
                     epic_runs.kick();
                 }
-            },
+            }
+        };
+        github::spawn_periodic(
+            Arc::clone(&gh),
+            Duration::from_secs(cfg.gh_sync_interval_secs),
+            kick_on(Arc::clone(&state.epic_runs)),
+        );
+        // Consulta dirigida aos PRs em revisão da execução de épico (#403):
+        // o merge na `wip` chega ao motor em segundos, não no próximo sync.
+        github::spawn_watch(
+            Arc::clone(&gh),
+            crate::epic_run::watch::WATCH_INTERVAL,
+            kick_on(Arc::clone(&state.epic_runs)),
         );
     } else {
         tracing::info!("sync periódico com o GitHub desligado (gh_sync_interval_secs = 0)");

@@ -28,6 +28,7 @@ function run(r: Partial<EpicRun> = {}): EpicRun {
     plan_model: null,
     plan_effort: null,
     integration_session: null,
+    integration_pr_floor: null,
     paused_reason: null,
     resume_at: null,
     created_at: NOW,
@@ -93,6 +94,8 @@ function view(v: Partial<EpicRunView> = {}): EpicRunView {
     titles: { 120: "Checkout em etapas", 121: "Modelo do carrinho", 122: "Cálculo de frete", 124: "Pagamento" },
     last_tick_at: NOW,
     epic_pr: null,
+    log: [],
+    cycle_error: null,
     ...v,
   };
 }
@@ -157,6 +160,38 @@ test("aprovação: ondas, sobreposição, modelo editável e aprovar com paralel
     max_parallel: 3,
     code_review: true,
   });
+});
+
+test("aprovação (#398): ordem de início na onda e aviso de paralelismo efetivo", async () => {
+  const serial: EpicPlan = {
+    ...PLAN,
+    nodes: PLAN.nodes.map((n) => ({ ...n, areas: ["web/checkout/**"] })),
+    edges: [{ number: 124, blocker: 122, reason: "", source: "analysis" }],
+  };
+  const { user } = desktop(view({ plan: serial }));
+  const panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  const w1 = within(await within(panel).findByRole("list", { name: "Ondas do plano" })).getByRole("listitem", {
+    name: "Onda 1",
+  });
+  // A #122 destrava a #124: começa antes da #121, mesmo depois no plano.
+  const cards = within(w1).getAllByRole("article");
+  expect(cards.map((c) => c.getAttribute("aria-label"))).toEqual(["#122", "#121"]);
+  expect(cards[0]).toHaveTextContent("1º");
+  expect(cards[0]).toHaveTextContent("Destrava 1 sub-issue");
+  expect(within(panel).getByRole("note", { name: "Paralelismo efetivo" })).toHaveTextContent(
+    "As áreas em comum fazem as sub-issues rodarem uma por vez",
+  );
+  const par = within(panel).getByLabelText("Sessões em paralelo");
+  await user.clear(par);
+  await user.type(par, "1");
+  expect(within(panel).queryByRole("note", { name: "Paralelismo efetivo" })).not.toBeInTheDocument();
+});
+
+test("aprovação: sem área comum a todas, sem aviso de paralelismo", async () => {
+  desktop(view());
+  const panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  await within(panel).findByRole("list", { name: "Ondas do plano" });
+  expect(within(panel).queryByRole("note", { name: "Paralelismo efetivo" })).not.toBeInTheDocument();
 });
 
 test("aprovação: nó sem modelo trava o Aprovar", async () => {
@@ -226,6 +261,51 @@ test("execução: decisões com as opções, aguardar com bloqueante, devolver a
 
   await user.click(within(panel).getByRole("button", { name: "Pausar" }));
   await waitFor(() => expect(api.hubCallsTo("hub.epic_run.pause")).toHaveLength(1));
+});
+
+test("motor travado (#395): faixa no topo e Log do motor com repetições e o já resolvido", async () => {
+  const stuck = {
+    id: 2,
+    run_id: 7,
+    level: "erro" as const,
+    message: "transição inválida do nó #121: pendente -> mesclada",
+    first_at: NOW - 5 * 60_000,
+    last_at: NOW,
+    count: 6,
+    resolved_at: null,
+  };
+  const old = { ...stuck, id: 1, message: "falha antiga", count: 1, resolved_at: NOW - 6 * 60_000 };
+  const v = view({
+    run: run({ status: "executando", plan_version: 1 }),
+    plan: { ...PLAN, state: "aprovado" },
+    nodes: [node(121, "pendente"), node(122, "pendente"), node(124, "pendente")],
+    events: [
+      { id: 1, run_id: 7, at: NOW, kind: "cycle_failed", number: null, reason: null, message: "o motor não consegue avançar" },
+    ],
+    log: [stuck, old],
+    cycle_error: stuck,
+  });
+  desktop(v);
+  const panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  const banner = await within(panel).findByRole("alert", { name: "Motor travado" });
+  expect(banner).toHaveTextContent("O motor não consegue avançar: transição inválida do nó #121: pendente -> mesclada");
+  expect(banner).toHaveTextContent("6 vezes");
+  const log = within(panel).getByRole("region", { name: "Log do motor" });
+  const rows = within(log).getAllByRole("listitem");
+  expect(rows).toHaveLength(2);
+  expect(rows[0]).toHaveTextContent("Erro");
+  expect(rows[0]).toHaveTextContent("6 vezes desde");
+  expect(rows[0]).toHaveTextContent("ativo");
+  expect(rows[1]).toHaveTextContent("falha antiga");
+  expect(rows[1]).toHaveTextContent("resolvido às");
+});
+
+test("sem erro de ciclo: sem faixa e sem Log do motor", async () => {
+  desktop(view({ run: run({ status: "executando", plan_version: 1 }), plan: { ...PLAN, state: "aprovado" } }));
+  const panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  await within(panel).findByLabelText("Estado da execução");
+  expect(within(panel).queryByRole("alert", { name: "Motor travado" })).toBeNull();
+  expect(within(panel).queryByRole("region", { name: "Log do motor" })).toBeNull();
 });
 
 test("planejando: plano não gravado pede decisão e não fala em sessão em andamento", async () => {

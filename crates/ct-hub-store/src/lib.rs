@@ -65,8 +65,9 @@ pub use agent::{
 pub use approval::ApprovalStatus;
 pub use assignments::{AssignmentAdded, AssignmentFilter, AssignmentState, HubAssignment};
 pub use autopilot_deps::{
-    issue_fingerprint, AnalysisRound, BlockerInput, BlockerState, DependencyEdge, DependencyInput,
-    DependencySet, DependencySetResult, ManualEdit, DEP_SOURCE_ANALYSIS, DEP_SOURCE_MANUAL,
+    epic_issue_fingerprint, is_epic_fingerprint, issue_fingerprint, AnalysisRound, BlockerInput,
+    BlockerState, DependencyEdge, DependencyInput, DependencySet, DependencySetResult, ManualEdit,
+    DEP_SOURCE_ANALYSIS, DEP_SOURCE_MANUAL,
 };
 pub use autopilot_run::{
     AutopilotEvent, AutopilotSession, AutopilotSettings, CloseState, IdleSession, ParkedSession,
@@ -92,8 +93,8 @@ pub use env_keys::{EnvAssignmentRev, EnvPubkey, EnvSecretsInput};
 pub use epic_run::{
     EpicApproval, EpicDecision, EpicNode, EpicNodePatch, EpicPlan, EpicPlanDraft, EpicPlanEdge,
     EpicPlanNode, EpicPlanNodeInput, EpicPlanSessionInput, EpicPlanSessionNode, EpicProposal,
-    EpicRun, EpicRunEvent, EpicSessionInfo, NewEpicRun, DECISION_BY_ENGINE, DECISION_RESOLVED,
-    EPIC_PLAN_MAX_NODES, EPIC_PLAN_MAX_PROPOSALS,
+    EpicRun, EpicRunEvent, EpicRunLog, EpicRunLogLevel, EpicSessionInfo, NewEpicRun,
+    DECISION_BY_ENGINE, DECISION_RESOLVED, EPIC_PLAN_MAX_NODES, EPIC_PLAN_MAX_PROPOSALS,
 };
 pub use health::{
     HealthCounts, HealthFilter, HealthKind, HealthSignal, HealthThresholds, HubHealth, Severity,
@@ -1112,6 +1113,35 @@ CREATE TABLE project_delivery (
 ALTER TABLE env ADD COLUMN resources TEXT;
 ALTER TABLE env ADD COLUMN resources_reported_at INTEGER;
 "#,
+    // 52: log do motor de execução de épico (#395): avisos e erros do ciclo
+    // de cada execução, uma linha por mensagem seguida (a repetição só soma
+    // `count` e move `last_at`). `resolved_at` nulo = ainda ativo.
+    r#"
+CREATE TABLE epic_run_log (
+  id          INTEGER PRIMARY KEY,
+  run_id      INTEGER NOT NULL REFERENCES epic_run(id) ON DELETE CASCADE,
+  level       TEXT NOT NULL,
+  message     TEXT NOT NULL,
+  first_at    INTEGER NOT NULL,
+  last_at     INTEGER NOT NULL,
+  count       INTEGER NOT NULL DEFAULT 1,
+  resolved_at INTEGER
+);
+CREATE INDEX epic_run_log_run ON epic_run_log (run_id, id);
+"#,
+    // 53: piso do PR de integração da execução de épico (#396): o maior
+    // número de PR já fechado ou mesclado do épico quando a execução nasceu.
+    // PR mesclado com número até ele é de uma execução anterior e não
+    // conclui esta. Nulo (execuções antigas) = sem piso.
+    r#"
+ALTER TABLE epic_run ADD COLUMN integration_pr_floor INTEGER;
+"#,
+    // 54: hash do corpo de cada issue do espelho (#397), a mesma coluna da
+    // migração 29 do `ledger.db`. Nulo no que já estava gravado; o
+    // `issue_mirror` do ambiente de sync relê o projeto uma vez e preenche.
+    r#"
+ALTER TABLE issue_cache ADD COLUMN body_hash TEXT;
+"#,
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1232,6 +1262,10 @@ pub struct IngestResult {
     /// Linhas `pr_mirror` aplicadas (MRs de projeto Jira): a Sala de
     /// controle relê (#354).
     pub pr_mirrors: usize,
+    /// Projetos (`owner/repo`, minúsculas) com o evento `pr_merge_seen`
+    /// aplicado: uma sessão acabou de mesclar um PR, e o hub relê os PRs do
+    /// projeto na hora (#399).
+    pub pr_merges_seen: Vec<String>,
 }
 
 /// Situação de um projeto no hub para a ingestão.
@@ -1685,6 +1719,12 @@ impl Hub {
                         }
                         if matches!(e.change, SyncChange::PrMirror(_)) {
                             out.pr_mirrors += 1;
+                        }
+                        if matches!(&e.change, SyncChange::Event(ev)
+                            if ev.kind == ct_core::guard::PR_MERGE_SEEN_EVENT)
+                            && !out.pr_merges_seen.contains(&key)
+                        {
+                            out.pr_merges_seen.push(key.clone());
                         }
                     } else {
                         out.mirror_rejected += 1;
@@ -5770,7 +5810,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, HUB_MIGRATIONS.len() as i64);
-        assert_eq!(v, 51);
+        assert_eq!(v, 54);
         let k = hub.env_pubkey("env-nb").unwrap().unwrap();
         assert_eq!(k.pubkey, "age1chave");
         assert_eq!(k.delivered.as_deref(), Some("age1chave"));

@@ -1,10 +1,11 @@
 import "./add-issue.css";
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import type { EpicRun, HubEnv } from "../protocol/hub-gen";
+import type { EpicRun, HubAssignment, HubEnv } from "../protocol/hub-gen";
 import { useTower } from "../state/tower";
 import { errText } from "../hub/calls";
 import { CLAUDE_EFFORTS, CLAUDE_MODELS } from "../settings/session-options";
 import { parallelOf } from "../hub/EpicRuns";
+import { runnableEnvs } from "../hub/epicRun";
 
 const focusables = (root: HTMLElement) =>
   Array.from(
@@ -42,11 +43,16 @@ export function RunEpicDialog({
 
   useEffect(() => {
     let live = true;
-    api.hubCall<HubEnv[]>("hub.envs.list").then(
-      (l) => {
+    // Só os ambientes válidos (#400): com o projeto atribuído, online e em dia.
+    Promise.all([
+      api.hubCall<HubEnv[]>("hub.envs.list"),
+      api.hubCall<HubAssignment[]>("hub.assignments.list", { owner, repo }),
+    ]).then(
+      ([all, assigned]) => {
         if (!live) return;
+        const l = runnableEnvs(all, assigned);
         setEnvs(l);
-        setEnv((cur) => cur || (l.find((e) => e.online) ?? l[0])?.env_id || "");
+        setEnv((cur) => cur || l[0]?.env_id || "");
       },
       (e) => live && setError(errText(e)),
     );
@@ -54,7 +60,7 @@ export function RunEpicDialog({
     return () => {
       live = false;
     };
-  }, [api]);
+  }, [api, owner, repo]);
 
   const send = async (e: FormEvent) => {
     e.preventDefault();
@@ -120,10 +126,15 @@ export function RunEpicDialog({
               {(envs ?? []).map((e) => (
                 <option key={e.env_id} value={e.env_id}>
                   {e.name}
-                  {e.online ? "" : " (offline)"}
                 </option>
               ))}
             </select>
+            {envs && envs.length === 0 && (
+              <p className="muted small" role="status">
+                Nenhum ambiente pode executar o épico agora: é preciso um ambiente online, atualizado e com o projeto
+                atribuído (Hub › Ambientes).
+              </p>
+            )}
           </div>
           <div className="field">
             <label htmlFor={`${ids}-par`}>Sessões em paralelo</label>
