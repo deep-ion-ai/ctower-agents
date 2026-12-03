@@ -162,6 +162,38 @@ test("aprovação: ondas, sobreposição, modelo editável e aprovar com paralel
   });
 });
 
+test("aprovação (#398): ordem de início na onda e aviso de paralelismo efetivo", async () => {
+  const serial: EpicPlan = {
+    ...PLAN,
+    nodes: PLAN.nodes.map((n) => ({ ...n, areas: ["web/checkout/**"] })),
+    edges: [{ number: 124, blocker: 122, reason: "", source: "analysis" }],
+  };
+  const { user } = desktop(view({ plan: serial }));
+  const panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  const w1 = within(await within(panel).findByRole("list", { name: "Ondas do plano" })).getByRole("listitem", {
+    name: "Onda 1",
+  });
+  // A #122 destrava a #124: começa antes da #121, mesmo depois no plano.
+  const cards = within(w1).getAllByRole("article");
+  expect(cards.map((c) => c.getAttribute("aria-label"))).toEqual(["#122", "#121"]);
+  expect(cards[0]).toHaveTextContent("1º");
+  expect(cards[0]).toHaveTextContent("Destrava 1 sub-issue");
+  expect(within(panel).getByRole("note", { name: "Paralelismo efetivo" })).toHaveTextContent(
+    "As áreas em comum fazem as sub-issues rodarem uma por vez",
+  );
+  const par = within(panel).getByLabelText("Sessões em paralelo");
+  await user.clear(par);
+  await user.type(par, "1");
+  expect(within(panel).queryByRole("note", { name: "Paralelismo efetivo" })).not.toBeInTheDocument();
+});
+
+test("aprovação: sem área comum a todas, sem aviso de paralelismo", async () => {
+  desktop(view());
+  const panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  await within(panel).findByRole("list", { name: "Ondas do plano" });
+  expect(within(panel).queryByRole("note", { name: "Paralelismo efetivo" })).not.toBeInTheDocument();
+});
+
 test("aprovação: nó sem modelo trava o Aprovar", async () => {
   const p = { ...PLAN, nodes: PLAN.nodes.map((n) => (n.number === 124 ? { ...n, model: null, effort: null } : n)) };
   desktop(view({ plan: p }));
