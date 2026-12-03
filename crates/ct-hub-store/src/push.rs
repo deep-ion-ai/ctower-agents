@@ -698,6 +698,7 @@ impl Hub {
                 "conflito_rebase" => "conflito de rebase",
                 "issue_alterada" => "sub-issue alterada",
                 "plano_falhou" => "plano não gravado",
+                "wip_conflito" => "wip em conflito com a base",
                 o => o,
             };
             let item = number.map(|n| format!(" (#{n})")).unwrap_or_default();

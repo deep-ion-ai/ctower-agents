@@ -1358,8 +1358,14 @@ impl Conn {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
+                // #396: o PR `wip → base` do épico já foi mesclado (o hub
+                // sabe pelo espelho): a cópia local da wip não sobe.
+                let integrated = p
+                    .get("integrated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let v = blocking(&sessions, move |s| {
-                    s.prepare_epic_branch(project_id, epic, &title)
+                    s.prepare_epic_branch(project_id, epic, &title, integrated)
                 })
                 .await?;
                 Ok(json!(v))

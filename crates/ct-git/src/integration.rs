@@ -148,6 +148,90 @@ pub fn publish_branch(repo: &Path, branch: &str, base: &str) -> Result<Published
     Ok(Published::FromBase)
 }
 
+/// Resultado de [`refresh_branch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refreshed {
+    /// Como a branch ficou no `origin`.
+    pub published: Published,
+    /// A base em relação à branch, depois do envio: já contida, trazida
+    /// (fast-forward ou merge) ou em conflito (nada enviado).
+    pub aligned: AlignOutcome,
+}
+
+/// Garante a branch de integração do épico no `origin` em dia com a base,
+/// para uma execução nova (#396):
+///
+/// - no `origin`: fica, e a base entra nela (fast-forward quando a branch
+///   está toda na base, senão merge, sem force); conflito não envia nada;
+/// - só no clone, com trabalho fora da base e `integrated` falso: sobe a
+///   local (como [`publish_branch`]) e a base entra nela;
+/// - senão (apagada depois do merge do épico, ou nunca criada): nasce de
+///   `origin/<base>`. A cópia local velha, se não estiver em uso em
+///   nenhum worktree, passa a apontar para a nova.
+///
+/// `integrated` = o PR `branch → base` já foi mesclado: a cópia local é da
+/// execução anterior e não sobe. Não mexe em árvore de trabalho nenhuma.
+pub fn refresh_branch(
+    repo: &Path,
+    branch: &str,
+    base: &str,
+    integrated: bool,
+) -> Result<Refreshed, GitError> {
+    valid_branch(branch)?;
+    valid_branch(base)?;
+    fetch(repo, branch, base)?;
+    let remote_branch = format!("{REMOTE}/{branch}");
+    let remote_base = format!("{REMOTE}/{base}");
+    let local = format!("refs/heads/{branch}");
+    let published = if ref_exists(repo, &format!("refs/remotes/{remote_branch}"))? {
+        Published::Existing
+    } else if ref_exists(repo, &local)?
+        && !integrated
+        && !crate::is_ancestor(repo, &local, &remote_base)?
+    {
+        run_net(
+            repo,
+            ["push", "--quiet", REMOTE, &format!("{local}:{local}")],
+        )?;
+        fetch(repo, branch, base)?;
+        Published::FromLocal
+    } else {
+        ensure_remote_branch(repo, branch, base)?;
+        if ref_exists(repo, &local)? && crate::worktree_with_branch(repo, branch)?.is_none() {
+            run(
+                repo,
+                ["branch", "--force", "--no-track", branch, &remote_branch],
+            )?;
+        }
+        return Ok(Refreshed {
+            published: Published::FromBase,
+            aligned: AlignOutcome::UpToDate,
+        });
+    };
+    // Toda na base (o merge do épico anterior, por exemplo): avança sem
+    // commit de merge.
+    if !crate::is_ancestor(repo, &remote_base, &remote_branch)?
+        && crate::is_ancestor(repo, &remote_branch, &remote_base)?
+    {
+        run_net(
+            repo,
+            [
+                "push",
+                "--quiet",
+                REMOTE,
+                &format!("refs/remotes/{remote_base}:refs/heads/{branch}"),
+            ],
+        )?;
+        fetch(repo, branch, base)?;
+        return Ok(Refreshed {
+            published,
+            aligned: AlignOutcome::Updated,
+        });
+    }
+    let aligned = align_branch(repo, branch, base, Strategy::Merge)?;
+    Ok(Refreshed { published, aligned })
+}
+
 /// Worktree temporário destacado, removido no `drop`.
 struct TempWorktree {
     repo: PathBuf,
@@ -430,6 +514,145 @@ mod tests {
         assert_eq!(remote_sha(&seed, "wip/20-y"), local);
         assert!(publish_branch(&clone, "wip/30-z", "inexistente").is_err());
         assert!(publish_branch(&clone, "-x", "develop").is_err());
+    }
+
+    /// #396: a `wip` apagada depois do merge do épico nasce de novo da base,
+    /// sem subir a cópia velha do clone; a `wip` que ficou no `origin` e está
+    /// atrás da base recebe a base.
+    #[test]
+    fn refresh_recria_a_wip_integrada_e_traz_a_base() {
+        let (_t, seed, clone) = setup();
+        // Execução 1: a wip/10-x no clone e no origin, mesclada na develop
+        // (merge commit) e apagada no origin.
+        commit(&seed, "develop", "base.txt", "base\n");
+        ensure_remote_branch(&clone, "wip/10-x", "develop").unwrap();
+        commit(&seed, "wip/10-x", "acme-10.txt", "execução 1\n");
+        git(&clone, &["fetch", "--quiet", "origin"]);
+        git(&clone, &["branch", "wip/10-x", "origin/wip/10-x"]);
+        git(&seed, &["checkout", "--quiet", "develop"]);
+        git(&seed, &["pull", "--quiet", "origin", "develop"]);
+        git(
+            &seed,
+            &[
+                "merge",
+                "--quiet",
+                "--no-ff",
+                "-m",
+                "merge",
+                "origin/wip/10-x",
+            ],
+        );
+        git(&seed, &["push", "--quiet", "origin", "develop"]);
+        // A develop anda depois do merge, e o squash deixa a cópia local
+        // fora da base: só `integrated` impede que ela suba.
+        commit(&seed, "develop", "depois.txt", "depois\n");
+        git(
+            &seed,
+            &["push", "--quiet", "origin", "--delete", "wip/10-x"],
+        );
+        git(&clone, &["checkout", "--quiet", "wip/10-x"]);
+        std::fs::write(clone.join("squash.txt"), "só no clone\n").unwrap();
+        git(&clone, &["add", "squash.txt"]);
+        git(&clone, &["commit", "--quiet", "-m", "fora da base"]);
+        git(&clone, &["checkout", "--quiet", "--detach"]);
+        let r = refresh_branch(&clone, "wip/10-x", "develop", true).unwrap();
+        assert_eq!(
+            r,
+            Refreshed {
+                published: Published::FromBase,
+                aligned: AlignOutcome::UpToDate
+            }
+        );
+        assert_eq!(remote_sha(&seed, "wip/10-x"), remote_sha(&seed, "develop"));
+        // A cópia local (fora de uso) acompanha a nova.
+        assert_eq!(
+            git(&clone, &["rev-parse", "wip/10-x"]),
+            remote_sha(&seed, "develop")
+        );
+
+        // Já no origin e em dia: nada muda.
+        let r = refresh_branch(&clone, "wip/10-x", "develop", true).unwrap();
+        assert_eq!(
+            (r.published, r.aligned),
+            (Published::Existing, AlignOutcome::UpToDate)
+        );
+
+        // A base anda: a wip, toda contida nela, avança sem merge.
+        commit(&seed, "develop", "outra.txt", "outra\n");
+        let r = refresh_branch(&clone, "wip/10-x", "develop", false).unwrap();
+        assert_eq!(
+            (r.published, r.aligned),
+            (Published::Existing, AlignOutcome::Updated)
+        );
+        assert_eq!(remote_sha(&seed, "wip/10-x"), remote_sha(&seed, "develop"));
+
+        // Trabalho na wip e na base: a base entra por merge.
+        commit(&seed, "wip/10-x", "acme-11.txt", "execução 2\n");
+        let work = remote_sha(&seed, "wip/10-x");
+        commit(&seed, "develop", "mais.txt", "mais\n");
+        let r = refresh_branch(&clone, "wip/10-x", "develop", false).unwrap();
+        assert_eq!(r.aligned, AlignOutcome::Updated);
+        git(&seed, &["fetch", "--quiet", "origin"]);
+        git(
+            &seed,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                "origin/develop",
+                "origin/wip/10-x",
+            ],
+        );
+        git(
+            &seed,
+            &["merge-base", "--is-ancestor", &work, "origin/wip/10-x"],
+        );
+
+        // Conflito: nada é enviado.
+        commit(&seed, "wip/10-x", "app.txt", "da wip\n");
+        commit(&seed, "develop", "app.txt", "da base\n");
+        let before = remote_sha(&seed, "wip/10-x");
+        let r = refresh_branch(&clone, "wip/10-x", "develop", false).unwrap();
+        assert_eq!(
+            r.aligned,
+            AlignOutcome::Conflict {
+                files: vec!["app.txt".into()]
+            }
+        );
+        assert_eq!(remote_sha(&seed, "wip/10-x"), before);
+        assert_eq!(crate::list_worktrees(&clone).unwrap().len(), 1);
+    }
+
+    /// #396: a branch só no clone sobe quando tem trabalho fora da base e o
+    /// épico não foi integrado; contida na base, nasce da base.
+    #[test]
+    fn refresh_sobe_a_local_so_com_trabalho_novo() {
+        let (_t, seed, clone) = setup();
+        git(&clone, &["branch", "wip/20-y", "origin/develop"]);
+        git(&clone, &["checkout", "--quiet", "wip/20-y"]);
+        std::fs::write(clone.join("acme-20.txt"), "local\n").unwrap();
+        git(&clone, &["add", "acme-20.txt"]);
+        git(&clone, &["commit", "--quiet", "-m", "trabalho local"]);
+        git(&clone, &["checkout", "--quiet", "--detach"]);
+        commit(&seed, "develop", "base.txt", "base\n");
+        let r = refresh_branch(&clone, "wip/20-y", "develop", false).unwrap();
+        assert_eq!(
+            (r.published, r.aligned),
+            (Published::FromLocal, AlignOutcome::Updated)
+        );
+        git(&seed, &["fetch", "--quiet", "origin"]);
+        git(
+            &seed,
+            &["checkout", "--quiet", "-B", "y", "origin/wip/20-y"],
+        );
+        assert!(seed.join("acme-20.txt").exists());
+        assert!(seed.join("base.txt").exists());
+
+        // Local contida na base, sem nada no origin: nasce da base.
+        git(&clone, &["branch", "wip/30-z", "origin/develop~1"]);
+        let r = refresh_branch(&clone, "wip/30-z", "develop", false).unwrap();
+        assert_eq!(r.published, Published::FromBase);
+        assert_eq!(remote_sha(&seed, "wip/30-z"), remote_sha(&seed, "develop"));
+        assert!(refresh_branch(&clone, "-x", "develop", false).is_err());
     }
 
     #[test]

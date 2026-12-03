@@ -28,6 +28,7 @@ function run(r: Partial<EpicRun> = {}): EpicRun {
     plan_model: null,
     plan_effort: null,
     integration_session: null,
+    integration_pr_floor: null,
     paused_reason: null,
     resume_at: null,
     created_at: NOW,
