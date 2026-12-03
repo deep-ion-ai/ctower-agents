@@ -289,15 +289,16 @@ pub(crate) async fn call(st: &HubState, method: &str, p: Value, web: bool) -> Rp
                             .find_work_item(&run.owner, &run.repo, i.gh_number)
                             .map_err(ledger)?
                             .and_then(|w| w.priority);
-                        fingerprints.insert(
-                            i.gh_number,
-                            ct_hub_store::issue_fingerprint(
-                                &i.title,
-                                i.updated_at,
-                                prio.map(|p| p.as_str()),
-                                &i.labels,
-                            ),
-                        );
+                        // Sem o hash do corpo no espelho (anterior à coluna), sem
+                        // impressão: o motor a grava quando o sync a trouxer.
+                        if let Some(fp) = ct_hub_store::epic_issue_fingerprint(
+                            &i.title,
+                            i.body_hash.as_deref(),
+                            prio.map(|p| p.as_str()),
+                            &i.labels,
+                        ) {
+                            fingerprints.insert(i.gh_number, fp);
+                        }
                     }
                     let code_review = match p.get("code_review") {
                         None | Some(Value::Null) => run.code_review,
@@ -802,13 +803,14 @@ pub(crate) fn apply_answer(
                     let prio = h
                         .find_work_item(&run.owner, &run.repo, n)?
                         .and_then(|w| w.priority);
-                    let fp = ct_hub_store::issue_fingerprint(
+                    if let Some(fp) = ct_hub_store::epic_issue_fingerprint(
                         &i.title,
-                        i.updated_at,
+                        i.body_hash.as_deref(),
                         prio.map(|p| p.as_str()),
                         &i.labels,
-                    );
-                    h.set_epic_plan_fingerprint(run.id, n, &fp)?;
+                    ) {
+                        h.set_epic_plan_fingerprint(run.id, n, &fp)?;
+                    }
                 }
             }
         }
@@ -871,6 +873,7 @@ mod tests {
                 url: String::new(),
                 updated_at: 1,
                 parent_number: parent,
+                body_hash: Some(format!("corpo-{n}")),
                 ..Default::default()
             };
             h.apply_github(
@@ -943,10 +946,9 @@ mod tests {
         let v = rpc(&st, "hub.epic_run.status", json!({ "run_id": id }))
             .await
             .unwrap();
-        assert_eq!(
-            v["plan"]["nodes"][0]["fingerprint"].as_str().map(str::len),
-            Some(16)
-        );
+        // Impressão do formato novo (#397): prefixo `e2:` + 16 hex.
+        let fp = v["plan"]["nodes"][0]["fingerprint"].as_str().unwrap();
+        assert!(fp.starts_with("e2:") && fp.len() == 19, "{fp}");
         assert_eq!(v["titles"]["11"], "ACME-11");
         let r = rpc(&st, "hub.epic_run.pause", json!({ "run_id": id }))
             .await

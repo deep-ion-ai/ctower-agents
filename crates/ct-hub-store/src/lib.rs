@@ -65,8 +65,9 @@ pub use agent::{
 pub use approval::ApprovalStatus;
 pub use assignments::{AssignmentAdded, AssignmentFilter, AssignmentState, HubAssignment};
 pub use autopilot_deps::{
-    issue_fingerprint, AnalysisRound, BlockerInput, BlockerState, DependencyEdge, DependencyInput,
-    DependencySet, DependencySetResult, ManualEdit, DEP_SOURCE_ANALYSIS, DEP_SOURCE_MANUAL,
+    epic_issue_fingerprint, is_epic_fingerprint, issue_fingerprint, AnalysisRound, BlockerInput,
+    BlockerState, DependencyEdge, DependencyInput, DependencySet, DependencySetResult, ManualEdit,
+    DEP_SOURCE_ANALYSIS, DEP_SOURCE_MANUAL,
 };
 pub use autopilot_run::{
     AutopilotEvent, AutopilotSession, AutopilotSettings, CloseState, IdleSession, ParkedSession,
@@ -1134,6 +1135,12 @@ CREATE INDEX epic_run_log_run ON epic_run_log (run_id, id);
     // conclui esta. Nulo (execuções antigas) = sem piso.
     r#"
 ALTER TABLE epic_run ADD COLUMN integration_pr_floor INTEGER;
+"#,
+    // 54: hash do corpo de cada issue do espelho (#397), a mesma coluna da
+    // migração 29 do `ledger.db`. Nulo no que já estava gravado; o
+    // `issue_mirror` do ambiente de sync relê o projeto uma vez e preenche.
+    r#"
+ALTER TABLE issue_cache ADD COLUMN body_hash TEXT;
 "#,
 ];
 
@@ -5793,7 +5800,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, HUB_MIGRATIONS.len() as i64);
-        assert_eq!(v, 53);
+        assert_eq!(v, 54);
         let k = hub.env_pubkey("env-nb").unwrap().unwrap();
         assert_eq!(k.pubkey, "age1chave");
         assert_eq!(k.delivered.as_deref(), Some("age1chave"));

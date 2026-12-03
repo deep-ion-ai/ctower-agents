@@ -307,10 +307,10 @@ pub(crate) fn snapshot(
     for n in &numbers {
         let issue = issues.get(n);
         let wi = h.find_work_item(&run.owner, &run.repo, *n)?;
-        let fingerprint = issue.map(|i| {
-            ct_hub_store::issue_fingerprint(
+        let fingerprint = issue.and_then(|i| {
+            ct_hub_store::epic_issue_fingerprint(
                 &i.title,
-                i.updated_at,
+                i.body_hash.as_deref(),
                 wi.as_ref().and_then(|w| w.priority).map(|p| p.as_str()),
                 &i.labels,
             )
@@ -929,6 +929,19 @@ async fn tick_run(
                 hub.lock()
                     .save_autopilot_close(&close, now)
                     .map_err(ledger_err)?;
+            }
+            Action::MigrateFingerprint {
+                number,
+                fingerprint,
+                message,
+            } => {
+                hub.lock()
+                    .set_epic_plan_fingerprint(run.id, number, &fingerprint)
+                    .map_err(ledger_err)?;
+                rec(
+                    ev(run, now, "fingerprint_migrated", Some(number), message),
+                    &mut out,
+                )?;
             }
             Action::Rebase {
                 number,

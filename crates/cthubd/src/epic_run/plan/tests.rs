@@ -41,7 +41,7 @@ fn pnode(n: i64, areas: &[&str]) -> EpicPlanNode {
         effort: Some("medium".into()),
         areas: areas.iter().map(|a| a.to_string()).collect(),
         reason: String::new(),
-        fingerprint: Some(format!("f{n}")),
+        fingerprint: Some(format!("e2:f{n}")),
     }
 }
 
@@ -956,6 +956,60 @@ fn sub_issue_alterada_pede_decisao_uma_vez() {
     s.pending
         .insert((Some(11), EpicDecisionOrigin::IssueAlterada));
     assert!(asks(&decide(&s)).is_empty());
+}
+
+/// #397: a impressão congelada no formato antigo (com `updated_at`) é
+/// regravada no formato novo sem pedir decisão, mesmo que o valor difira.
+#[test]
+fn impressao_antiga_e_migrada_sem_pedir_decisao() {
+    let mut s = snap(EpicRunStatus::Executando, vec![pnode(11, &[])], vec![]);
+    with_session(&mut s, 11, EpicNodeState::EmExecucao, SessionState::Running);
+    s.plan.as_mut().unwrap().nodes[0].fingerprint = Some("0123456789abcdef".into());
+    let o = decide(&s);
+    assert!(asks(&o).is_empty());
+    let migrated: Vec<_> = o
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::MigrateFingerprint {
+                number,
+                fingerprint,
+                ..
+            } => Some((*number, fingerprint.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(migrated, vec![(11, "e2:f11")]);
+}
+
+/// #397: sem impressão atual (espelho ainda sem o hash do corpo), nada é
+/// migrado nem perguntado.
+#[test]
+fn sem_impressao_atual_nada_migra_nem_pergunta() {
+    let mut s = snap(EpicRunStatus::Executando, vec![pnode(11, &[])], vec![]);
+    with_session(&mut s, 11, EpicNodeState::EmExecucao, SessionState::Running);
+    s.plan.as_mut().unwrap().nodes[0].fingerprint = Some("0123456789abcdef".into());
+    s.items.get_mut(&11).unwrap().fingerprint = None;
+    let o = decide(&s);
+    assert!(asks(&o).is_empty());
+    assert!(!o
+        .actions
+        .iter()
+        .any(|a| matches!(a, Action::MigrateFingerprint { .. })));
+}
+
+/// #397: impressão no formato novo e igual à atual não pergunta nem migra
+/// (comentário e PR ligado não mudam a impressão).
+#[test]
+fn impressao_igual_nao_pergunta_nem_migra() {
+    let mut s = snap(EpicRunStatus::Executando, vec![pnode(11, &[])], vec![]);
+    with_session(&mut s, 11, EpicNodeState::EmExecucao, SessionState::Running);
+    let o = decide(&s);
+    assert!(asks(&o).is_empty());
+    assert!(!o
+        .actions
+        .iter()
+        .any(|a| matches!(a, Action::MigrateFingerprint { .. })));
 }
 
 #[test]

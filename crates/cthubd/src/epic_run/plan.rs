@@ -137,7 +137,8 @@ pub struct SessionSnap {
 pub struct ItemSnap {
     /// Título no espelho; `None` = fora do espelho.
     pub title: Option<String>,
-    /// Impressão digital agora (`ct_hub_store::issue_fingerprint`).
+    /// Impressão digital agora (`ct_hub_store::epic_issue_fingerprint`);
+    /// `None` = fora do espelho ou espelho ainda sem o hash do corpo.
     pub fingerprint: Option<String>,
     /// PR aberto da sub-issue contra a `wip`, com os checks, o feedback e o
     /// estado do fechamento.
@@ -280,6 +281,14 @@ pub enum Action {
         session_id: String,
         close: CloseState,
         text: String,
+        message: String,
+    },
+    /// Regrava a impressão digital da sub-issue no plano em vigor, no
+    /// formato novo (#397), sem pedir decisão: a congelada na aprovação é do
+    /// formato antigo (com `updated_at`) e não se compara com a nova.
+    MigrateFingerprint {
+        number: i64,
+        fingerprint: String,
         message: String,
     },
     /// Pedido de decisão ao desenvolvedor; com `block`, o nó fica
@@ -454,7 +463,19 @@ pub fn decide(s: &Snapshot) -> Outcome {
             .find(|n| n.number == number)
             .and_then(|n| n.fingerprint.as_deref());
         if let (Some(f), Some(g)) = (planned_fp, item.and_then(|i| i.fingerprint.as_deref())) {
-            if f != g
+            if !ct_hub_store::is_epic_fingerprint(f) {
+                // Impressão congelada no formato antigo: a primeira leitura
+                // regrava a nova, sem pedir decisão (#397).
+                out.actions.push(Action::MigrateFingerprint {
+                    number,
+                    fingerprint: g.to_string(),
+                    message: format!(
+                        "{}: impressão digital do plano regravada no formato novo (sem \
+                         comentário nem PR ligado)",
+                        slug(number)
+                    ),
+                });
+            } else if f != g
                 && node.state != EpicNodeState::Mesclada
                 && !s
                     .pending
