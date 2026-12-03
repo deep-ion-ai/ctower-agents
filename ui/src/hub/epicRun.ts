@@ -124,10 +124,55 @@ export function blockersOf(plan: EpicPlan): Map<number, number[]> {
 }
 
 /**
+ * Quantas sub-issues do plano cada nó destrava (descendentes no grafo de
+ * bloqueio, sem contar ele mesmo): o segundo critério da ordem de início do
+ * motor (#398).
+ */
+export function unlocks(plan: EpicPlan): Map<number, number> {
+  const inPlan = new Set(plan.nodes.map((n) => n.number));
+  const dependents = new Map<number, number[]>();
+  for (const e of plan.edges) {
+    if (!inPlan.has(e.number) || !inPlan.has(e.blocker) || e.number === e.blocker) continue;
+    const l = dependents.get(e.blocker) ?? [];
+    l.push(e.number);
+    dependents.set(e.blocker, l);
+  }
+  const out = new Map<number, number>();
+  for (const { number: n } of plan.nodes) {
+    const seen = new Set<number>();
+    const stack = [n];
+    while (stack.length) {
+      const x = stack.pop()!;
+      for (const d of dependents.get(x) ?? []) {
+        if (d !== n && !seen.has(d)) {
+          seen.add(d);
+          stack.push(d);
+        }
+      }
+    }
+    out.set(n, seen.size);
+  }
+  return out;
+}
+
+/**
+ * Todas as sub-issues têm área em comum duas a duas: o motor roda uma por
+ * vez, qualquer que seja o paralelismo escolhido (#398).
+ */
+export function serialOnly(plan: EpicPlan): boolean {
+  const n = plan.nodes.length;
+  if (n < 2) return false;
+  const over = overlaps(plan);
+  return plan.nodes.every((x) => (over.get(x.number)?.with.length ?? 0) === n - 1);
+}
+
+/**
  * Ondas do plano: onda 1 = sem bloqueante dentro do plano; cada nó fica uma
  * onda depois do bloqueante mais tardio. Bloqueante fora do plano não conta
  * (o motor espera o merge dele na base). Ciclo: os nós dele ficam numa onda
- * final, para a tela não sumir com eles. Dentro da onda, a ordem do plano.
+ * final, para a tela não sumir com eles. Dentro da onda, a ordem prevista
+ * de início do motor (#398): primeiro a que destrava mais sub-issues,
+ * depois a posição no plano.
  */
 export function waves(plan: EpicPlan): number[][] {
   const order = plan.nodes.map((n) => n.number);
@@ -164,7 +209,14 @@ export function waves(plan: EpicPlan): number[][] {
     if (d === CYCLE) cyc.push(n);
     else out[d].push(n);
   }
-  const res = out.filter((w) => w.length > 0);
+  const un = unlocks(plan);
+  const pos = new Map(plan.nodes.map((n, i) => [n.number, [n.position, i] as const]));
+  const byStart = (a: number, b: number) => {
+    const [pa, ia] = pos.get(a)!;
+    const [pb, ib] = pos.get(b)!;
+    return (un.get(b) ?? 0) - (un.get(a) ?? 0) || pa - pb || ia - ib;
+  };
+  const res = out.filter((w) => w.length > 0).map((w) => w.sort(byStart));
   if (cyc.length) res.push(cyc);
   return res;
 }

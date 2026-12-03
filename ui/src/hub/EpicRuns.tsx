@@ -36,6 +36,8 @@ import {
   overlaps,
   readyWait,
   runTone,
+  serialOnly,
+  unlocks,
   waves,
 } from "./epicRun";
 import "./epic-run.css";
@@ -358,6 +360,8 @@ function Approval({ view, plan, act, busy }: { view: EpicRunView; plan: EpicPlan
   const ws = useMemo(() => waves(plan), [plan]);
   const over = useMemo(() => overlaps(plan), [plan]);
   const blockers = useMemo(() => blockersOf(plan), [plan]);
+  const unlocked = useMemo(() => unlocks(plan), [plan]);
+  const serial = useMemo(() => serialOnly(plan), [plan]);
   const byNumber = new Map(plan.nodes.map((n) => [n.number, n]));
   const missing = plan.nodes.filter((n) => !n.model).map((n) => `#${n.number}`);
   return (
@@ -400,7 +404,10 @@ function Approval({ view, plan, act, busy }: { view: EpicRunView; plan: EpicPlan
       <div className="er-body">
         <div className="er-main">
           <h4>Ordem e paralelismo</h4>
-          <p className="muted small">Cada onda começa quando os bloqueantes estão mesclados na wip.</p>
+          <p className="muted small">
+            Cada onda começa quando os bloqueantes estão mesclados na wip. Dentro da onda, na ordem prevista de início:
+            primeiro a que destrava mais sub-issues.
+          </p>
           <div className="er-waves" role="list" aria-label="Ondas do plano">
             {ws.map((w, i) => (
               <div key={i} className="er-wave" role="listitem" aria-label={`Onda ${i + 1}`}>
@@ -408,17 +415,28 @@ function Approval({ view, plan, act, busy }: { view: EpicRunView; plan: EpicPlan
                   ONDA {i + 1}
                   {w.length > 1 && ` · ${w.length} em paralelo`}
                 </div>
-                {w.map((n) => {
+                {w.map((n, k) => {
                   const pn = byNumber.get(n)!;
                   const o = over.get(n);
                   const deps = blockers.get(n) ?? [];
+                  const opens = unlocked.get(n) ?? 0;
                   return (
                     <article key={n} className="er-card" data-tone={o ? "attention" : undefined} aria-label={`#${n}`}>
                       <div className="er-card-title">
+                        {w.length > 1 && (
+                          <span className="er-order small muted" title="Ordem prevista de início na onda">
+                            {k + 1}º{" "}
+                          </span>
+                        )}
                         <span className="mono muted">#{n}</span> {view.titles[n] ?? ""}
                       </div>
                       {deps.length > 0 && (
                         <div className="small muted">Depois de {deps.map((d) => `#${d}`).join(", ")}</div>
+                      )}
+                      {opens > 0 && (
+                        <div className="small muted">
+                          Destrava {opens} {opens === 1 ? "sub-issue" : "sub-issues"}
+                        </div>
                       )}
                       <NodeAgent run={run} node={pn} act={act} busy={busy} />
                       <div className="er-areas">
@@ -461,6 +479,11 @@ function Approval({ view, plan, act, busy }: { view: EpicRunView; plan: EpicPlan
                 onChange={(e) => setParallel(e.target.value)}
               />
             </label>
+            {serial && parallelOf(parallel, run.max_parallel) > 1 && (
+              <p className="small er-attention" role="note" aria-label="Paralelismo efetivo">
+                As áreas em comum fazem as sub-issues rodarem uma por vez: o paralelismo escolhido não muda nada.
+              </p>
+            )}
             <label className="er-check">
               <input type="checkbox" checked={codeReview} onChange={(e) => setCodeReview(e.target.checked)} />
               <span>
