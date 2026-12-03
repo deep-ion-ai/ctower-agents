@@ -736,6 +736,34 @@ fn mesclada_fora_do_motor_vira_mesclada_de_pendente_ou_pronta() {
     }
 }
 
+/// #399: o evento do nó `mesclada` traz quanto o motor levou para perceber
+/// o merge (a hora do merge vem do espelho).
+#[test]
+fn mesclada_diz_quanto_levou_para_perceber() {
+    let mut s = snap(EpicRunStatus::Executando, vec![pnode(11, &[])], vec![]);
+    with_session(&mut s, 11, EpicNodeState::EmPr, SessionState::Idle);
+    let item = s.items.get_mut(&11).unwrap();
+    item.merged = Some(13);
+    item.merged_at = Some(T - 15_000);
+    let o = decide(&s);
+    let msg = o
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Node {
+                to: EpicNodeState::Mesclada,
+                message,
+                ..
+            } => Some(message.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        msg.ends_with("PR #13 mesclado na wip/10-epico (percebido 15 s depois do merge)"),
+        "{msg}"
+    );
+}
+
 #[test]
 fn merge_pede_rebase_aos_nos_em_pr() {
     let mut s = snap(

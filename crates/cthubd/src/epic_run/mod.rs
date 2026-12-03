@@ -8,5 +8,6 @@ pub mod plan;
 pub mod prompt;
 pub mod rpc;
 pub mod runner;
+pub mod watch;
 
 pub use runner::{spawn, Engine};

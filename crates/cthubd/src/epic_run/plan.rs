@@ -210,6 +210,10 @@ pub struct ItemSnap {
     pub open: Option<Closing>,
     /// PR da sub-issue mesclado na `wip`.
     pub merged: Option<i64>,
+    /// Hora do merge desse PR (o `updated_at` do espelho, que o merge
+    /// move): o evento do nó `mesclada` traz quanto o motor levou para
+    /// perceber (#399).
+    pub merged_at: Option<i64>,
 }
 
 /// A integração do épico (#302).
@@ -599,10 +603,11 @@ pub fn decide(s: &Snapshot) -> Outcome {
                 pr,
                 reason: None,
                 message: format!(
-                    "{}: PR #{} mesclado na {}",
+                    "{}: PR #{} mesclado na {}{}",
                     slug(number),
                     pr.unwrap_or_default(),
-                    s.wip
+                    s.wip,
+                    super::watch::detection_text(item.and_then(|i| i.merged_at), now)
                 ),
             });
             if node.state != EpicNodeState::Assumida {
