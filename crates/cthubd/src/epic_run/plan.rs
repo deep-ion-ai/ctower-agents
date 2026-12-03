@@ -18,9 +18,10 @@
 //!   conta sem janela esgotada, vaga em `max_parallel` (nós vivos:
 //!   [`EpicNodeState::is_live`]) e nenhuma área sobreposta à de outro nó
 //!   vivo ([`areas_overlap`]; nó sem áreas não conflita; o `bloqueada` com
-//!   sessão ou PR conta como vivo). Na ordem do plano,
-//!   com o modelo e o esforço do nó. Nó com pedido de decisão pendente não
-//!   inicia.
+//!   sessão ou PR conta como vivo). Na ordem de início ([`start_order`],
+//!   #398): onda, depois quantas sub-issues o nó destrava, depois a posição
+//!   no plano; com o modelo e o esforço do nó. Nó com pedido de decisão
+//!   pendente não inicia.
 //! - **Fechamento:** o do #184 com a base `wip/<épico>`: CI falho pede
 //!   correção e conta tentativa; thread de colaborador pede correção; verde
 //!   pede merge com rebase. Tentativas esgotadas ou PR parado viram pedido
@@ -399,6 +400,81 @@ fn back_status(all_merged: bool) -> EpicRunStatus {
     }
 }
 
+/// A ordem de início entre as prontas (#398): **onda** (profundidade no
+/// grafo de bloqueio do plano, a mesma da tela de aprovação: sem bloqueante
+/// no plano é a onda 0, e cada nó fica uma onda depois do bloqueante mais
+/// tardio; bloqueante fora do plano não conta), depois **quantas sub-issues
+/// o nó destrava** (descendentes no grafo, mais primeiro), depois a
+/// `position` do plano. Nós de um ciclo vão para o fim (com ciclo nada
+/// inicia, mas a ordem fica total).
+pub fn start_order(plan: &EpicPlan) -> Vec<i64> {
+    let in_plan: BTreeSet<i64> = plan.nodes.iter().map(|n| n.number).collect();
+    let mut blockers: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    let mut dependents: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for e in &plan.edges {
+        if in_plan.contains(&e.number) && in_plan.contains(&e.blocker) && e.number != e.blocker {
+            blockers.entry(e.number).or_default().push(e.blocker);
+            dependents.entry(e.blocker).or_default().push(e.number);
+        }
+    }
+    const CYCLE: usize = usize::MAX;
+    fn depth(
+        n: i64,
+        blockers: &BTreeMap<i64, Vec<i64>>,
+        memo: &mut BTreeMap<i64, usize>,
+        visiting: &mut BTreeSet<i64>,
+    ) -> usize {
+        if let Some(d) = memo.get(&n) {
+            return *d;
+        }
+        if !visiting.insert(n) {
+            return CYCLE;
+        }
+        let mut d = 0;
+        for b in blockers.get(&n).into_iter().flatten() {
+            let bd = depth(*b, blockers, memo, visiting);
+            if bd == CYCLE {
+                d = CYCLE;
+                break;
+            }
+            d = d.max(bd + 1);
+        }
+        visiting.remove(&n);
+        memo.insert(n, d);
+        d
+    }
+    let mut memo = BTreeMap::new();
+    let unlocks = |n: i64| {
+        let mut seen: BTreeSet<i64> = BTreeSet::new();
+        let mut stack = vec![n];
+        while let Some(x) = stack.pop() {
+            for d in dependents.get(&x).into_iter().flatten() {
+                if *d != n && seen.insert(*d) {
+                    stack.push(*d);
+                }
+            }
+        }
+        seen.len()
+    };
+    let mut keyed: Vec<(usize, std::cmp::Reverse<usize>, i64, usize, i64)> = plan
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, pn)| {
+            let d = depth(pn.number, &blockers, &mut memo, &mut BTreeSet::new());
+            (
+                d,
+                std::cmp::Reverse(unlocks(pn.number)),
+                pn.position,
+                i,
+                pn.number,
+            )
+        })
+        .collect();
+    keyed.sort();
+    keyed.into_iter().map(|k| k.4).collect()
+}
+
 /// Decide o ciclo de uma execução.
 pub fn decide(s: &Snapshot) -> Outcome {
     let mut out = Outcome::default();
@@ -773,8 +849,10 @@ pub fn decide(s: &Snapshot) -> Outcome {
         };
         let mut occupied: Vec<i64> = live.iter().copied().collect();
         let max = s.run.max_parallel as usize;
-        for pn in &plan.nodes {
-            let n = pn.number;
+        let by_number: BTreeMap<i64, &ct_hub_store::EpicPlanNode> =
+            plan.nodes.iter().map(|n| (n.number, n)).collect();
+        for n in start_order(plan) {
+            let pn = by_number[&n];
             if !became_ready.contains(&n) || pending_for(n) || asked.contains(&n) {
                 continue;
             }

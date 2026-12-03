@@ -317,6 +317,35 @@ fn inicia_na_ordem_do_plano_ate_o_paralelismo() {
     assert_eq!(starts(&decide(&s)), vec![12]);
 }
 
+/// #398: entre as prontas, a onda vem primeiro, depois quantas sub-issues
+/// o nó destrava, depois a posição. O exemplo da issue: depois do merge da
+/// 11, ficam prontas 12 (onda 2), 13 e 14 (onda 1); a 14 destrava 15 e 16.
+#[test]
+fn inicia_por_onda_e_pelo_que_destrava() {
+    let shared = &["crates/schema/"][..];
+    let plan_nodes = || (11..=16).map(|n| pnode(n, shared)).collect::<Vec<_>>();
+    let edges = || vec![edge(12, 11), edge(15, 14), edge(16, 14)];
+    let mut s = snap(EpicRunStatus::Executando, plan_nodes(), edges());
+    set(&mut s, 11, |x| x.state = EpicNodeState::Mesclada);
+    let o = decide(&s);
+    assert_eq!(starts(&o), vec![14]);
+    for n in [12, 13, 14] {
+        assert!(node_moves(&o).contains(&(n, EpicNodeState::Pronta)), "{n}");
+    }
+    // A ordem completa: onda 1 (14 destrava duas, 11 uma, 13 nenhuma),
+    // depois a onda 2 pela posição.
+    let plan = s.plan.as_ref().unwrap();
+    assert_eq!(start_order(plan), vec![14, 11, 13, 12, 15, 16]);
+    // Empate em tudo: a posição do plano, mesmo fora da ordem do vetor.
+    let mut p = plan.clone();
+    p.edges.clear();
+    p.nodes.reverse();
+    assert_eq!(start_order(&p), vec![11, 12, 13, 14, 15, 16]);
+    // Bloqueante fora do plano não conta para a onda; ciclo vai para o fim.
+    p.edges = vec![edge(11, 99), edge(12, 13), edge(13, 12)];
+    assert_eq!(start_order(&p), vec![11, 14, 15, 16, 12, 13]);
+}
+
 #[test]
 fn areas_sobrepostas_sem_aresta_nao_rodam_juntas() {
     // (áreas da 11, áreas da 12) -> inicia as duas?
