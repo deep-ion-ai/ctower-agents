@@ -44,6 +44,7 @@ pub const SENSITIVE_ENV: &[(&str, &str)] = &[
 /// Sem sensíveis separados ainda: ver o corpo do PR.
 pub const HUB_METHODS: &[&str] = &[
     "hub.assignments.add",
+    "hub.assignments.list",
     "hub.assignments.remove",
     "hub.autopilot.deps.set",
     "hub.autopilot.digest",
@@ -320,7 +321,6 @@ mod tests {
     const HUB_NOT_EXPOSED: &[&str] = &[
         // Leva qualquer método de ambiente sem passar pela allowlist.
         "hub.env.call",
-        "hub.assignments.list",
         "hub.autopilot.events",
         "hub.backup.remote.list",
         "hub.quarantine.list",
@@ -367,6 +367,76 @@ mod tests {
                 "{m} saiu do registro: tire de HUB_NOT_EXPOSED"
             );
         }
+    }
+
+    /// Arquivos de `ui/src` que não chamam o hub pela ponte: testes, o
+    /// registro gerado (`protocol/`) e a API falsa.
+    fn fora_da_varredura(path: &std::path::Path) -> bool {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        name.contains(".test.")
+            || path.components().any(|c| c.as_os_str() == "protocol")
+            || path.ends_with("api/fake.ts")
+    }
+
+    /// Métodos passados como literal a `hubCall("hub.…")` (inclusive com
+    /// genérico e quebra de linha) no texto de um arquivo da UI.
+    fn hub_calls_fixas(src: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = src;
+        while let Some(i) = rest.find("hubCall") {
+            rest = &rest[i + "hubCall".len()..];
+            let Some(p) = rest.find('(') else { break };
+            let args = rest[p + 1..].trim_start();
+            if let Some(lit) = args.strip_prefix('"') {
+                if let Some(end) = lit.find('"') {
+                    if lit[..end].starts_with("hub.") {
+                        out.push(lit[..end].to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn varrer(dir: &std::path::Path, found: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).expect("ler ui/src") {
+            let path = entry.expect("entrada").path();
+            if fora_da_varredura(&path) {
+                continue;
+            }
+            if path.is_dir() {
+                varrer(&path, found);
+            } else if matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("ts" | "tsx")
+            ) {
+                let src = std::fs::read_to_string(&path).expect("ler arquivo da UI");
+                for m in hub_calls_fixas(&src) {
+                    found.push((m, path.display().to_string()));
+                }
+            }
+        }
+    }
+
+    /// Todo `hubCall("hub.…")` com nome fixo em `ui/src` precisa estar em
+    /// `HUB_METHODS`; senão a tela só quebra no app desktop.
+    #[test]
+    fn hub_calls_da_ui_estao_na_allowlist() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src");
+        let mut found = Vec::new();
+        varrer(&root, &mut found);
+        assert!(
+            found.iter().any(|(m, _)| m == "hub.info"),
+            "varredura não achou hubCall: {found:?}"
+        );
+        let faltando: Vec<_> = found
+            .iter()
+            .filter(|(m, _)| !HUB_METHODS.contains(&m.as_str()))
+            .collect();
+        assert!(
+            faltando.is_empty(),
+            "a UI chama método fora de HUB_METHODS: {faltando:?}"
+        );
     }
 
     #[tokio::test]
