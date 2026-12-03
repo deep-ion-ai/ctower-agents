@@ -19,6 +19,9 @@ pub(crate) async fn handle(
         return (StatusCode::BAD_REQUEST, "corpo de hook inválido").into_response();
     };
     let sessions = st.sessions.clone();
+    // `gh pr merge` visto pelo hook (#399): o outbox vai ao hub já, sem
+    // esperar o próximo envio, para o hub reler o PR em segundos.
+    let merge_seen = h.event == "PrMergeSeen";
     let result = tokio::task::spawn_blocking(move || {
         // O span nasce no thread bloqueante: é nele que o ledger é lido.
         let span = sessions.session_span(&h.session);
@@ -32,6 +35,15 @@ pub(crate) async fn handle(
         })
     })
     .await;
+    if merge_seen && matches!(result, Ok(Ok(ct_sessions::HookOutcome::Applied))) {
+        if let Some(sender) = st.hub_sender.clone() {
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = sender.push_pending() {
+                    tracing::warn!("envio ao hub depois do gh pr merge falhou: {e}");
+                }
+            });
+        }
+    }
     match result {
         Ok(Ok(_)) => StatusCode::ACCEPTED.into_response(),
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),

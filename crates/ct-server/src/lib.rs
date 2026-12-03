@@ -126,7 +126,10 @@ pub(crate) use ct_http::{bearer_ok, unauthorized};
 /// (fast-forward ou merge, sem force), a apagada depois do merge do épico
 /// nasce de novo da base (`published` = `recreated`); a resposta traz
 /// `aligned` (`up_to_date`, `updated` ou `conflict`) e `conflict_files`.
-pub const PROTOCOL_VERSION: &str = "2.33";
+/// 2.34 (#399): o hook `PostToolUse` (matcher `Bash`) da sessão: o
+/// `gh pr merge` bem-sucedido grava o evento `pr_merge_seen` e o daemon
+/// envia o outbox ao hub na hora, que relê os PRs do projeto.
+pub const PROTOCOL_VERSION: &str = "2.34";
 
 #[derive(Clone)]
 pub struct AppState {

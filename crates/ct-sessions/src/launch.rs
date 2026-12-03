@@ -1008,10 +1008,16 @@ mod tests {
     }
 
     #[test]
-    fn settings_tem_os_sete_hooks_e_matcher_bash() {
+    fn settings_tem_os_oito_hooks_e_matcher_bash() {
         let s = hook_settings("/usr/local/bin/ctower");
         let h = s["hooks"].as_object().unwrap();
-        assert_eq!(h.len(), 7);
+        assert_eq!(h.len(), 8);
+        // #399: o `gh pr merge` bem-sucedido avisa o hub.
+        assert_eq!(h["PostToolUse"][0]["matcher"], "Bash");
+        assert_eq!(
+            h["PostToolUse"][0]["hooks"][0]["command"],
+            "/usr/local/bin/ctower hook post-tool-use"
+        );
         assert_eq!(
             h["PermissionRequest"][0]["hooks"][0]["timeout"],
             PERMISSION_HOOK_TIMEOUT_SECS

@@ -30,6 +30,8 @@ const HOOKS: &[(&str, &str)] = &[
     ("SessionEnd", "session-end"),
     ("PreToolUse", "pre-tool-use"),
     ("PermissionRequest", "permission-request"),
+    // Só o `gh pr merge` bem-sucedido interessa (#399): o hub relê o PR.
+    ("PostToolUse", "post-tool-use"),
 ];
 
 /// Prazo do hook `PermissionRequest` no Claude Code (s): acima da espera
@@ -192,7 +194,7 @@ pub fn hook_settings(ctower_bin: &str) -> Value {
         let mut entry = json!({
             "hooks": [{ "type": "command", "command": format!("{ctower_bin} hook {arg}") }]
         });
-        if *event == "PreToolUse" {
+        if matches!(*event, "PreToolUse" | "PostToolUse") {
             entry["matcher"] = json!("Bash");
         }
         if *event == "PermissionRequest" {
