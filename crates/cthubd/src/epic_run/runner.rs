@@ -322,10 +322,11 @@ pub(crate) fn snapshot(
         };
         if let Some(w) = &wi {
             let prs = h.prs_for_work_item(w.id)?;
-            item.merged = prs
+            let merged = prs
                 .iter()
-                .find(|pr| pr.state == PrState::Merged && pr.base == wip)
-                .map(|pr| pr.number);
+                .find(|pr| pr.state == PrState::Merged && pr.base == wip);
+            item.merged = merged.map(|pr| pr.number);
+            item.merged_at = merged.map(|pr| pr.updated_at);
             if let Some(pr) = prs
                 .into_iter()
                 .find(|pr| pr.state == PrState::Open && pr.base == wip)
