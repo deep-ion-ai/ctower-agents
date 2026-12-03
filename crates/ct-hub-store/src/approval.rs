@@ -78,6 +78,7 @@ mod tests {
             sprints: vec![],
             meta: Default::default(),
             assignees: vec![],
+            body_hash: None,
         }
     }
 

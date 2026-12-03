@@ -34,6 +34,9 @@ pub const RUN_PROTOCOL: (u32, u32) = (2, 26);
 /// Protocolo do ambiente com `epic_run.prepare` e a recusa
 /// `AGENT_TOKEN_MISSING` da sessão de plano (#341).
 pub const PREPARE_PROTOCOL: (u32, u32) = (2, 29);
+/// Protocolo do ambiente com a `wip` em dia com a base no
+/// `epic_run.prepare` (`integrated`, `aligned`, #396).
+pub const REFRESH_PROTOCOL: (u32, u32) = (2, 33);
 /// Sessão de plano iniciada que o hub ainda não conhece conta como viva por
 /// este tempo.
 const PLAN_START_GRACE_MS: i64 = 10 * 60_000;
@@ -120,33 +123,100 @@ struct RunCtx {
     epic_title: String,
 }
 
-/// Um ciclo de todas as execuções ativas.
+/// Um ciclo de todas as execuções ativas. O erro de uma execução não para
+/// as outras (#395): fica no log do motor da execução, com um evento
+/// `cycle_failed` quando a mensagem muda e um `cycle_recovered` quando o
+/// ciclo volta a passar.
 pub async fn tick(hub: &SharedHub, port: &dyn EnvPort, now: i64) -> Result<TickResult, String> {
     let runs = hub.lock().active_epic_runs().map_err(ledger_err)?;
     let mut out = TickResult::default();
     let mut protocols: BTreeMap<String, Option<(u32, u32)>> = BTreeMap::new();
     for run in runs {
-        let Some(ctx) = run_ctx(&hub.lock(), run).map_err(ledger_err)? else {
-            continue;
-        };
-        let env = ctx.run.env_id.clone();
-        let protocol = if port.online(&env) {
-            match protocols.get(&env) {
-                Some(p) => *p,
-                None => {
-                    let p = env_protocol(port, &env).await;
-                    protocols.insert(env.clone(), p);
-                    p
-                }
-            }
-        } else {
-            None
-        };
-        let r = tick_run(hub, port, &ctx, protocol, now).await?;
-        out.changed += r.changed;
-        out.decisions += r.decisions;
+        let r = run_cycle(hub, port, run.clone(), &mut protocols, now).await;
+        if let Err(e) = cycle_outcome(&hub.lock(), &run, r, now, &mut out) {
+            tracing::warn!(
+                "execução de épico {}/{}#{}: log do motor falhou: {e}",
+                run.owner,
+                run.repo,
+                run.epic
+            );
+        }
     }
     Ok(out)
+}
+
+/// O ciclo de uma execução, com o protocolo do ambiente (lido uma vez por
+/// ciclo e ambiente).
+async fn run_cycle(
+    hub: &SharedHub,
+    port: &dyn EnvPort,
+    run: EpicRun,
+    protocols: &mut BTreeMap<String, Option<(u32, u32)>>,
+    now: i64,
+) -> Result<TickResult, String> {
+    let Some(ctx) = run_ctx(&hub.lock(), run).map_err(ledger_err)? else {
+        return Ok(TickResult::default());
+    };
+    let env = ctx.run.env_id.clone();
+    let protocol = if port.online(&env) {
+        match protocols.get(&env) {
+            Some(p) => *p,
+            None => {
+                let p = env_protocol(port, &env).await;
+                protocols.insert(env.clone(), p);
+                p
+            }
+        }
+    } else {
+        None
+    };
+    tick_run(hub, port, &ctx, protocol, now).await
+}
+
+/// Soma o resultado do ciclo da execução e grava o log do motor: o erro
+/// (sem repetir o evento enquanto a mensagem for a mesma) ou a volta.
+fn cycle_outcome(
+    h: &Hub,
+    run: &EpicRun,
+    r: Result<TickResult, String>,
+    now: i64,
+    out: &mut TickResult,
+) -> ct_ledger::Result<()> {
+    match r {
+        Ok(r) => {
+            out.changed += r.changed;
+            out.decisions += r.decisions;
+            if h.resolve_epic_run_log(run.id, now)? {
+                h.add_epic_run_event(&ev(
+                    run,
+                    now,
+                    "cycle_recovered",
+                    None,
+                    "o ciclo do motor voltou a passar".into(),
+                ))?;
+                out.changed += 1;
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                "execução de épico {}/{}#{}: ciclo falhou: {e}",
+                run.owner,
+                run.repo,
+                run.epic
+            );
+            if h.note_epic_run_log(run.id, ct_hub_store::EpicRunLogLevel::Erro, &e, now)? {
+                h.add_epic_run_event(&ev(
+                    run,
+                    now,
+                    "cycle_failed",
+                    None,
+                    format!("o motor não consegue avançar: {e}"),
+                ))?;
+                out.changed += 1;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_ctx(h: &Hub, run: EpicRun) -> ct_ledger::Result<Option<RunCtx>> {
@@ -237,10 +307,10 @@ pub(crate) fn snapshot(
     for n in &numbers {
         let issue = issues.get(n);
         let wi = h.find_work_item(&run.owner, &run.repo, *n)?;
-        let fingerprint = issue.map(|i| {
-            ct_hub_store::issue_fingerprint(
+        let fingerprint = issue.and_then(|i| {
+            ct_hub_store::epic_issue_fingerprint(
                 &i.title,
-                i.updated_at,
+                i.body_hash.as_deref(),
                 wi.as_ref().and_then(|w| w.priority).map(|p| p.as_str()),
                 &i.labels,
             )
@@ -252,10 +322,11 @@ pub(crate) fn snapshot(
         };
         if let Some(w) = &wi {
             let prs = h.prs_for_work_item(w.id)?;
-            item.merged = prs
+            let merged = prs
                 .iter()
-                .find(|pr| pr.state == PrState::Merged && pr.base == wip)
-                .map(|pr| pr.number);
+                .find(|pr| pr.state == PrState::Merged && pr.base == wip);
+            item.merged = merged.map(|pr| pr.number);
+            item.merged_at = merged.map(|pr| pr.updated_at);
             if let Some(pr) = prs
                 .into_iter()
                 .find(|pr| pr.state == PrState::Open && pr.base == wip)
@@ -300,6 +371,7 @@ pub(crate) fn snapshot(
                     human_input_at,
                     waiting,
                     running_at,
+                    started_at: Some(i.started_at),
                 },
             );
         }
@@ -326,9 +398,13 @@ pub(crate) fn snapshot(
             integration.session = Some(SessionSnap {
                 state: i.state,
                 idle_since: (i.state == ct_core::SessionState::Idle).then_some(i.idle_since),
-                human_input_at: None,
-                waiting: None,
+                human_input_at: h.last_human_input(id)?,
+                // O pedido ao humano vale se nada veio depois dele (#341, #400).
+                waiting: h.last_needs_human(id)?.filter(|(at, _)| {
+                    i.state == ct_core::SessionState::Running && *at >= i.last_event_at - 1_000
+                }),
                 running_at: None,
+                started_at: Some(i.started_at),
             });
         }
     }
@@ -338,7 +414,14 @@ pub(crate) fn snapshot(
             .into_iter()
             .filter(|pr| pr.head == wip && pr.base == p.base_branch)
             .collect();
-        integration.merged = prs.iter().any(|pr| pr.state == PrState::Merged);
+        // Só o PR desta execução (#396): o de uma execução anterior, já
+        // mesclado quando ela nasceu, fica no piso.
+        integration.merged = prs
+            .iter()
+            .filter(|pr| pr.state == PrState::Merged)
+            .filter(|pr| run.integration_pr_floor.is_none_or(|f| pr.number > f))
+            .map(|pr| pr.number)
+            .max();
         if let Some(pr) = prs.into_iter().find(|pr| pr.state == PrState::Open) {
             integration.open = Some(Closing {
                 work_item_id: w.id,
@@ -365,7 +448,9 @@ pub(crate) fn snapshot(
             }
         }
     }
+    let stall_floor = stall_floor(&h.epic_decisions(run.id, false)?);
     Ok(Some(Snapshot {
+        stall_floor,
         revivals,
         integration,
         handback_at,
@@ -493,14 +578,11 @@ async fn tick_run(
             }
         }
     }
-    // Sem a `wip` no hub, o ambiente a prepara (#341): publica no `origin`
-    // e registra no work item do épico, sem sessão.
-    let wip = match ctx.wip.clone() {
-        Some(w) => w,
-        None => match prepare_wip(hub, port, ctx, protocol, now, &mut out).await? {
-            Some(w) => w,
-            None => return Ok(out),
-        },
+    // Sem a `wip` no hub (#341), ou numa execução nova (#396), o ambiente a
+    // prepara: publica no `origin` em dia com a base e registra no work
+    // item do épico, sem sessão.
+    let Some(wip) = wip_gate(hub, port, ctx, protocol, now, &mut out).await? else {
+        return Ok(out);
     };
 
     // Sessão de plano.
@@ -856,6 +938,19 @@ async fn tick_run(
                     .save_autopilot_close(&close, now)
                     .map_err(ledger_err)?;
             }
+            Action::MigrateFingerprint {
+                number,
+                fingerprint,
+                message,
+            } => {
+                hub.lock()
+                    .set_epic_plan_fingerprint(run.id, number, &fingerprint)
+                    .map_err(ledger_err)?;
+                rec(
+                    ev(run, now, "fingerprint_migrated", Some(number), message),
+                    &mut out,
+                )?;
+            }
             Action::Rebase {
                 number,
                 session_id,
@@ -1157,6 +1252,17 @@ fn set_node_session(
     Ok(())
 }
 
+/// Quando o desenvolvedor respondeu o último pedido `sem_progresso` da
+/// execução inteira (sem sub-issue; #400). 0 = nunca.
+fn stall_floor(decisions: &[ct_hub_store::EpicDecision]) -> i64 {
+    decisions
+        .iter()
+        .filter(|d| d.number.is_none() && d.origin == EpicDecisionOrigin::SemProgresso)
+        .filter_map(|d| d.answered_at)
+        .max()
+        .unwrap_or(0)
+}
+
 /// Sessões de plano seguidas que terminam sem plano antes do pedido de
 /// decisão `plano_falhou` (#341).
 pub const PLAN_MAX_ATTEMPTS: usize = 2;
@@ -1207,11 +1313,96 @@ fn ask_plan_decision(
     Ok(())
 }
 
+/// A `wip` com que o ciclo segue; `None` = ainda não.
+///
+/// Sem a `wip` no hub, o ambiente a prepara (#341). Com ela, a execução
+/// nova (`planejando`, sem `wip_ready`) também passa pela preparação num
+/// ambiente com [`REFRESH_PROTOCOL`] (#396): a `wip` da execução anterior
+/// pode ter sido apagada depois do merge do épico ou ter ficado atrás da
+/// base. O conflito com a base vira o pedido `wip_conflito`, que segura o
+/// plano até a resposta: `conferir_de_novo` prepara outra vez, `seguir`
+/// libera a `wip` como está.
+async fn wip_gate(
+    hub: &SharedHub,
+    port: &dyn EnvPort,
+    ctx: &RunCtx,
+    protocol: Option<(u32, u32)>,
+    now: i64,
+    out: &mut TickResult,
+) -> Result<Option<String>, String> {
+    let run = &ctx.run;
+    let Some(wip) = ctx.wip.clone() else {
+        return prepare_wip(hub, port, ctx, protocol, now, out).await;
+    };
+    if run.status != EpicRunStatus::Planejando || !protocol.is_some_and(|p| p >= REFRESH_PROTOCOL) {
+        return Ok(Some(wip));
+    }
+    {
+        let h = hub.lock();
+        if h.epic_run_event_at(run.id, "wip_ready")
+            .map_err(ledger_err)?
+            .is_some()
+        {
+            return Ok(Some(wip));
+        }
+        let last = h
+            .epic_decisions(run.id, false)
+            .map_err(ledger_err)?
+            .into_iter()
+            .rfind(|d| d.origin == EpicDecisionOrigin::WipConflito);
+        if let Some(d) = last {
+            match d.answer.as_deref() {
+                None => return Ok(None),
+                Some("seguir") => {
+                    if record(
+                        &h,
+                        ev(
+                            run,
+                            now,
+                            "wip_ready",
+                            None,
+                            format!(
+                                "branch de integração {wip} mantida atrás da {} (pedido {}:                                  seguir); a integração resolve o conflito",
+                                ctx.project.base_branch, d.id
+                            ),
+                        ),
+                    )
+                    .map_err(ledger_err)?
+                    {
+                        out.changed += 1;
+                    }
+                    return Ok(Some(wip));
+                }
+                _ => {}
+            }
+        }
+    }
+    prepare_wip(hub, port, ctx, protocol, now, out).await
+}
+
+/// O PR `wip → base` do épico já foi mesclado (no espelho): a `wip` que
+/// sobrou no clone é da execução anterior (#396).
+fn wip_integrated(h: &Hub, ctx: &RunCtx) -> ct_ledger::Result<bool> {
+    let run = &ctx.run;
+    let (Some(wip), Some(w)) = (
+        ctx.wip.as_deref(),
+        h.find_work_item(&run.owner, &run.repo, run.epic)?,
+    ) else {
+        return Ok(false);
+    };
+    Ok(h.prs_for_work_item(w.id)?.iter().any(|pr| {
+        pr.state == PrState::Merged && pr.head == wip && pr.base == ctx.project.base_branch
+    }))
+}
+
 /// Pede ao ambiente da execução a branch de integração do épico (#341):
 /// `epic_run.prepare` a publica no `origin` (a do clone sobe; sem nenhuma,
-/// nasce da base) e a registra no work item do épico. O hub grava a mesma no
-/// espelho para seguir no mesmo ciclo. `None` = ainda sem `wip` (ambiente
-/// fora do ar ou desatualizado, ou a preparação falhou, com o evento).
+/// nasce da base; desde o [`REFRESH_PROTOCOL`], a que está lá recebe a base
+/// e a apagada depois do merge do épico nasce de novo, #396) e a registra no
+/// work item do épico. O hub grava a mesma no espelho para seguir no mesmo
+/// ciclo. `None` = ainda sem `wip` (ambiente fora do ar ou desatualizado, a
+/// preparação falhou, com o evento, ou a `wip` conflita com a base, com o
+/// pedido `wip_conflito`).
 async fn prepare_wip(
     hub: &SharedHub,
     port: &dyn EnvPort,
@@ -1249,11 +1440,13 @@ async fn prepare_wip(
         )?;
         return Ok(None);
     }
+    let integrated = wip_integrated(&hub.lock(), ctx).map_err(ledger_err)?;
     let params = json!({
         "owner": run.owner,
         "repo": run.repo,
         "epic": run.epic,
         "title": ctx.epic_title,
+        "integrated": integrated,
     });
     match port
         .call(run.env_id.clone(), "epic_run.prepare", params)
@@ -1271,16 +1464,68 @@ async fn prepare_wip(
                 )?;
                 return Ok(None);
             };
-            let how = match v.get("published").and_then(Value::as_str) {
-                Some("base") => format!("criada a partir da {}", ctx.project.base_branch),
+            let base = &ctx.project.base_branch;
+            let mut how = match v.get("published").and_then(Value::as_str) {
+                Some("base") => format!("criada a partir da {base}"),
+                Some("recreated") => format!(
+                    "criada de novo a partir da {base}: a anterior não estava mais no origin,                      apagada depois do merge do épico"
+                ),
                 Some("local") => "enviada do clone do ambiente".into(),
                 _ => "já estava no origin".into(),
             };
+            if v.get("aligned").and_then(Value::as_str) == Some("updated") {
+                how.push_str(&format!("; a {base} foi trazida para ela"));
+            }
             let h = hub.lock();
             let wip = h
                 .set_work_item_branch_if_missing(&run.owner, &run.repo, run.epic, branch)
                 .map_err(ledger_err)?
                 .unwrap_or_else(|| branch.to_string());
+            if v.get("aligned").and_then(Value::as_str) == Some("conflict") {
+                let files: Vec<&str> = v
+                    .get("conflict_files")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let pending = h
+                    .epic_decisions(run.id, true)
+                    .map_err(ledger_err)?
+                    .iter()
+                    .any(|d| d.origin == EpicDecisionOrigin::WipConflito);
+                if !pending {
+                    let text = format!(
+                        "a branch de integração {wip} está atrás da {base} e o merge da base                          conflita ({}). Traga a {base} para a {wip} resolvendo o conflito e                          confira de novo, ou siga com ela como está.",
+                        if files.is_empty() {
+                            "sem a lista de arquivos".to_string()
+                        } else {
+                            files.join(", ")
+                        }
+                    );
+                    let d = h
+                        .add_epic_decision(
+                            run.id,
+                            None,
+                            EpicDecisionOrigin::WipConflito,
+                            &text,
+                            now,
+                        )
+                        .map_err(ledger_err)?;
+                    h.add_epic_run_event(&EpicRunEvent {
+                        reason: Some(EpicDecisionOrigin::WipConflito.as_str().into()),
+                        ..ev(
+                            run,
+                            now,
+                            "decision_requested",
+                            None,
+                            format!("pedido {}: {text}", d.id),
+                        )
+                    })
+                    .map_err(ledger_err)?;
+                    out.changed += 1;
+                    out.decisions += 1;
+                }
+                return Ok(None);
+            }
             if record(
                 &h,
                 ev(
@@ -1306,6 +1551,72 @@ async fn prepare_wip(
             Ok(None)
         }
     }
+}
+
+/// A sessão de plano viva parada sem avisar (#400): esperando uma resposta
+/// do humano, ociosa sem gravar o plano ou além do teto de duração. Abre o
+/// pedido `sem_progresso` da execução (assumir ou reiniciar a sessão;
+/// cancelar é a ação da execução).
+fn stalled_plan_session(
+    hub: &SharedHub,
+    run: &EpicRun,
+    id: &str,
+    info: Option<&ct_hub_store::EpicSessionInfo>,
+    now: i64,
+    out: &mut TickResult,
+) -> Result<(), String> {
+    let Some(i) = info else {
+        return Ok(());
+    };
+    let h = hub.lock();
+    let decisions = h.epic_decisions(run.id, false).map_err(ledger_err)?;
+    if decisions.iter().any(|d| {
+        d.answer.is_none() && d.number.is_none() && d.origin == EpicDecisionOrigin::SemProgresso
+    }) {
+        return Ok(());
+    }
+    let snap = super::plan::SessionSnap {
+        state: i.state,
+        idle_since: (i.state == ct_core::SessionState::Idle).then_some(i.idle_since),
+        human_input_at: h.last_human_input(id).map_err(ledger_err)?,
+        // O pedido ao humano vale se nada veio depois dele (#341).
+        waiting: h
+            .last_needs_human(id)
+            .map_err(ledger_err)?
+            .filter(|(at, _)| {
+                i.state == ct_core::SessionState::Running && *at >= i.last_event_at - 1_000
+            }),
+        running_at: None,
+        started_at: Some(i.started_at),
+    };
+    let label = format!("{}/{}#{}", run.owner, run.repo, run.epic);
+    let Some(text) = super::plan::run_session_stall(
+        now,
+        &snap,
+        &format!("{label} (sessão de plano)"),
+        stall_floor(&decisions),
+        true,
+        Some(super::plan::PLAN_SESSION_MAX_MS),
+    ) else {
+        return Ok(());
+    };
+    let d = h
+        .add_epic_decision(run.id, None, EpicDecisionOrigin::SemProgresso, &text, now)
+        .map_err(ledger_err)?;
+    h.add_epic_run_event(&EpicRunEvent {
+        reason: Some(EpicDecisionOrigin::SemProgresso.as_str().into()),
+        ..ev(
+            run,
+            now,
+            "decision_requested",
+            None,
+            format!("pedido {}: {text}", d.id),
+        )
+    })
+    .map_err(ledger_err)?;
+    out.changed += 1;
+    out.decisions += 1;
+    Ok(())
 }
 
 /// Inicia (ou reinicia) a sessão de plano da execução em `planejando` ou
@@ -1338,6 +1649,7 @@ async fn plan_session(
             None => now - run.updated_at < PLAN_START_GRACE_MS,
         };
         if alive {
+            stalled_plan_session(hub, run, id, info.as_ref(), now, out)?;
             return Ok(());
         }
         // Interrompida (ambiente reiniciado): retoma a mesma conversa, sem
@@ -1623,6 +1935,8 @@ mod tests {
         offline: std::sync::atomic::AtomicBool,
         /// Erro do `session.resume`.
         resume_error: Mutex<Option<(i64, String)>>,
+        /// Resposta do `epic_run.prepare` (padrão: criada da base).
+        prepare: Mutex<Option<Value>>,
     }
 
     impl FakePort {
@@ -1678,20 +1992,21 @@ mod tests {
                 .iter()
                 .filter(|(m, _)| m == "session.start_project")
                 .count();
-            let r = match method {
-                "env.info" => json!({ "protocol": self.protocol.unwrap_or("2.29") }),
-                "session.start" => json!({ "id": format!("s-{n}"), "cwd": format!("/wt/{n}") }),
-                "session.start_project" => json!({ "id": format!("s-plano-{plans}") }),
-                "session.resume" => {
-                    let old = params["session_id"].as_str().unwrap_or_default();
-                    json!({ "id": format!("{old}-r") })
-                }
-                "epic_run.prepare" => {
-                    json!({ "branch": "wip/10-acme-10", "published": "base" })
-                }
-                "worktree.remove" => self.removal.clone().unwrap_or(json!({ "removed": true })),
-                _ => json!({}),
-            };
+            let r =
+                match method {
+                    "env.info" => json!({ "protocol": self.protocol.unwrap_or("2.29") }),
+                    "session.start" => json!({ "id": format!("s-{n}"), "cwd": format!("/wt/{n}") }),
+                    "session.start_project" => json!({ "id": format!("s-plano-{plans}") }),
+                    "session.resume" => {
+                        let old = params["session_id"].as_str().unwrap_or_default();
+                        json!({ "id": format!("{old}-r") })
+                    }
+                    "epic_run.prepare" => self.prepare.lock().unwrap().clone().unwrap_or_else(
+                        || json!({ "branch": "wip/10-acme-10", "published": "base" }),
+                    ),
+                    "worktree.remove" => self.removal.clone().unwrap_or(json!({ "removed": true })),
+                    _ => json!({}),
+                };
             Box::pin(async move { Ok(r) })
         }
     }
@@ -2329,6 +2644,148 @@ mod tests {
         );
     }
 
+    /// A sessão de plano iniciada e conhecida do hub, no estado `state`
+    /// (#400).
+    async fn plan_running(hub: &SharedHub, port: &FakePort, state: &str) -> EpicRun {
+        let pid = setup(&hub.lock());
+        let run = hub.lock().create_epic_run(&new_run(pid), T).unwrap();
+        tick(hub, port, T).await.unwrap();
+        mirror_session(&hub.lock(), "s-plano-1", state);
+        hub.lock().epic_run(run.id).unwrap().unwrap()
+    }
+
+    fn pending_stalls(hub: &SharedHub, run: i64) -> Vec<ct_hub_store::EpicDecision> {
+        hub.lock()
+            .epic_decisions(run, true)
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.origin == EpicDecisionOrigin::SemProgresso)
+            .collect()
+    }
+
+    /// #400: a sessão de plano parada num pedido de permissão ou pergunta
+    /// vira o pedido `sem_progresso` da execução em 5 min.
+    #[tokio::test]
+    async fn sessao_de_plano_esperando_o_humano_pede_decisao_em_5_min() {
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let port = FakePort::default();
+        let run = plan_running(&hub, &port, "running").await;
+        {
+            let h = hub.lock();
+            let wi = h
+                .find_work_item("acme", "acme-web", 10)
+                .unwrap()
+                .unwrap()
+                .id;
+            h.conn()
+                .execute_batch(&format!(
+                    "UPDATE session SET last_event_at = {t} WHERE id = 's-plano-1';
+                     INSERT INTO event (uid, env_id, hlc, ts, project_id, work_item_id,
+                                        session_id, type, payload)
+                       VALUES ('u-nh', 'env-a', 1, {t}, {pid}, {wi}, 's-plano-1', 'needs_human',
+                               '{{\"message\":\"Claude needs your permission\"}}');",
+                    t = T + 10,
+                    pid = run.project_id,
+                ))
+                .unwrap();
+        }
+        let r = tick(&hub, &port, T + 60_000).await.unwrap();
+        assert_eq!(r.decisions, 0, "antes do prazo");
+        let r = tick(&hub, &port, T + 10 + super::plan::WAITING_HUMAN_MS)
+            .await
+            .unwrap();
+        assert_eq!(r.decisions, 1);
+        let d = pending_stalls(&hub, run.id);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].number, None);
+        assert_eq!(d[0].options, vec!["assumir", "reiniciar"]);
+        assert!(d[0].text.contains("sessão de plano"), "{d:?}");
+        assert!(d[0].text.contains("needs your permission"), "{d:?}");
+        // Sem repetir enquanto o pedido está pendente; a sessão segue viva.
+        let r = tick(&hub, &port, T + 20 * 60_000).await.unwrap();
+        assert_eq!(r.decisions, 0);
+        assert_eq!(pending_stalls(&hub, run.id).len(), 1);
+        assert_eq!(starts(&port), 1);
+    }
+
+    /// #400: ociosa sem gravar o plano (15 min) e o teto de 60 min.
+    #[tokio::test]
+    async fn sessao_de_plano_ociosa_ou_alem_do_teto_pede_decisao() {
+        // Ociosa: o último evento da sessão é a ociosidade.
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let port = FakePort::default();
+        let run = plan_running(&hub, &port, "idle").await;
+        let r = tick(&hub, &port, T + 14 * 60_000).await.unwrap();
+        assert_eq!(r.decisions, 0);
+        let r = tick(&hub, &port, T + super::plan::IDLE_NO_SAVE_MS)
+            .await
+            .unwrap();
+        assert_eq!(r.decisions, 1);
+        assert!(pending_stalls(&hub, run.id)[0].text.contains("ociosa"));
+        // Rodando (parece trabalhar) além do teto.
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let port = FakePort::default();
+        let run = plan_running(&hub, &port, "running").await;
+        // Dentro do teto, e as mensagens do agente mantêm a sessão rodando.
+        let r = tick(&hub, &port, T + super::plan::PLAN_SESSION_MAX_MS - 1)
+            .await
+            .unwrap();
+        assert_eq!(r.decisions, 0);
+        let r = tick(&hub, &port, T + super::plan::PLAN_SESSION_MAX_MS)
+            .await
+            .unwrap();
+        assert_eq!(r.decisions, 1);
+        assert!(pending_stalls(&hub, run.id)[0].text.contains("60 min"));
+    }
+
+    /// #400: "reiniciar" encerra a sessão de plano e o motor inicia outra;
+    /// "assumir" deixa a sessão e dá um prazo novo, sem o pedido voltar na
+    /// hora.
+    #[tokio::test]
+    async fn sessao_de_plano_parada_reiniciar_e_assumir() {
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let port = FakePort::default();
+        let run = plan_running(&hub, &port, "running").await;
+        let t1 = T + super::plan::PLAN_SESSION_MAX_MS;
+        tick(&hub, &port, t1).await.unwrap();
+        let d = pending_stalls(&hub, run.id).remove(0);
+        // Assumir: a sessão fica; o prazo conta da resposta.
+        {
+            let h = hub.lock();
+            let d = h
+                .answer_epic_decision(d.id, "assumir", "fulano", t1 + 1)
+                .unwrap();
+            let r = h.epic_run(run.id).unwrap().unwrap();
+            assert_eq!(
+                super::super::rpc::apply_answer(&h, &r, &d, None, t1 + 1).unwrap(),
+                None
+            );
+            assert_eq!(r.plan_session.as_deref(), Some("s-plano-1"));
+        }
+        let r = tick(&hub, &port, t1 + 2 * 60_000).await.unwrap();
+        assert_eq!(r.decisions, 0);
+        assert_eq!(starts(&port), 1);
+        // Passado o teto outra vez, pede de novo; agora reinicia.
+        let t2 = t1 + 1 + super::plan::PLAN_SESSION_MAX_MS;
+        let r = tick(&hub, &port, t2).await.unwrap();
+        assert_eq!(r.decisions, 1);
+        let d = pending_stalls(&hub, run.id).remove(0);
+        {
+            let h = hub.lock();
+            let d = h
+                .answer_epic_decision(d.id, "reiniciar", "fulano", t2 + 1)
+                .unwrap();
+            let r = h.epic_run(run.id).unwrap().unwrap();
+            assert_eq!(
+                super::super::rpc::apply_answer(&h, &r, &d, None, t2 + 1).unwrap(),
+                Some("s-plano-1".into())
+            );
+            assert_eq!(h.epic_run(run.id).unwrap().unwrap().plan_session, None);
+        }
+        tick(&hub, &port, t2 + 2).await.unwrap();
+        assert_eq!(starts(&port), 2);
+    }
+
     /// #341: a sub-issue mesclada leva junto os pedidos pendentes dela; os
     /// das outras ficam.
     #[tokio::test]
@@ -2376,6 +2833,136 @@ mod tests {
         assert!(ev.iter().any(|e| e.kind == "decided"
             && e.number == Some(11)
             && e.message.contains("mesclada")));
+    }
+
+    /// O espelho com o PR `pr` da sub-issue `n` mesclado na `wip/10-x`.
+    fn merged_in_wip(h: &Hub, pid: i64, n: i64, pr: i64) {
+        h.conn()
+            .execute(
+                "INSERT INTO work_item (project_id, gh_number, kind, status, created_at)
+                 VALUES (?1, ?2, 'issue', 'em_execucao', 1)",
+                rusqlite::params![pid, n],
+            )
+            .unwrap();
+        let wi = h.find_work_item("acme", "acme-web", n).unwrap().unwrap().id;
+        h.apply_github(
+            &GithubSnapshot {
+                project_id: pid,
+                issues: vec![issue(10, None), issue(11, Some(10)), issue(12, Some(10))],
+                prs: vec![ct_ledger::PrRow {
+                    number: pr,
+                    work_item_id: wi,
+                    head: format!("feat/{n}"),
+                    base: "wip/10-x".into(),
+                    state: PrState::Merged,
+                    url: String::new(),
+                    updated_at: 1,
+                    head_sha: None,
+                }],
+                ..Default::default()
+            },
+            "env-a",
+        )
+        .unwrap();
+    }
+
+    /// #395: sub-issue com o nó `pendente` e PR já mesclado na `wip` fora
+    /// do motor (sessão manual): o nó vira `mesclada` e a execução segue,
+    /// sem erro de ciclo.
+    #[tokio::test]
+    async fn sub_issue_mesclada_fora_do_motor_vira_mesclada() {
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let pid = setup(&hub.lock());
+        let run = approved(&hub.lock(), pid);
+        merged_in_wip(&hub.lock(), pid, 11, 13);
+        let port = FakePort::default();
+        tick(&hub, &port, T + 1).await.unwrap();
+        let h = hub.lock();
+        let n = h.epic_node(run.id, 11).unwrap().unwrap();
+        assert_eq!((n.state, n.pr), (EpicNodeState::Mesclada, Some(13)));
+        // A 12 (bloqueada pela 11) já começa no mesmo ciclo.
+        assert_eq!(
+            h.epic_node(run.id, 12).unwrap().unwrap().state,
+            EpicNodeState::EmExecucao
+        );
+        assert!(h.epic_run_cycle_error(run.id).unwrap().is_none());
+        assert!(!kinds(&h, run.id).contains(&"cycle_failed".to_string()));
+    }
+
+    /// #395: com o PR mesclado antes da aprovação, o nó já nasce `mesclada`.
+    #[tokio::test]
+    async fn sub_issue_mesclada_antes_da_aprovacao_nasce_mesclada() {
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let pid = setup(&hub.lock());
+        merged_in_wip(&hub.lock(), pid, 11, 13);
+        let run = approved(&hub.lock(), pid);
+        let n = hub.lock().epic_node(run.id, 11).unwrap().unwrap();
+        assert_eq!((n.state, n.pr), (EpicNodeState::Mesclada, Some(13)));
+        tick(&hub, &FakePort::default(), T + 1).await.unwrap();
+        assert!(hub.lock().epic_run_cycle_error(run.id).unwrap().is_none());
+    }
+
+    /// #395: o ciclo que falha numa execução não para a outra; o erro vai
+    /// para o log do motor com um evento só enquanto repete, e sai quando o
+    /// ciclo volta a passar.
+    #[tokio::test]
+    async fn erro_de_uma_execucao_nao_para_as_outras() {
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let pid = setup(&hub.lock());
+        let a = approved(&hub.lock(), pid);
+        let b = {
+            let h = hub.lock();
+            h.conn()
+                .execute(
+                    "INSERT INTO work_item (project_id, gh_number, kind, status, branch, created_at)
+                     VALUES (?1, 20, 'epic', 'em_execucao', 'wip/20-y', 1)",
+                    rusqlite::params![pid],
+                )
+                .unwrap();
+            h.create_epic_run(
+                &NewEpicRun {
+                    epic: 20,
+                    ..new_run(pid)
+                },
+                T,
+            )
+            .unwrap()
+        };
+        assert!(a.id < b.id, "a com erro vem antes na lista");
+        let set_state = |s: &str| {
+            hub.lock()
+                .conn()
+                .execute(
+                    "UPDATE epic_node SET state = ?2 WHERE run_id = ?1 AND number = 11",
+                    rusqlite::params![a.id, s],
+                )
+                .unwrap();
+        };
+        set_state("quebrado");
+        let port = FakePort::default();
+        tick(&hub, &port, T + 1).await.unwrap();
+        tick(&hub, &port, T + 60_000).await.unwrap();
+        {
+            let h = hub.lock();
+            // A outra execução foi processada: a sessão de plano começou.
+            assert_eq!(kinds(&h, b.id), vec!["plan_started"]);
+            let failed: Vec<_> = kinds(&h, a.id)
+                .into_iter()
+                .filter(|k| k == "cycle_failed")
+                .collect();
+            assert_eq!(failed.len(), 1);
+            let e = h.epic_run_cycle_error(a.id).unwrap().unwrap();
+            assert_eq!((e.count, e.first_at, e.last_at), (2, T + 1, T + 60_000));
+            assert!(h.epic_run_cycle_error(b.id).unwrap().is_none());
+        }
+        set_state("pendente");
+        tick(&hub, &port, T + 120_000).await.unwrap();
+        let h = hub.lock();
+        assert!(h.epic_run_cycle_error(a.id).unwrap().is_none());
+        assert_eq!(
+            kinds(&h, a.id).last().map(String::as_str),
+            Some("cycle_recovered")
+        );
     }
 
     /// #341: a sessão de plano interrompida (ambiente reiniciado) é retomada,
@@ -2509,5 +3096,210 @@ mod tests {
                 .as_deref(),
             Some("s-10")
         );
+    }
+
+    /// O espelho com o PR `number` do épico (`wip/10-x` → `develop`).
+    fn epic_pr_in_mirror(h: &Hub, pid: i64, number: i64, state: PrState) {
+        let wi = h
+            .find_work_item("acme", "acme-web", 10)
+            .unwrap()
+            .unwrap()
+            .id;
+        h.apply_github(
+            &GithubSnapshot {
+                project_id: pid,
+                issues: vec![issue(10, None), issue(11, Some(10)), issue(12, Some(10))],
+                prs: vec![ct_ledger::PrRow {
+                    number,
+                    work_item_id: wi,
+                    head: "wip/10-x".into(),
+                    base: "develop".into(),
+                    state,
+                    url: String::new(),
+                    updated_at: 1,
+                    head_sha: None,
+                }],
+                ..Default::default()
+            },
+            "env-a",
+        )
+        .unwrap();
+    }
+
+    fn all_merged(h: &Hub, run: &EpicRun) {
+        for n in [11, 12] {
+            for to in [
+                EpicNodeState::Pronta,
+                EpicNodeState::EmExecucao,
+                EpicNodeState::Mesclada,
+            ] {
+                h.set_epic_node_state(run.id, n, to, None, T).unwrap();
+            }
+        }
+    }
+
+    fn status_of(hub: &SharedHub, run: &EpicRun) -> EpicRunStatus {
+        hub.lock().epic_run(run.id).unwrap().unwrap().status
+    }
+
+    /// #396: a execução 2 de um épico cujo PR de integração (#20) já foi
+    /// mesclado na execução 1 não conclui por ele: abre a própria sessão de
+    /// integração, espera o próprio PR e só conclui depois de encerrar a
+    /// sessão.
+    #[tokio::test]
+    async fn execucao_nova_nao_conclui_pelo_pr_antigo_do_epico() {
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let pid = setup(&hub.lock());
+        epic_pr_in_mirror(&hub.lock(), pid, 20, PrState::Merged);
+        let run = approved(&hub.lock(), pid);
+        assert_eq!(run.integration_pr_floor, Some(20));
+        all_merged(&hub.lock(), &run);
+        let port = FakePort::default();
+        tick(&hub, &port, T + 1).await.unwrap();
+        tick(&hub, &port, T + 2).await.unwrap();
+        tick(&hub, &port, T + 3).await.unwrap();
+        assert_eq!(status_of(&hub, &run), EpicRunStatus::Integrando);
+        let p = port.call_of("session.start").unwrap();
+        assert_eq!(p["kind"], "epic");
+        // O PR desta execução abre e é mesclado.
+        epic_pr_in_mirror(&hub.lock(), pid, 30, PrState::Open);
+        tick(&hub, &port, T + 4).await.unwrap();
+        assert_eq!(status_of(&hub, &run), EpicRunStatus::AguardandoMerge);
+        epic_pr_in_mirror(&hub.lock(), pid, 30, PrState::Merged);
+        tick(&hub, &port, T + 5).await.unwrap();
+        assert_eq!(status_of(&hub, &run), EpicRunStatus::AguardandoMerge);
+        assert_eq!(port.call_of("session.kill").unwrap()["session_id"], "s-10");
+        tick(&hub, &port, T + 6).await.unwrap();
+        assert_eq!(status_of(&hub, &run), EpicRunStatus::Concluido);
+        let ev = hub.lock().epic_run_events(run.id, 0, 100).unwrap();
+        let at = |f: &dyn Fn(&EpicRunEvent) -> bool| ev.iter().position(f).unwrap();
+        let started = at(&|e| e.kind == "integration_started");
+        let ended = at(&|e| e.kind == "integration_ended");
+        let done = at(&|e| e.kind == "status" && e.reason.as_deref() == Some("concluido"));
+        assert!(started < ended && ended < done, "{ev:?}");
+        assert!(ev[done].message.contains("PR #30"), "{}", ev[done].message);
+    }
+
+    /// Execução anterior à coluna do piso (nula): o PR mesclado conclui como
+    /// antes, sem travar a execução que já esperava o merge.
+    #[tokio::test]
+    async fn execucao_sem_piso_conclui_pelo_pr_mesclado() {
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let pid = setup(&hub.lock());
+        let run = approved(&hub.lock(), pid);
+        assert_eq!(run.integration_pr_floor, None);
+        all_merged(&hub.lock(), &run);
+        epic_pr_in_mirror(&hub.lock(), pid, 20, PrState::Merged);
+        let port = FakePort::default();
+        tick(&hub, &port, T + 1).await.unwrap();
+        tick(&hub, &port, T + 2).await.unwrap();
+        assert_eq!(status_of(&hub, &run), EpicRunStatus::Concluido);
+        assert!(port.call_of("session.start").is_none());
+    }
+
+    fn prepare_count(port: &FakePort) -> usize {
+        port.methods()
+            .iter()
+            .filter(|m| *m == "epic_run.prepare")
+            .count()
+    }
+
+    /// #396: a execução nova de um épico com `wip` registrada passa pela
+    /// preparação antes do plano (ambiente 2.33): o hub avisa que o PR do
+    /// épico já foi mesclado, e o `wip_ready` diz qual foi o caso. Uma vez
+    /// por execução.
+    #[tokio::test]
+    async fn execucao_nova_confere_a_wip_registrada_antes_do_plano() {
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let pid = setup(&hub.lock());
+        epic_pr_in_mirror(&hub.lock(), pid, 20, PrState::Merged);
+        let run = hub.lock().create_epic_run(&new_run(pid), T).unwrap();
+        let port = FakePort {
+            protocol: Some("2.33"),
+            ..Default::default()
+        };
+        *port.prepare.lock().unwrap() = Some(json!({
+            "branch": "wip/10-x",
+            "published": "recreated",
+            "aligned": "up_to_date",
+            "conflict_files": [],
+        }));
+        tick(&hub, &port, T).await.unwrap();
+        let p = port.call_of("epic_run.prepare").unwrap();
+        assert_eq!(p["integrated"], true);
+        assert_eq!(
+            kinds(&hub.lock(), run.id),
+            vec!["wip_ready", "plan_started"]
+        );
+        let ev = hub.lock().epic_run_events(run.id, 0, 10).unwrap();
+        assert!(
+            ev[0].message.contains("criada de novo"),
+            "{}",
+            ev[0].message
+        );
+        tick(&hub, &port, T + 60_000).await.unwrap();
+        assert_eq!(prepare_count(&port), 1);
+
+        // Ambiente anterior ao 2.33: segue com a wip registrada, sem conferir.
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let pid = setup(&hub.lock());
+        let run = hub.lock().create_epic_run(&new_run(pid), T).unwrap();
+        let port = FakePort::default();
+        tick(&hub, &port, T).await.unwrap();
+        assert_eq!(prepare_count(&port), 0);
+        assert_eq!(kinds(&hub.lock(), run.id), vec!["plan_started"]);
+    }
+
+    /// #396: a `wip` atrás da base com conflito segura o plano num pedido
+    /// `wip_conflito`; `conferir_de_novo` prepara outra vez e `seguir`
+    /// libera a `wip` como está.
+    #[tokio::test]
+    async fn conflito_da_wip_com_a_base_pede_decisao_antes_do_plano() {
+        for answer in ["conferir_de_novo", "seguir"] {
+            let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+            let pid = setup(&hub.lock());
+            let run = hub.lock().create_epic_run(&new_run(pid), T).unwrap();
+            let port = FakePort {
+                protocol: Some("2.33"),
+                ..Default::default()
+            };
+            *port.prepare.lock().unwrap() = Some(json!({
+                "branch": "wip/10-x",
+                "published": "existing",
+                "aligned": "conflict",
+                "conflict_files": ["app.txt"],
+            }));
+            let r = tick(&hub, &port, T).await.unwrap();
+            assert_eq!(r.decisions, 1);
+            let d = hub.lock().epic_decisions(run.id, true).unwrap();
+            assert_eq!(d.len(), 1);
+            assert_eq!(d[0].origin, EpicDecisionOrigin::WipConflito);
+            assert!(d[0].text.contains("app.txt"), "{}", d[0].text);
+            assert_eq!(starts(&port), 0);
+            // Pendente: nem prepara de novo nem planeja.
+            tick(&hub, &port, T + 60_000).await.unwrap();
+            assert_eq!((prepare_count(&port), starts(&port)), (1, 0));
+            hub.lock()
+                .answer_epic_decision(d[0].id, answer, "fulano", T + 1)
+                .unwrap();
+            *port.prepare.lock().unwrap() = Some(json!({
+                "branch": "wip/10-x",
+                "published": "existing",
+                "aligned": "updated",
+                "conflict_files": [],
+            }));
+            tick(&hub, &port, T + 120_000).await.unwrap();
+            let expected = if answer == "seguir" { 1 } else { 2 };
+            assert_eq!(prepare_count(&port), expected, "{answer}");
+            assert_eq!(starts(&port), 1, "{answer}");
+            let ev = hub.lock().epic_run_events(run.id, 0, 20).unwrap();
+            let ready = ev.iter().find(|e| e.kind == "wip_ready").unwrap();
+            let text = if answer == "seguir" {
+                "mantida"
+            } else {
+                "foi trazida"
+            };
+            assert!(ready.message.contains(text), "{answer}: {}", ready.message);
+        }
     }
 }

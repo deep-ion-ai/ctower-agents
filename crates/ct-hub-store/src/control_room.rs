@@ -165,6 +165,9 @@ pub enum ControlRoomStopKind {
     Falha,
     /// O ambiente da execução está fora do ar: o motor espera.
     AmbienteFora,
+    /// O ciclo do motor falha a cada rodada (#395): nada avança até a causa
+    /// ser resolvida. `reason` é a mensagem do erro.
+    MotorTravado,
 }
 
 /// O motivo de a execução estar parada, o mais relevante para agir.
@@ -409,51 +412,61 @@ impl Hub {
             .map(card);
         let pending: Vec<_> = self.epic_decisions(run.id, true)?;
         let last = self.epic_run_events_tail(run.id, 1)?.pop();
-        let stop = match run.status {
-            EpicRunStatus::Pausado => Some(ControlRoomStop {
-                kind: ControlRoomStopKind::Pausado,
-                reason: run.paused_reason.clone(),
-                number: None,
-                until: None,
-                since: Some(run.updated_at),
-            }),
-            EpicRunStatus::Estacionado => Some(ControlRoomStop {
-                kind: ControlRoomStopKind::Estacionado,
-                reason: run.paused_reason.clone(),
-                number: None,
-                until: run.resume_at,
-                since: Some(run.updated_at),
-            }),
-            _ => None,
-        }
-        .or_else(|| {
-            pending.first().map(|d| ControlRoomStop {
-                kind: ControlRoomStopKind::AguardandoDecisao,
-                reason: Some(d.text.clone()),
-                number: d.number,
-                until: None,
-                since: Some(d.created_at),
-            })
-        })
-        .or_else(|| {
-            (run.status == EpicRunStatus::AguardandoAprovacao).then_some(ControlRoomStop {
-                kind: ControlRoomStopKind::AguardandoAprovacao,
-                reason: None,
-                number: None,
-                until: None,
-                since: Some(run.updated_at),
-            })
-        })
-        .or_else(|| {
-            last.filter(|e| EPIC_FAILURE_EVENTS.contains(&e.kind.as_str()))
-                .map(|e| ControlRoomStop {
-                    kind: ControlRoomStopKind::Falha,
-                    reason: Some(e.message),
-                    number: e.number,
-                    until: None,
-                    since: Some(e.at),
-                })
+        // O ciclo que falha vem antes de tudo (#395): nem retomar nem
+        // responder adianta enquanto o motor não avança.
+        let stuck = self.epic_run_cycle_error(run.id)?.map(|e| ControlRoomStop {
+            kind: ControlRoomStopKind::MotorTravado,
+            reason: Some(e.message),
+            number: None,
+            until: None,
+            since: Some(e.first_at),
         });
+        let stop = stuck
+            .or(match run.status {
+                EpicRunStatus::Pausado => Some(ControlRoomStop {
+                    kind: ControlRoomStopKind::Pausado,
+                    reason: run.paused_reason.clone(),
+                    number: None,
+                    until: None,
+                    since: Some(run.updated_at),
+                }),
+                EpicRunStatus::Estacionado => Some(ControlRoomStop {
+                    kind: ControlRoomStopKind::Estacionado,
+                    reason: run.paused_reason.clone(),
+                    number: None,
+                    until: run.resume_at,
+                    since: Some(run.updated_at),
+                }),
+                _ => None,
+            })
+            .or_else(|| {
+                pending.first().map(|d| ControlRoomStop {
+                    kind: ControlRoomStopKind::AguardandoDecisao,
+                    reason: Some(d.text.clone()),
+                    number: d.number,
+                    until: None,
+                    since: Some(d.created_at),
+                })
+            })
+            .or_else(|| {
+                (run.status == EpicRunStatus::AguardandoAprovacao).then_some(ControlRoomStop {
+                    kind: ControlRoomStopKind::AguardandoAprovacao,
+                    reason: None,
+                    number: None,
+                    until: None,
+                    since: Some(run.updated_at),
+                })
+            })
+            .or_else(|| {
+                last.filter(|e| EPIC_FAILURE_EVENTS.contains(&e.kind.as_str()))
+                    .map(|e| ControlRoomStop {
+                        kind: ControlRoomStopKind::Falha,
+                        reason: Some(e.message),
+                        number: e.number,
+                        until: None,
+                        since: Some(e.at),
+                    })
+            });
         Ok(ControlRoomEpicRun {
             run_id: run.id,
             epic: run.epic,
@@ -901,6 +914,29 @@ mod tests {
         assert_eq!(
             r.stop.unwrap().reason.as_deref(),
             Some("JANELA DE 5H ESGOTADA")
+        );
+        // #395: o ciclo que falha passa à frente do estacionamento e some
+        // quando volta a passar.
+        hub.note_epic_run_log(
+            run.id,
+            crate::EpicRunLogLevel::Erro,
+            "transição inválida",
+            6,
+        )
+        .unwrap();
+        let s = first(&hub).stop.unwrap();
+        assert_eq!(
+            (s.kind, s.reason.as_deref(), s.since),
+            (
+                ControlRoomStopKind::MotorTravado,
+                Some("transição inválida"),
+                Some(6)
+            )
+        );
+        hub.resolve_epic_run_log(run.id, 7).unwrap();
+        assert_eq!(
+            first(&hub).stop.map(|s| s.kind),
+            Some(ControlRoomStopKind::Estacionado)
         );
     }
 

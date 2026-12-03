@@ -273,6 +273,16 @@ impl EnvChannels {
             .send(json!({ "event": "env.online", "data": data }));
     }
 
+    /// Marca o ambiente como online nos testes de outros módulos, sem
+    /// socket: o canal fica aberto até o `EnvChannels` cair.
+    #[cfg(test)]
+    pub(crate) fn open_for_test(&self, env_id: &str) {
+        let (out, rx) = mpsc::unbounded_channel::<Message>();
+        // O receptor fica vivo com o canal: sem ele, o envio falharia.
+        std::mem::forget(rx);
+        let _ = self.register(env_id, out);
+    }
+
     /// Conexão nova do ambiente; a anterior, se houver, fecha.
     fn register(&self, env_id: &str, out: mpsc::UnboundedSender<Message>) -> Link {
         let conn = self.next.fetch_add(1, Ordering::Relaxed);

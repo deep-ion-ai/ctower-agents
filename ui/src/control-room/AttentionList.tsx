@@ -13,6 +13,7 @@ const TONE: Record<AttentionItem["kind"], string> = {
   interrupted: "error",
   ci_failed: "error",
   pilot_blocked: "error",
+  epic_stuck: "attention",
   env_down: "neutral",
   docs: "attention",
   hub: "attention",

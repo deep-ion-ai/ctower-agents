@@ -1,0 +1,131 @@
+/* Recursos da máquina (épico #376): barras e cartões da seção Recursos. */
+.rs-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.rs-grid > .hub-card {
+  margin: 0;
+}
+
+.rs-wide {
+  grid-column: 1 / -1;
+}
+
+.rs-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 6px 0 10px;
+}
+
+.rs-meter-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+
+.rs-meter-label {
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.rs-meter-text {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.rs-meter[data-tone="aviso"] .rs-meter-text {
+  color: var(--attention);
+}
+
+.rs-meter[data-tone="critico"] .rs-meter-text {
+  color: var(--error-soft);
+}
+
+.rs-meter-track {
+  height: 8px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--idle-bg);
+}
+
+.rs-meter-track > span {
+  display: block;
+  height: 100%;
+  background: var(--ok);
+}
+
+.rs-meter[data-tone="aviso"] .rs-meter-track > span {
+  background: var(--attention);
+}
+
+.rs-meter[data-tone="critico"] .rs-meter-track > span {
+  background: var(--error);
+}
+
+.rs-meter-extra {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.rs-roles {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.rs-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.rs-table th {
+  text-align: left;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.rs-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.rs-table .rs-num {
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 767px) {
+  .rs-table thead {
+    display: none;
+  }
+  .rs-table tr {
+    display: block;
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .rs-table td {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    border: 0;
+    padding: 2px 0;
+  }
+  .rs-table .rs-num {
+    text-align: right;
+  }
+  .rs-table td[data-label]::before {
+    content: attr(data-label);
+    color: var(--muted);
+  }
+}

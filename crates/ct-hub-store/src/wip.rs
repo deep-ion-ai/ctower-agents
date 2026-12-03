@@ -150,7 +150,12 @@ mod tests {
         assert_eq!(v[0].wip, Some(u));
         // E o overview do gestor, com o motivo.
         let o = hub
-            .agent_overview(&crate::HealthThresholds::default(), 0, ct_core::now_ms())
+            .agent_overview(
+                &crate::HealthThresholds::default(),
+                0,
+                None,
+                ct_core::now_ms(),
+            )
             .unwrap();
         let a = o.projects.iter().find(|p| p.repo == "acme-web").unwrap();
         assert_eq!(a.wip, Some(u));
@@ -163,7 +168,12 @@ mod tests {
         limitar(&hub, WipLimits::default()).unwrap();
         assert!(hub.project_wip(pid).unwrap().has_room());
         let o = hub
-            .agent_overview(&crate::HealthThresholds::default(), 0, ct_core::now_ms())
+            .agent_overview(
+                &crate::HealthThresholds::default(),
+                0,
+                None,
+                ct_core::now_ms(),
+            )
             .unwrap();
         assert_eq!(o.projects[0].wip_limit_reached, None);
         let json = serde_json::to_value(&o.projects[0]).unwrap();

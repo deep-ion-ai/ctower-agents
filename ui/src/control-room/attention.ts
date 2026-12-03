@@ -28,6 +28,7 @@ export type AttentionKind =
   | "interrupted"
   | "ci_failed"
   | "pilot_blocked"
+  | "epic_stuck"
   | "env_down"
   | "docs"
   | "hub"
@@ -42,6 +43,8 @@ export type AttentionAction =
   | { to: "hub" }
   | { to: "maintenance"; section: MaintenanceSection }
   | { to: "project"; env: string; projectId: number }
+  /** A aba da execução de épico (#395). */
+  | { to: "epic_run"; run: number; epic: number }
   /** Documentação no navegador (ex.: a seção "Docs dos projetos" de docs/hub.md). */
   | { to: "url"; url: string };
 
@@ -131,6 +134,7 @@ const ORDER: AttentionKind[] = [
   "interrupted",
   "ci_failed",
   "pilot_blocked",
+  "epic_stuck",
   "env_down",
   "docs",
   "hub",
@@ -261,6 +265,27 @@ function hubRoomItems(room: HubRoom, dashboards: Record<string, Dashboard>): Att
         since: pr.checks.synced_at ?? pr.updated_at,
         actionLabel: "Abrir o check",
         action: { to: "url", url: pr.url },
+      });
+    }
+  }
+  // Motor travado (#395): o ciclo da execução falha a cada rodada.
+  for (const p of room.projects) {
+    for (const r of p.epic_runs) {
+      if (r.stop?.kind !== "motor_travado") continue;
+      const epic = `${r.epic_ref}${r.title ? ` ${r.title}` : ""}`;
+      out.push({
+        key: `epic-stuck:${r.run_id}`,
+        kind: "epic_stuck",
+        env: "hub",
+        label: "Épico travado",
+        title: `${p.name} ${epic}`,
+        project: p.name,
+        repo: `${p.owner}/${p.repo}`,
+        item: epic,
+        detail: `O motor não consegue avançar: ${r.stop.reason ?? "erro sem mensagem"}`,
+        since: r.stop.since ?? r.updated_at,
+        actionLabel: "Abrir a execução",
+        action: { to: "epic_run", run: r.run_id, epic: r.epic },
       });
     }
   }

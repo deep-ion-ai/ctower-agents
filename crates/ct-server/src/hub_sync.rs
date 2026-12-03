@@ -205,6 +205,10 @@ pub struct HubSender {
     /// Relatório do plano da conta (#106); `None` = não informa (testes).
     plan_source: Option<PlanSource>,
     plan: Mutex<PlanSlot>,
+    /// Retrato dos recursos da máquina (#379) e o intervalo dele; `None` =
+    /// não envia (desligado ou testes).
+    resources_source: Option<(Arc<dyn ResourcesSource>, Duration)>,
+    resources: Mutex<ResourcesSlot>,
     /// Versão que o envio informa no handshake (#227): a deste build, salvo
     /// nos testes, que simulam um ambiente de outra versão.
     version: VersionInfo,
@@ -215,6 +219,35 @@ pub type PlanSource = Arc<dyn Fn() -> ct_core::plan::EnvPlanReport + Send + Sync
 
 /// Intervalo mínimo entre duas montagens do relatório do plano.
 pub const PLAN_EVERY: Duration = Duration::from_secs(15);
+
+/// De onde vem o retrato dos recursos enviado ao hub (#379).
+pub trait ResourcesSource: Send + Sync {
+    /// Monta o retrato agora (bloqueante: lê a máquina).
+    fn snapshot(&self) -> ct_resources::ResourcesSnapshot;
+    /// Já há uma medição do disco ocupado pelo Control Tower, que vai no
+    /// `ct_usage` do próximo retrato.
+    fn has_usage(&self) -> bool;
+}
+
+impl ResourcesSource for crate::resources::Resources {
+    fn snapshot(&self) -> ct_resources::ResourcesSnapshot {
+        crate::resources::Resources::snapshot(self)
+    }
+
+    fn has_usage(&self) -> bool {
+        self.usage().is_some()
+    }
+}
+
+#[derive(Default)]
+struct ResourcesSlot {
+    /// Quando o hub confirmou o último retrato.
+    sent_at: Option<std::time::Instant>,
+    /// O último confirmado já trazia o `ct_usage`.
+    sent_with_usage: bool,
+    /// Montado e ainda não confirmado.
+    pending: Option<ct_resources::ResourcesSnapshot>,
+}
 
 #[derive(Default)]
 struct PlanSlot {
@@ -251,6 +284,8 @@ impl HubSender {
             cleanup_dirty: AtomicBool::new(false),
             plan_source: None,
             plan: Mutex::default(),
+            resources_source: None,
+            resources: Mutex::default(),
             version: VersionInfo::local(),
         }
     }
@@ -267,6 +302,39 @@ impl HubSender {
     pub fn with_plan(mut self, source: PlanSource) -> Self {
         self.plan_source = Some(source);
         self
+    }
+
+    /// Envia ao hub o retrato dos recursos da máquina (#379): no primeiro
+    /// envio, depois a cada `every`, e de novo assim que a primeira medição
+    /// do disco termina (se o retrato confirmado ainda não a trazia).
+    pub fn with_resources(mut self, source: Arc<dyn ResourcesSource>, every: Duration) -> Self {
+        self.resources_source = Some((source, every));
+        self
+    }
+
+    /// Monta o retrato dos recursos, se é hora. `true` = há um retrato para
+    /// enviar.
+    fn refresh_resources(&self) -> bool {
+        let Some((source, every)) = &self.resources_source else {
+            return false;
+        };
+        let due = {
+            let slot = self.resources.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.sent_at {
+                None => true,
+                Some(t) => t.elapsed() >= *every || (!slot.sent_with_usage && source.has_usage()),
+            }
+        };
+        if !due {
+            return false;
+        }
+        // Fora do lock: lê a máquina.
+        let snapshot = source.snapshot();
+        self.resources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending = Some(snapshot);
+        true
     }
 
     /// Remonta o relatório do plano, se já deu o prazo. `true` = há um
@@ -484,6 +552,7 @@ impl HubSender {
         let env_id = self.sessions.ledger().env_id().to_string();
         // Antes do outbox: um plano novo vai no primeiro lote, ou sozinho.
         let plan_due = self.refresh_plan();
+        let resources_due = self.refresh_resources();
         loop {
             let batch = self
                 .sessions
@@ -494,6 +563,7 @@ impl HubSender {
                 if !self.announced.load(Ordering::Relaxed)
                     || self.cleanup_dirty.load(Ordering::SeqCst)
                     || plan_due
+                    || resources_due
                 {
                     self.send(&env_id, Vec::new(), 0)?;
                     self.announced.store(true, Ordering::Relaxed);
@@ -536,12 +606,19 @@ impl HubSender {
             .unwrap_or_else(|e| e.into_inner())
             .pending
             .clone();
+        let resources = self
+            .resources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .clone();
         let body = serde_json::to_string(&PushRequest {
             env_id: env_id.to_string(),
             entries,
             pending,
             cleanup,
             plan: plan.clone(),
+            resources: resources.clone(),
         })
         .expect("PushRequest serializa");
         let r = self.post_push(url, token, body);
@@ -555,6 +632,14 @@ impl HubSender {
                 slot.pending = None;
             }
             slot.sent = plan;
+        }
+        if let (Ok(_), Some(sent)) = (&r, resources) {
+            let mut slot = self.resources.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.pending.as_ref() == Some(&sent) {
+                slot.pending = None;
+            }
+            slot.sent_at = Some(std::time::Instant::now());
+            slot.sent_with_usage = sent.ct_usage.is_some();
         }
         r
     }
@@ -1020,6 +1105,132 @@ mod tests {
         s.plan.lock().unwrap().checked = None;
         push(&s).await.unwrap();
         assert_eq!(stored(&hub), 55.0);
+    }
+
+    /// Fonte de retratos de teste: conta as montagens e diz se já há a
+    /// medição do disco.
+    struct FakeResources {
+        calls: std::sync::atomic::AtomicI64,
+        usage: AtomicBool,
+    }
+
+    impl ResourcesSource for FakeResources {
+        fn snapshot(&self) -> ct_resources::ResourcesSnapshot {
+            use ct_resources::*;
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            ResourcesSnapshot {
+                machine: MachineResources {
+                    os: "Linux (Exemplo 1.0)".into(),
+                    kernel: "6.8.0".into(),
+                    arch: "x86_64".into(),
+                    hostname: "maquina-exemplo".into(),
+                    uptime_secs: n as u64,
+                    load_avg: None,
+                    cpu: CpuInfo {
+                        cores: 4,
+                        usage_pct: None,
+                    },
+                    memory: MemoryInfo::default(),
+                    volumes: vec![],
+                    virtualized: None,
+                },
+                ct_usage: self.usage.load(Ordering::SeqCst).then_some(CtUsage {
+                    worktrees: 1,
+                    target: 2,
+                    transcripts: 3,
+                    measured_at: 1,
+                    duration_ms: 1,
+                }),
+                collected_at: n,
+            }
+        }
+
+        fn has_usage(&self) -> bool {
+            self.usage.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Retrato dos recursos (#379): vai no primeiro envio e chega ao hub
+    /// com o `reported_at`; dentro do intervalo, nem remonta; vai de novo
+    /// assim que a medição do disco aparece e quando o intervalo passa; com
+    /// o hub fora, fica pendente para o próximo envio.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retrato_dos_recursos_vai_ao_hub_no_intervalo() {
+        let hub = new_hub();
+        let tok = hub.lock().add_legacy_env_token("a").unwrap();
+        let dead = DeadHub::new();
+        let url = dead.url.clone();
+        let a = Srv::new(FakeClaude::exit(0));
+        let fake = Arc::new(FakeResources {
+            calls: Default::default(),
+            usage: AtomicBool::new(false),
+        });
+        let s = Arc::new(
+            HubSender::new(
+                a.env.sessions.clone(),
+                remote(&url, &tok),
+                Duration::from_secs(5),
+            )
+            .with_resources(
+                Arc::clone(&fake) as Arc<dyn ResourcesSource>,
+                Duration::from_secs(3600),
+            ),
+        );
+        let stored = |hub: &SharedHub| {
+            hub.lock()
+                .list_envs()
+                .unwrap()
+                .into_iter()
+                .next()
+                .and_then(|e| e.resources)
+        };
+        // Hub fora: o retrato fica pendente.
+        assert!(push(&s).await.is_err());
+        assert!(s.resources.lock().unwrap().pending.is_some());
+        assert!(s.resources.lock().unwrap().sent_at.is_none());
+
+        serve_hub(hub.clone(), dead.revive()).await;
+        let antes = ct_core::now_ms();
+        push(&s).await.unwrap();
+        let r = stored(&hub).expect("retrato no hub");
+        assert!(r.reported_at >= antes);
+        assert!(r.ct_usage.is_none());
+        let n = fake.calls.load(Ordering::SeqCst);
+        assert_eq!(r.collected_at, n);
+        assert!(s.resources.lock().unwrap().pending.is_none());
+
+        // Dentro do intervalo, sem medição nova: nem remonta.
+        push(&s).await.unwrap();
+        assert_eq!(fake.calls.load(Ordering::SeqCst), n);
+
+        // A primeira medição do disco terminou: vai já, sem esperar.
+        fake.usage.store(true, Ordering::SeqCst);
+        push(&s).await.unwrap();
+        assert_eq!(fake.calls.load(Ordering::SeqCst), n + 1);
+        assert_eq!(stored(&hub).unwrap().ct_usage.unwrap().target, 2);
+        push(&s).await.unwrap();
+        assert_eq!(fake.calls.load(Ordering::SeqCst), n + 1);
+
+        // Passou o intervalo: vai de novo.
+        s.resources.lock().unwrap().sent_at =
+            Some(std::time::Instant::now() - Duration::from_secs(3601));
+        push(&s).await.unwrap();
+        assert_eq!(fake.calls.load(Ordering::SeqCst), n + 2);
+        assert_eq!(stored(&hub).unwrap().collected_at, n + 2);
+    }
+
+    /// Sem a fonte (envio desligado), o hub fica sem o retrato.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sem_retrato_o_hub_fica_sem_o_campo() {
+        let hub = new_hub();
+        let tok = hub.lock().add_legacy_env_token("a").unwrap();
+        let url = hub_up(&hub).await;
+        let a = env_with_changes();
+        let s = sender(&a, remote(&url, &tok));
+        push(&s).await.unwrap();
+        let envs = hub.lock().list_envs().unwrap();
+        assert_eq!(envs.len(), 1);
+        assert!(envs[0].resources.is_none());
     }
 
     /// Dois ambientes e um `cthubd`: hub fora, mudanças esperam no outbox

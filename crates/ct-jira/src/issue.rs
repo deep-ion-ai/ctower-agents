@@ -142,6 +142,9 @@ pub fn issue_row(v: &Value, cfg: &JiraConfig, jira_url: &str) -> Option<IssueRow
         sprints: crate::sprint::issue_sprints(f, &cfg.sprint_field),
         meta: crate::meta::issue_meta(f, &cfg.extra_fields),
         assignees: assignee_ids(f.get("assignee")),
+        body_hash: Some(ct_core::body_hash(&crate::markdown::description_markdown(
+            f.get("description"),
+        ))),
     })
 }
 
@@ -220,6 +223,31 @@ mod tests {
         assert_eq!(parse_jira_time("2026-10-28T14:15:30+0100"), Some(utc));
         assert_eq!(parse_jira_time("ontem"), None);
         assert_eq!(parse_jira_time("2026-10-28T10:15:30.000-03"), None);
+    }
+
+    /// #397: o hash da descrição acompanha o texto (wiki markup ou ADF
+    /// normalizados), não o `updated`.
+    #[test]
+    fn hash_da_descricao() {
+        let mut a = issue(
+            "PROJ-9",
+            "Tarefa",
+            false,
+            "new",
+            json!({ "description": "h2. Oi" }),
+        );
+        let h1 = issue_row(&a, &cfg(), URL).unwrap().body_hash.unwrap();
+        a["fields"]["updated"] = "2026-12-01T10:00:00.000-0300".into();
+        assert_eq!(issue_row(&a, &cfg(), URL).unwrap().body_hash.unwrap(), h1);
+        a["fields"]["description"] = "h2. Tchau".into();
+        assert_ne!(issue_row(&a, &cfg(), URL).unwrap().body_hash.unwrap(), h1);
+        a["fields"]["description"] = Value::Null;
+        let vazio = issue_row(&a, &cfg(), URL).unwrap().body_hash.unwrap();
+        a["fields"].as_object_mut().unwrap().remove("description");
+        assert_eq!(
+            issue_row(&a, &cfg(), URL).unwrap().body_hash.unwrap(),
+            vazio
+        );
     }
 
     #[test]

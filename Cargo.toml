@@ -28,6 +28,8 @@ ct-client = { path = "crates/ct-client" }
 ct-http = { path = "crates/ct-http" }
 ct-update = { path = "crates/ct-update" }
 ct-secrets = { path = "crates/ct-secrets" }
+# Sem a coleta por padrão: quem lê a máquina (ct-server, cthubd) pede `collect`.
+ct-resources = { path = "crates/ct-resources", default-features = false }
 cthubd = { path = "crates/cthubd" }
 portable-pty = "0.9"
 libc = "0.2"
@@ -69,6 +71,8 @@ ring = "0.17"
 # Pacote diário dos docs do hub (#442): tar + zstd, sem ferramenta externa.
 tar = { version = "0.4", default-features = false }
 zstd = { version = "0.13", default-features = false }
+# Recursos da máquina (#377): SO, CPU, memória e discos, sem rayon.
+sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
 ts-rs = { version = "10.1", features = ["serde-json-impl", "no-serde-warnings"] }
 tempfile = "3"
 assert_cmd = "2"

@@ -208,6 +208,7 @@ function build(hubUp: boolean) {
     .onHub("hub.dashboard.get", HUB_DASH)
     .onHub("hub.tree.get", TREE)
     .onHub("hub.workitem.history", HISTORY)
+    .onHub("hub.workitem.pr_feedback", { prs: [], checks: [] })
     .onHub("hub.workitem.set_status", hubItem(50, { status: "bloqueado" }))
     .on("tree.get", { project: project(), sync: sync(), roots: [], untracked: [] })
     .on("session.peek", { data: "" })
@@ -889,4 +890,114 @@ test("sessão interrompida no histórico (#138): recuperar e descartar daqui, co
     status: "backlog",
     reason: "sessão interrompida descartada",
   });
+});
+
+test("Checks e review (#131): com PR aberto no espelho do hub, os checks e as threads; sem, a seção some", async () => {
+  const api = build(true)
+    .onHub("hub.info", hubInfo({ protocol: "1.30" }))
+    .onHub("hub.workitem.pr_feedback", (p: { number: number }) =>
+      p.number === 50
+        ? {
+            prs: [
+              {
+                pr: { ...PR50, head_sha: "sha-novo" },
+                read_at_updated: 1,
+                threads: [
+                  {
+                    id: "t9",
+                    path: "ui/src/x.ts",
+                    line: null,
+                    outdated: true,
+                    author: "beltrano",
+                    author_association: "CONTRIBUTOR",
+                    external: true,
+                    body: "comentário de fora",
+                    url: "https://github.com/deep-ion-ai/ctower-agents/pull/120#t9",
+                    replies: 2,
+                    created_at: 1,
+                  },
+                ],
+                changes_requested: [
+                  {
+                    id: "r1",
+                    author: "fulano",
+                    author_association: "MEMBER",
+                    external: false,
+                    body: "falta teste",
+                    url: "https://github.com/deep-ion-ai/ctower-agents/pull/120#r1",
+                    submitted_at: 1,
+                  },
+                ],
+              },
+            ],
+            checks: [
+              {
+                pr_number: 120,
+                head: "feat/50-painel",
+                base: "wip/51-epico",
+                head_sha: "sha-velho",
+                state: "pending",
+                checks: [{ name: "build", source: "check_run", conclusion: null, url: null, job_id: 3 }],
+                synced_at: 1,
+              },
+            ],
+          }
+        : { prs: [], checks: [] },
+    );
+  render(<App api={api} initial={{ name: "project", owner: "deep-ion-ai", repo: "ctower-agents" }} />);
+  const user = userEvent.setup();
+  const panel = await openPanel(user, "ui: painel de detalhe");
+  const sec = await within(panel).findByRole("region", { name: "Checks e review" });
+  expect(within(sec).getByText(/1 check, 1 em andamento/)).toBeInTheDocument();
+  expect(within(sec).getByText(/de um commit anterior/)).toBeInTheDocument();
+  // Em andamento: sem "Ver log".
+  expect(within(sec).queryByRole("button", { name: "Ver log" })).not.toBeInTheDocument();
+  expect(within(sec).getByText("falta teste")).toBeInTheDocument();
+  const ext = within(sec).getByRole("checkbox", { name: /ui\/src\/x\.ts, arquivo inteiro, de beltrano/ });
+  expect(ext).not.toBeChecked();
+  expect(within(sec).getByText("trecho mudou")).toBeInTheDocument();
+
+  // Outro item sem PR: nada da seção.
+  const other = await openPanel(user, "sync ambiente→hub");
+  await waitFor(() => expect(api.hubCallsTo("hub.workitem.pr_feedback").some((c) => c.params.number === 59)).toBe(true));
+  expect(within(other).queryByRole("region", { name: "Checks e review" })).not.toBeInTheDocument();
+});
+
+test("Enviar ao agente (#132): sem sessão, a modal de início vem com o pedido e manda o resumo no session.start", async () => {
+  const api = build(true)
+    .onHub("hub.info", hubInfo({ protocol: "1.30" }))
+    .onHub("hub.workitem.history", { ...HISTORY, work_item: hubItem(59), sessions: [] })
+    .onHub("hub.workitem.pr_feedback", (p: { number: number }) =>
+      p.number === 59
+        ? {
+            prs: [],
+            checks: [
+              {
+                pr_number: 121,
+                head: "feat/59-x",
+                base: "develop",
+                head_sha: "sha-1",
+                state: "failure",
+                checks: [{ name: "lint", source: "status", conclusion: "failure", url: null, job_id: null }],
+                synced_at: 1,
+              },
+            ],
+          }
+        : { prs: [], checks: [] },
+    );
+  render(<App api={api} initial={{ name: "project", owner: "deep-ion-ai", repo: "ctower-agents" }} />);
+  const user = userEvent.setup();
+  const panel = await openPanel(user, "sync ambiente→hub");
+  const sec = await within(panel).findByRole("region", { name: "Checks e review" });
+  await user.click(within(sec).getByRole("button", { name: "Enviar ao agente…" }));
+  const box = await within(sec).findByRole("region", { name: "Enviar ao agente" });
+  expect(within(box).getByRole("radio", { name: /Iniciar uma nova sessão/ })).toBeChecked();
+  await user.click(within(box).getByRole("button", { name: "Continuar na modal" }));
+  const modal = await screen.findByRole("dialog");
+  await waitFor(() => expect((within(modal).getByLabelText(/^Prompt/) as HTMLTextAreaElement).value).toContain("### lint"));
+  await user.click(within(modal).getByRole("button", { name: /^Iniciar sessão/ }));
+  await waitFor(() => expect(api.callsTo("session.start")).toHaveLength(1));
+  const params = api.callsTo("session.start")[0].params;
+  expect(params.prompt).toContain("Corrija e responda nas threads.");
+  expect(params.feedback).toEqual({ prs: [121], checks: [{ pr: 121, name: "lint", log: false }], threads: [], edited: false });
 });

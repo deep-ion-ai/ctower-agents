@@ -65,8 +65,9 @@ pub use agent::{
 pub use approval::ApprovalStatus;
 pub use assignments::{AssignmentAdded, AssignmentFilter, AssignmentState, HubAssignment};
 pub use autopilot_deps::{
-    issue_fingerprint, AnalysisRound, BlockerInput, BlockerState, DependencyEdge, DependencyInput,
-    DependencySet, DependencySetResult, ManualEdit, DEP_SOURCE_ANALYSIS, DEP_SOURCE_MANUAL,
+    epic_issue_fingerprint, is_epic_fingerprint, issue_fingerprint, AnalysisRound, BlockerInput,
+    BlockerState, DependencyEdge, DependencyInput, DependencySet, DependencySetResult, ManualEdit,
+    DEP_SOURCE_ANALYSIS, DEP_SOURCE_MANUAL,
 };
 pub use autopilot_run::{
     AutopilotEvent, AutopilotSession, AutopilotSettings, CloseState, IdleSession, ParkedSession,
@@ -92,8 +93,8 @@ pub use env_keys::{EnvAssignmentRev, EnvPubkey, EnvSecretsInput};
 pub use epic_run::{
     EpicApproval, EpicDecision, EpicNode, EpicNodePatch, EpicPlan, EpicPlanDraft, EpicPlanEdge,
     EpicPlanNode, EpicPlanNodeInput, EpicPlanSessionInput, EpicPlanSessionNode, EpicProposal,
-    EpicRun, EpicRunEvent, EpicSessionInfo, NewEpicRun, DECISION_BY_ENGINE, DECISION_RESOLVED,
-    EPIC_PLAN_MAX_NODES, EPIC_PLAN_MAX_PROPOSALS,
+    EpicRun, EpicRunEvent, EpicRunLog, EpicRunLogLevel, EpicSessionInfo, NewEpicRun,
+    DECISION_BY_ENGINE, DECISION_RESOLVED, EPIC_PLAN_MAX_NODES, EPIC_PLAN_MAX_PROPOSALS,
 };
 pub use health::{
     HealthCounts, HealthFilter, HealthKind, HealthSignal, HealthThresholds, HubHealth, Severity,
@@ -1105,6 +1106,42 @@ CREATE TABLE project_delivery (
   PRIMARY KEY (project_id, pr_number)
 );
 "#,
+    // 51: último retrato dos recursos da máquina que o ambiente enviou
+    // (#379, épico #376): JSON de `ct_resources::ResourcesSnapshot` e quando
+    // o hub o recebeu (relógio do hub). Nulos = o ambiente nunca enviou.
+    r#"
+ALTER TABLE env ADD COLUMN resources TEXT;
+ALTER TABLE env ADD COLUMN resources_reported_at INTEGER;
+"#,
+    // 52: log do motor de execução de épico (#395): avisos e erros do ciclo
+    // de cada execução, uma linha por mensagem seguida (a repetição só soma
+    // `count` e move `last_at`). `resolved_at` nulo = ainda ativo.
+    r#"
+CREATE TABLE epic_run_log (
+  id          INTEGER PRIMARY KEY,
+  run_id      INTEGER NOT NULL REFERENCES epic_run(id) ON DELETE CASCADE,
+  level       TEXT NOT NULL,
+  message     TEXT NOT NULL,
+  first_at    INTEGER NOT NULL,
+  last_at     INTEGER NOT NULL,
+  count       INTEGER NOT NULL DEFAULT 1,
+  resolved_at INTEGER
+);
+CREATE INDEX epic_run_log_run ON epic_run_log (run_id, id);
+"#,
+    // 53: piso do PR de integração da execução de épico (#396): o maior
+    // número de PR já fechado ou mesclado do épico quando a execução nasceu.
+    // PR mesclado com número até ele é de uma execução anterior e não
+    // conclui esta. Nulo (execuções antigas) = sem piso.
+    r#"
+ALTER TABLE epic_run ADD COLUMN integration_pr_floor INTEGER;
+"#,
+    // 54: hash do corpo de cada issue do espelho (#397), a mesma coluna da
+    // migração 29 do `ledger.db`. Nulo no que já estava gravado; o
+    // `issue_mirror` do ambiente de sync relê o projeto uma vez e preenche.
+    r#"
+ALTER TABLE issue_cache ADD COLUMN body_hash TEXT;
+"#,
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1225,6 +1262,10 @@ pub struct IngestResult {
     /// Linhas `pr_mirror` aplicadas (MRs de projeto Jira): a Sala de
     /// controle relê (#354).
     pub pr_mirrors: usize,
+    /// Projetos (`owner/repo`, minúsculas) com o evento `pr_merge_seen`
+    /// aplicado: uma sessão acabou de mesclar um PR, e o hub relê os PRs do
+    /// projeto na hora (#399).
+    pub pr_merges_seen: Vec<String>,
 }
 
 /// Situação de um projeto no hub para a ingestão.
@@ -1452,6 +1493,45 @@ pub struct HubEnv {
     /// "desatualizado".
     #[serde(default)]
     pub version: Option<String>,
+    /// Último retrato dos recursos da máquina que o ambiente enviou (#379);
+    /// ausente = o ambiente nunca enviou (ambiente antigo, ou com o envio
+    /// desligado).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub resources: Option<HubEnvResources>,
+}
+
+/// O último retrato dos recursos de um ambiente, como o hub guardou (#379).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct HubEnvResources {
+    pub machine: ct_resources::MachineResources,
+    /// Disco ocupado pelo Control Tower, da última medição do ambiente;
+    /// ausente antes da primeira.
+    pub ct_usage: Option<ct_resources::CtUsage>,
+    /// Quando o ambiente montou o retrato (ms, relógio do ambiente).
+    pub collected_at: i64,
+    /// Quando o hub recebeu o retrato (ms, relógio do hub): a idade do
+    /// retrato sem depender do relógio do ambiente.
+    pub reported_at: i64,
+}
+
+/// O retrato guardado em `env.resources`; um JSON ilegível (retrato de uma
+/// versão mais nova, por exemplo) conta como ausente.
+fn env_resources(raw: Option<String>, reported_at: Option<i64>) -> Option<HubEnvResources> {
+    let snapshot = serde_json::from_str(&raw?).ok()?;
+    Some(HubEnvResources::new(snapshot, reported_at.unwrap_or(0)))
+}
+
+impl HubEnvResources {
+    fn new(s: ct_resources::ResourcesSnapshot, reported_at: i64) -> Self {
+        HubEnvResources {
+            machine: s.machine,
+            ct_usage: s.ct_usage,
+            collected_at: s.collected_at,
+            reported_at,
+        }
+    }
 }
 
 const PROJECT_COLS: &str =
@@ -1639,6 +1719,12 @@ impl Hub {
                         }
                         if matches!(e.change, SyncChange::PrMirror(_)) {
                             out.pr_mirrors += 1;
+                        }
+                        if matches!(&e.change, SyncChange::Event(ev)
+                            if ev.kind == ct_core::guard::PR_MERGE_SEEN_EVENT)
+                            && !out.pr_merges_seen.contains(&key)
+                        {
+                            out.pr_merges_seen.push(key.clone());
                         }
                     } else {
                         out.mirror_rejected += 1;
@@ -2218,23 +2304,14 @@ impl Hub {
         Ok(next)
     }
 
-    /// Work items com branch e não concluídos (os PRs a observar).
+    /// Work items com branch e não concluídos (a descoberta de PRs pela
+    /// branch). O PR aberto do espelho de um concluído é relido pelo número
+    /// no sync (#349).
     pub fn github_work_items(&self, project_id: i64) -> Result<Vec<HubWorkItem>> {
-        // O concluído com PR ainda aberto no espelho continua: a issue fechou
-        // (o `Closes` do merge) antes de o PR ser relido, e sem isso o PR
-        // ficaria aberto para sempre (o do épico prende a execução, #341).
-        let open: std::collections::HashSet<i64> = self
-            .open_prs(project_id)?
-            .into_iter()
-            .map(|p| p.work_item_id)
-            .collect();
         Ok(self
             .list_work_items(project_id)?
             .into_iter()
-            .filter(|w| {
-                w.branch.is_some()
-                    && (w.status != WorkItemStatus::Concluido || open.contains(&w.id))
-            })
+            .filter(|w| w.branch.is_some() && w.status != WorkItemStatus::Concluido)
             .collect())
     }
 
@@ -2592,6 +2669,24 @@ impl Hub {
         self.conn.execute(
             "UPDATE env SET plan_report = ?2 WHERE env_id = ?1",
             params![env_id, json],
+        )?;
+        Ok(())
+    }
+
+    /// Guarda o último retrato dos recursos do ambiente (#379), recebido em
+    /// `reported_at` (relógio do hub). Substitui o anterior: os envios de um
+    /// ambiente são em série, e comparar o `collected_at` (relógio do
+    /// ambiente) prenderia o retrato velho se o relógio dele voltasse.
+    pub fn set_env_resources(
+        &self,
+        env_id: &str,
+        snapshot: &ct_resources::ResourcesSnapshot,
+        reported_at: i64,
+    ) -> Result<()> {
+        let json = serde_json::to_string(snapshot).expect("ResourcesSnapshot serializa");
+        self.conn.execute(
+            "UPDATE env SET resources = ?2, resources_reported_at = ?3 WHERE env_id = ?1",
+            params![env_id, json, reported_at],
         )?;
         Ok(())
     }
@@ -3080,7 +3175,7 @@ impl Hub {
         let mut stmt = self.conn.prepare(
             "SELECT env_id, name, created_at, last_seen_at, last_seq, pending,
                     cleanup_checked_at, cleanup_items, cleanup_bytes, autonomous, protocol,
-                    version FROM env
+                    version, resources, resources_reported_at FROM env
              WHERE last_seen_at IS NOT NULL ORDER BY name",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -3101,6 +3196,7 @@ impl Hub {
                 autonomous: r.get(9)?,
                 protocol: r.get(10)?,
                 version: r.get(11)?,
+                resources: env_resources(r.get(12)?, r.get(13)?),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -3308,6 +3404,96 @@ mod tests {
         assert_eq!(envs.len(), 1);
         assert_eq!(envs[0].name, "wsl");
         assert!(envs[0].last_seen_at.is_some());
+    }
+
+    fn retrato(collected_at: i64, usage: bool) -> ct_resources::ResourcesSnapshot {
+        use ct_resources::*;
+        ResourcesSnapshot {
+            machine: MachineResources {
+                os: "Linux (Exemplo 1.0)".into(),
+                kernel: "6.8.0".into(),
+                arch: "x86_64".into(),
+                hostname: "maquina-exemplo".into(),
+                uptime_secs: 60,
+                load_avg: None,
+                cpu: CpuInfo {
+                    cores: 4,
+                    usage_pct: Some(12.5),
+                },
+                memory: MemoryInfo {
+                    total: 8,
+                    used: 3,
+                    available: 5,
+                    swap: SwapInfo::default(),
+                },
+                volumes: vec![Volume {
+                    mount: "/".into(),
+                    total: 100,
+                    free: 40,
+                    roles: vec![VolumeRole::Worktrees, VolumeRole::Root],
+                }],
+                virtualized: None,
+            },
+            ct_usage: usage.then_some(CtUsage {
+                worktrees: 10,
+                target: 20,
+                transcripts: 3,
+                measured_at: collected_at - 1,
+                duration_ms: 5,
+            }),
+            collected_at,
+        }
+    }
+
+    /// #379: o hub guarda o último retrato dos recursos de cada ambiente e o
+    /// devolve em `list_envs` com o `reported_at`; ambiente que nunca
+    /// enviou fica sem o campo (nem no JSON).
+    #[test]
+    fn retrato_dos_recursos_por_ambiente() {
+        let hub = hub_com("deep-ion-ai", "demo");
+        let a = ledger("/a/demo");
+        let b = ledger("/b/demo");
+        push(&hub, &a, "a");
+        push(&hub, &b, "b");
+        let envs = hub.list_envs().unwrap();
+        assert!(envs.iter().all(|e| e.resources.is_none()));
+        let j = serde_json::to_value(&envs[0]).unwrap();
+        assert!(j.get("resources").is_none(), "{j}");
+
+        hub.set_env_resources(a.env_id(), &retrato(1_000, false), 5_000)
+            .unwrap();
+        hub.set_env_resources(a.env_id(), &retrato(2_000, true), 6_000)
+            .unwrap();
+        let envs = hub.list_envs().unwrap();
+        let ea = envs.iter().find(|e| e.env_id == a.env_id()).unwrap();
+        let eb = envs.iter().find(|e| e.env_id == b.env_id()).unwrap();
+        let r = ea.resources.as_ref().unwrap();
+        assert_eq!(r.reported_at, 6_000);
+        assert_eq!(r.collected_at, 2_000);
+        assert_eq!(r.machine, retrato(2_000, true).machine);
+        assert_eq!(r.ct_usage.unwrap().target, 20);
+        assert!(eb.resources.is_none());
+        let j = serde_json::to_value(ea).unwrap();
+        assert_eq!(j["resources"]["reported_at"], 6_000);
+        assert_eq!(j["resources"]["machine"]["cpu"]["cores"], 4);
+        // HubEnv de um hub anterior (sem o campo) continua legível.
+        let mut old = j.clone();
+        old.as_object_mut().unwrap().remove("resources");
+        let back: HubEnv = serde_json::from_value(old).unwrap();
+        assert!(back.resources.is_none());
+
+        // JSON ilegível (retrato de uma versão mais nova) conta como ausente.
+        hub.conn
+            .execute(
+                "UPDATE env SET resources = '{\"x\":1}' WHERE env_id = ?1",
+                [a.env_id()],
+            )
+            .unwrap();
+        let envs = hub.list_envs().unwrap();
+        assert!(envs.iter().all(|e| e.resources.is_none()));
+        // Ambiente desconhecido: nada a gravar, sem erro.
+        hub.set_env_resources("env-x", &retrato(1, false), 1)
+            .unwrap();
     }
 
     #[test]
@@ -4753,11 +4939,10 @@ mod tests {
         );
     }
 
-    /// #341: o work item concluído (a issue fechou pelo `Closes` do merge)
-    /// com o PR ainda aberto no espelho continua no sync, para o PR ser
-    /// relido; sem PR aberto, sai.
+    /// #349: o work item concluído sai da observação pela branch, mesmo
+    /// com o PR ainda aberto no espelho: o sync relê esse PR pelo número.
     #[test]
-    fn concluido_com_pr_aberto_no_espelho_segue_no_sync() {
+    fn concluido_sai_da_observacao_e_o_pr_aberto_e_relido_pelo_numero() {
         let hub = hub_com("deep-ion-ai", "demo");
         let a = ledger("/a");
         for n in [7, 9] {
@@ -4783,8 +4968,15 @@ mod tests {
                 pid = p.id
             ))
             .unwrap();
-        let ws = hub.github_work_items(p.id).unwrap();
-        assert_eq!(ws.iter().map(|w| w.gh_number).collect::<Vec<_>>(), vec![7]);
+        assert!(hub.github_work_items(p.id).unwrap().is_empty());
+        let input = crate::sync_input_from_hub(&hub, p.id, 1).unwrap();
+        assert!(input.work_items.is_empty());
+        let prs: Vec<(i64, i64)> = input
+            .open_prs
+            .iter()
+            .map(|p| (p.number, p.work_item_id))
+            .collect();
+        assert_eq!(prs, vec![(70, w7)]);
     }
 
     #[test]
@@ -5618,7 +5810,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, HUB_MIGRATIONS.len() as i64);
-        assert_eq!(v, 50);
+        assert_eq!(v, 54);
         let k = hub.env_pubkey("env-nb").unwrap().unwrap();
         assert_eq!(k.pubkey, "age1chave");
         assert_eq!(k.delivered.as_deref(), Some("age1chave"));
@@ -5647,6 +5839,35 @@ mod tests {
     /// Migração 33 (#182) num `hub.db` da migração 32: as propostas
     /// existentes ficam como estavam (com os gatilhos), o tipo `model` passa
     /// a valer e os work items ficam sem modelo.
+    /// Migração 51 (#379): um `hub.db` na 50 ganha as colunas do retrato
+    /// dos recursos, com os ambientes que já existiam sem retrato.
+    #[test]
+    fn migracao_51_acrescenta_o_retrato_dos_recursos() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("hub.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            for m in &HUB_MIGRATIONS[..50] {
+                conn.execute_batch(m).unwrap();
+            }
+            conn.execute_batch(
+                "PRAGMA user_version = 50;
+                 INSERT INTO env (env_id, name, created_at, last_seen_at, last_seq)
+                   VALUES ('env-a', 'a', 1, 2, 3);",
+            )
+            .unwrap();
+        }
+        let hub = Hub::open(&db).unwrap();
+        let envs = hub.list_envs().unwrap();
+        assert_eq!(envs.len(), 1);
+        assert_eq!(envs[0].last_seq, 3);
+        assert!(envs[0].resources.is_none());
+        hub.set_env_resources("env-a", &retrato(10, true), 20)
+            .unwrap();
+        let envs = hub.list_envs().unwrap();
+        assert_eq!(envs[0].resources.as_ref().unwrap().reported_at, 20);
+    }
+
     #[test]
     fn migracao_33_mantem_as_propostas_e_aceita_o_tipo_model() {
         let d = tempfile::tempdir().unwrap();
@@ -5952,7 +6173,7 @@ mod tests {
             ap.issue_view
         );
         let ov = hub
-            .agent_overview(&HealthThresholds::default(), 0, now_ms())
+            .agent_overview(&HealthThresholds::default(), 0, None, now_ms())
             .unwrap();
         let s = ov.projects.iter().find(|p| p.repo == "app").unwrap();
         assert_eq!(s.tracker, ct_core::TrackerKind::Jira);

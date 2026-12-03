@@ -22,8 +22,8 @@ const CLOSED_WINDOW_MS: i64 = 30 * 86_400_000;
 /// responsáveis (`assignees`, #149); 3 = com os checks do head dos PRs
 /// (#129): a releitura traz também, sem ETag, o PR da branch de integração
 /// do modo autônomo, que não fica no `pr_cache` e cujo head os checks
-/// precisam conhecer.
-pub const MIRROR_VERSION: i64 = 3;
+/// precisam conhecer; 4 = com o hash do corpo (`body_hash`, #397).
+pub const MIRROR_VERSION: i64 = 4;
 
 /// Chave, no `gh_etag`, da `MIRROR_VERSION` com que o espelho do projeto foi
 /// lido por último. Ausente = espelho anterior à versão 1.
@@ -51,8 +51,9 @@ pub struct SyncInput {
     /// (e a do PR da branch de integração) vão sem ETag e o snapshot grava a
     /// versão atual.
     pub mirror_stale: bool,
-    /// PRs abertos no cache dos work items observados (#129): os checks do
-    /// head deles são lidos mesmo quando a listagem do PR vem em `304`.
+    /// Todos os PRs abertos no espelho: relidos pelo número a cada rodada
+    /// (#349), seja qual for o work item, e com os checks do head lidos
+    /// mesmo quando o PR vem em `304` (#129).
     pub open_prs: Vec<PrRow>,
     /// Checks gravados no espelho, por número do PR: o SHA e os ETags da
     /// leitura anterior.
@@ -63,21 +64,16 @@ pub struct SyncInput {
 impl SyncInput {
     pub fn load(l: &Ledger, project_id: i64, now_ms: i64) -> ct_ledger::Result<Self> {
         let project = l.get_project(project_id)?;
-        let open_prs = l.open_prs(project_id)?;
-        // O concluído com PR ainda aberto no espelho continua: a issue fechou
-        // antes de o PR ser relido (#341).
-        let open: BTreeSet<i64> = open_prs.iter().map(|p| p.work_item_id).collect();
+        // O PR aberto do concluído é relido pelo número (#349): o work item
+        // sai da observação como os outros.
         let work_items: Vec<WorkItem> = l
             .list_work_items(project_id)?
             .into_iter()
-            .filter(|w| {
-                w.branch.is_some()
-                    && (w.status != WorkItemStatus::Concluido || open.contains(&w.id))
-            })
+            .filter(|w| w.branch.is_some() && w.status != WorkItemStatus::Concluido)
             .collect();
         let mirror = Mirror {
             issues: l.list_issues(project_id)?,
-            open_prs,
+            open_prs: l.open_prs(project_id)?,
             checks: l.list_pr_checks(project_id)?,
         };
         Self::build(project, work_items, mirror, now_ms, |k| l.etag(k))
@@ -92,12 +88,7 @@ impl SyncInput {
     ) -> ct_ledger::Result<Self> {
         work_items.retain(|w| w.status != WorkItemStatus::AguardandoEpico);
         let issues = &mirror.issues;
-        let observed: BTreeSet<i64> = work_items.iter().map(|w| w.id).collect();
-        let open_prs = mirror
-            .open_prs
-            .into_iter()
-            .filter(|p| observed.contains(&p.work_item_id))
-            .collect();
+        let open_prs = mirror.open_prs;
         let checks = mirror
             .checks
             .into_iter()
@@ -130,6 +121,8 @@ impl SyncInput {
         if !mirror_stale {
             paths.extend(autonomy_branch(&project).map(|(b, _)| pulls_path(o, r, &b)));
         }
+        // Cada PR aberto do espelho, pelo número (#349).
+        paths.extend(open_prs.iter().map(|p| pull_path(o, r, p.number)));
         let mut etags = HashMap::new();
         for p in paths {
             if let Some(e) = etag(&p)? {
@@ -141,13 +134,13 @@ impl SyncInput {
             .filter_map(|i| Some((i.gh_number, i.parent_number?)))
             .collect();
         Ok(SyncInput {
+            open_prs,
             project,
             work_items,
             open_epics,
             parents,
             etags,
             mirror_stale,
-            open_prs,
             checks,
             now_ms,
         })
@@ -185,6 +178,12 @@ pub fn pulls_path(owner: &str, repo: &str, branch: &str) -> String {
         "/repos/{owner}/{repo}/pulls?state=all&head={}&per_page=100",
         encode(&format!("{owner}:{branch}"))
     )
+}
+
+/// Um PR pelo número (#349): a releitura dos abertos do espelho, que não
+/// depende da branch.
+pub fn pull_path(owner: &str, repo: &str, number: i64) -> String {
+    format!("/repos/{owner}/{repo}/pulls/{number}")
 }
 
 /// PRs abertos `head → base` (o PR rascunho da branch de integração do modo
@@ -304,6 +303,9 @@ pub fn issue_row(v: &Value) -> Option<IssueRow> {
             .unwrap_or(0),
         meta: issue_meta(v),
         assignees: assignee_logins(v),
+        body_hash: Some(ct_core::body_hash(
+            v.get("body").and_then(Value::as_str).unwrap_or(""),
+        )),
         ..Default::default()
     })
 }
@@ -406,8 +408,9 @@ pub fn pr_row(v: &Value, work_item_id: i64) -> Option<PrRow> {
 
 /// Busca o projeto: issues abertas e fechadas na janela, filhas dos épicos
 /// abertos, PRs das branches dos work items e PRs das sub-issues para a
-/// branch de cada épico. Consultas em `304` não entram no snapshot; os ETags
-/// novos sim. Um épico do espelho que responde `404` ou `410` nas
+/// branch de cada épico; por fim, pelo número, os PRs abertos do espelho que
+/// essas consultas não trouxeram (#349). Consultas em `304` não entram no
+/// snapshot; os ETags novos sim. Um épico do espelho que responde `404` ou `410` nas
 /// sub-issues sumiu do GitHub: entra em `gone` com as sub-issues dele que
 /// também não aparecem nas listagens, e a rodada segue (#89).
 pub fn fetch(api: &GhClient, input: &SyncInput) -> Result<GithubSnapshot, GhError> {
@@ -573,6 +576,34 @@ pub fn fetch(api: &GhClient, input: &SyncInput) -> Result<GithubSnapshot, GhErro
             }
         }
     }
+    // Os PRs abertos do espelho, pelo número (#349): a descoberta acima
+    // depende da branch (do work item, do épico) e de o work item estar
+    // observado; o PR que ela já trouxe nesta rodada não é lido de novo.
+    let found: BTreeSet<i64> = prs.iter().map(|p| p.number).collect();
+    for cached in input.open_prs.iter().filter(|p| !found.contains(&p.number)) {
+        let path = pull_path(o, r, cached.number);
+        let inm = input.etags.get(&path).map(String::as_str);
+        match api.get_one(&path, inm) {
+            Ok(Fetched::NotModified) => {}
+            Ok(Fetched::Modified { body, etag }) => {
+                if let Some(e) = etag {
+                    etags.push((path, e));
+                }
+                if let Some(row) = pr_row(&body, cached.work_item_id) {
+                    prs.push(row);
+                }
+            }
+            // O PR não existe mais (ou o token não o vê): fecha no espelho,
+            // sem gatilho, e deixa de ser relido.
+            Err(GhError::Http {
+                status: 404 | 410, ..
+            }) => prs.push(PrRow {
+                state: PrState::Closed,
+                ..cached.clone()
+            }),
+            Err(e) => return Err(e),
+        }
+    }
     // Do mais antigo ao mais novo: o PR mais recente da branch decide por último.
     prs.sort_by_key(|p| p.number);
     let pr_checks = fetch_checks(api, input, &prs)?;
@@ -598,8 +629,7 @@ struct CheckTarget {
     sha: String,
 }
 
-/// PRs abertos com os checks a observar (#129): os do cache dos work items
-/// observados, com o que esta rodada trouxe por cima (aberto entra, fechado
+/// PRs abertos com os checks a observar (#129): os abertos do espelho, com o que esta rodada trouxe por cima (aberto entra, fechado
 /// ou mesclado sai), e o da branch de integração do modo autônomo, que só
 /// existe na listagem desta rodada ou nos checks já gravados.
 fn check_targets(input: &SyncInput, prs: &[PrRow]) -> Vec<CheckTarget> {
@@ -864,6 +894,7 @@ mod tests {
             pulls_path("o", "r", "feat/2-x"),
             "/repos/o/r/pulls?state=all&head=o%3Afeat%2F2-x&per_page=100"
         );
+        assert_eq!(pull_path("o", "r", 42), "/repos/o/r/pulls/42");
         assert_eq!(
             pulls_base_path("o", "r", "wip/1-x"),
             "/repos/o/r/pulls?state=all&base=wip%2F1-x&per_page=100"
@@ -962,9 +993,16 @@ mod tests {
             &pulls_path("o", "r", "feat/3-b"),
             json!([gh_pr_base(43, "open", false, "feat/3-b", "wip/1-e")]),
         );
+        // A base em `304`: o 43, aberto no espelho, é relido pelo número
+        // (#349), sem mudança.
+        e.gh.set(
+            &pull_path("o", "r", 43),
+            gh_pr_base(43, "open", false, "feat/3-b", "wip/1-e"),
+        );
         e.gh.clear_requests();
         let r = e.sync();
-        assert!(r.status_changes.is_empty() && r.prs == 0, "{r:?}");
+        // Só o 43 relido pelo número (a primeira vez, sem ETag), sem gatilho.
+        assert!(r.status_changes.is_empty() && r.prs == 1, "{r:?}");
         let reqs = e.gh.requests();
         assert!(reqs.iter().any(|(p, inm)| *p == base && inm.is_some()));
         assert!(reqs.iter().all(|(p, _)| !p.contains("feat%2F2-a")));
@@ -1128,6 +1166,24 @@ mod tests {
         (field.into(), label.into(), value.into())
     }
 
+    /// #397: o hash do corpo muda com o texto e só com ele (o `updated_at`,
+    /// que comentário e PR ligado mexem, não entra); sem corpo, é o do vazio.
+    #[test]
+    fn hash_do_corpo_da_issue() {
+        let mut v = gh_issue(1, "open", None, 0);
+        v["body"] = "Corpo A".into();
+        let a = issue_row(&v).unwrap().body_hash.unwrap();
+        v["updated_at"] = "2026-12-01T10:00:00Z".into();
+        v["comments"] = json!(7);
+        assert_eq!(issue_row(&v).unwrap().body_hash.unwrap(), a);
+        v["body"] = "Corpo B".into();
+        assert_ne!(issue_row(&v).unwrap().body_hash.unwrap(), a);
+        v["body"] = Value::Null;
+        let vazio = issue_row(&v).unwrap().body_hash.unwrap();
+        v.as_object_mut().unwrap().remove("body");
+        assert_eq!(issue_row(&v).unwrap().body_hash.unwrap(), vazio);
+    }
+
     /// #149: os `login` de `assignees`, um, vários ou nenhum.
     #[test]
     fn responsaveis_pelo_login() {
@@ -1264,47 +1320,208 @@ mod tests {
         assert!(e.gh.requests().iter().all(|(_, inm)| inm.is_some()));
     }
 
-    /// Com erro na rodada, a versão não é gravada: o ciclo seguinte relê.
-    /// #341: o work item concluído (a issue fechou pelo `Closes` do merge)
-    /// com o PR ainda aberto no espelho continua no sync, para o PR ser
-    /// relido; sem PR aberto, sai.
-    #[test]
-    fn concluido_com_pr_aberto_no_espelho_segue_no_sync() {
-        let e = Env::new();
-        let mut ids = vec![];
-        for n in [7, 9] {
-            let w =
-                e.l.ensure_work_item(e.project, n, WorkItemKind::Issue)
-                    .unwrap();
-            e.l.set_work_item_branch(w.id, &format!("feat/{n}-x"), "/wt")
-                .unwrap();
-            ids.push(w.id);
+    fn open_pr(number: i64, work_item_id: i64, head: &str) -> PrRow {
+        PrRow {
+            number,
+            work_item_id,
+            head: head.into(),
+            base: "develop".into(),
+            state: PrState::Open,
+            url: "u".into(),
+            updated_at: 1,
+            head_sha: None,
         }
+    }
+
+    /// Grava PRs no espelho como se uma rodada anterior os tivesse lido.
+    fn seed_prs(e: &Env, prs: Vec<PrRow>) {
         e.l.apply_github(&GithubSnapshot {
             project_id: e.project,
-            prs: vec![PrRow {
-                number: 70,
-                work_item_id: ids[0],
-                head: "feat/7-x".into(),
-                base: "develop".into(),
-                state: PrState::Open,
-                url: "u".into(),
-                updated_at: 1,
-                head_sha: None,
-            }],
+            prs,
             synced_at: now(),
             ..GithubSnapshot::default()
         })
         .unwrap();
-        for id in &ids {
-            e.l.set_work_item_status(*id, WorkItemStatus::Concluido, "issue fechada")
-                .unwrap();
-        }
-        let input = SyncInput::load(&e.l, e.project, now()).unwrap();
-        let ws: Vec<i64> = input.work_items.iter().map(|w| w.gh_number).collect();
-        assert_eq!(ws, vec![7]);
     }
 
+    /// #349: o PR aberto no espelho é relido pelo número, seja qual for o
+    /// work item: sem branch (7), concluído (8), aguardando o épico (9) ou
+    /// com o PR aberto de outra branch, apagada depois (10). Quem está
+    /// concluído sai da observação pela branch.
+    #[test]
+    fn pr_aberto_no_espelho_relido_pelo_numero() {
+        let e = Env::new();
+        let w: Vec<WorkItem> = (7..=10)
+            .map(|n| {
+                e.l.ensure_work_item(e.project, n, WorkItemKind::Issue)
+                    .unwrap()
+            })
+            .collect();
+        for (wi, b) in [
+            (&w[1], "feat/8-x"),
+            (&w[2], "feat/9-x"),
+            (&w[3], "feat/10-x"),
+        ] {
+            e.l.set_work_item_branch(wi.id, b, "/wt").unwrap();
+        }
+        seed_prs(
+            &e,
+            vec![
+                open_pr(70, w[0].id, "fix/sem-branch"),
+                open_pr(80, w[1].id, "feat/8-x"),
+                open_pr(90, w[2].id, "feat/9-x"),
+                open_pr(100, w[3].id, "feat/10-antiga"),
+            ],
+        );
+        e.l.set_work_item_status(w[1].id, WorkItemStatus::Concluido, "issue fechada")
+            .unwrap();
+        e.l.set_work_item_status(w[2].id, WorkItemStatus::AguardandoEpico, "teste")
+            .unwrap();
+        // A branch atual do 10 não lista o PR antigo.
+        e.gh.set(&pulls_path("o", "r", "feat/10-x"), json!([]));
+
+        let input = SyncInput::load(&e.l, e.project, now()).unwrap();
+        let ws: Vec<i64> = input.work_items.iter().map(|w| w.gh_number).collect();
+        assert_eq!(ws, vec![10]);
+        let nums: Vec<i64> = input.open_prs.iter().map(|p| p.number).collect();
+        assert_eq!(nums, vec![70, 80, 90, 100]);
+
+        e.gh.set(
+            &pull_path("o", "r", 70),
+            gh_pr(70, "closed", true, "fix/sem-branch"),
+        );
+        e.gh.set(
+            &pull_path("o", "r", 80),
+            gh_pr(80, "closed", true, "feat/8-x"),
+        );
+        e.gh.set(
+            &pull_path("o", "r", 90),
+            gh_pr(90, "closed", false, "feat/9-x"),
+        );
+        e.gh.set(
+            &pull_path("o", "r", 100),
+            gh_pr(100, "closed", true, "feat/10-antiga"),
+        );
+        let r = e.sync();
+        assert_eq!(r.prs, 4);
+        assert!(e.l.open_prs(e.project).unwrap().is_empty());
+        let state = |wi: &WorkItem| e.l.prs_for_work_item(wi.id).unwrap()[0].state;
+        assert_eq!(
+            w.iter().map(state).collect::<Vec<_>>(),
+            vec![
+                PrState::Merged,
+                PrState::Merged,
+                PrState::Closed,
+                PrState::Merged
+            ]
+        );
+        // O merge segue os gatilhos de sempre, com o `uid` do PR.
+        assert!(r
+            .status_changes
+            .contains(&(w[0].id, WorkItemStatus::Concluido)));
+        assert_eq!(
+            e.l.list_events(w[0].id, 1).unwrap()[0].uid,
+            "gh:pr:o/r#70:merged"
+        );
+
+        // Fora do espelho como abertos, não são mais relidos.
+        e.gh.clear_requests();
+        e.sync();
+        assert!(e
+            .gh
+            .requests()
+            .iter()
+            .all(|(p, _)| !p.starts_with("/repos/o/r/pulls/")));
+    }
+
+    /// #349: o PR que a descoberta pela branch traz não é lido de novo pelo
+    /// número (uma linha só, um evento só); com a listagem em `304`, a
+    /// releitura pelo número vai com o ETag próprio e, em `304`, nada muda.
+    #[test]
+    fn descoberta_e_releitura_pelo_numero_sem_duplicar() {
+        let e = Env::new();
+        let wi =
+            e.l.ensure_work_item(e.project, 2, WorkItemKind::Issue)
+                .unwrap();
+        e.l.set_work_item_branch(wi.id, "feat/2-x", "/wt").unwrap();
+        let pulls = pulls_path("o", "r", "feat/2-x");
+        let one = pull_path("o", "r", 30);
+        e.gh.set(&pulls, json!([gh_pr(30, "open", false, "feat/2-x")]));
+        e.gh.set(&one, gh_pr(30, "open", false, "feat/2-x"));
+        e.sync();
+
+        // A listagem muda: o PR vem nela e não é lido pelo número.
+        e.gh.set(&pulls, json!([gh_pr(30, "closed", true, "feat/2-x")]));
+        e.gh.set(&one, gh_pr(30, "closed", true, "feat/2-x"));
+        e.gh.clear_requests();
+        let r = e.sync();
+        assert_eq!(r.prs, 1);
+        assert_eq!(r.status_changes, vec![(wi.id, WorkItemStatus::Concluido)]);
+        assert!(e.gh.requests().iter().all(|(p, _)| *p != one));
+        let merged: Vec<_> =
+            e.l.list_events(wi.id, 100)
+                .unwrap()
+                .into_iter()
+                .filter(|ev| ev.uid == "gh:pr:o/r#30:merged")
+                .collect();
+        assert_eq!(merged.len(), 1);
+    }
+
+    /// #349: sem mudança no GitHub, a releitura pelo número só gasta o `304`
+    /// (com o ETag da leitura anterior) e não grava nada.
+    #[test]
+    fn releitura_pelo_numero_em_304_nao_muda_nada() {
+        let e = Env::new();
+        let wi =
+            e.l.ensure_work_item(e.project, 7, WorkItemKind::Issue)
+                .unwrap();
+        seed_prs(&e, vec![open_pr(70, wi.id, "feat/7-x")]);
+        let one = pull_path("o", "r", 70);
+        e.gh.set(&one, gh_pr(70, "open", false, "feat/7-x"));
+        assert_eq!(e.sync().prs, 1);
+        assert!(e.l.etag(&one).unwrap().is_some());
+
+        e.gh.clear_requests();
+        let r = e.sync();
+        assert_eq!((r.prs, r.status_changes.len()), (0, 0));
+        let reqs: Vec<_> =
+            e.gh.requests()
+                .into_iter()
+                .filter(|(p, _)| *p == one)
+                .collect();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].1.is_some());
+        assert_eq!(e.l.open_prs(e.project).unwrap().len(), 1);
+    }
+
+    /// #349: o PR do espelho que responde `404` ou `410` pelo número fecha
+    /// no espelho, sem gatilho, e a rodada segue; outro erro a cancela.
+    #[test]
+    fn pr_sumido_fecha_no_espelho() {
+        for status in [404, 410] {
+            let e = Env::new();
+            let wi =
+                e.l.ensure_work_item(e.project, 7, WorkItemKind::Issue)
+                    .unwrap();
+            seed_prs(&e, vec![open_pr(70, wi.id, "feat/7-x")]);
+            e.gh.fail_next(&pull_path("o", "r", 70), status, &[]);
+            let r = e.sync();
+            assert!(r.status_changes.is_empty(), "{r:?}");
+            assert!(e.l.open_prs(e.project).unwrap().is_empty());
+            let pr = &e.l.prs_for_work_item(wi.id).unwrap()[0];
+            assert_eq!((pr.number, pr.state), (70, PrState::Closed));
+        }
+        let e = Env::new();
+        let wi =
+            e.l.ensure_work_item(e.project, 7, WorkItemKind::Issue)
+                .unwrap();
+        seed_prs(&e, vec![open_pr(70, wi.id, "feat/7-x")]);
+        e.gh.fail_next(&pull_path("o", "r", 70), 500, &[]);
+        let input = SyncInput::load(&e.l, e.project, now()).unwrap();
+        assert!(fetch(&e.api, &input).is_err());
+    }
+
+    /// Com erro na rodada, a versão não é gravada: o ciclo seguinte relê.
     #[test]
     fn versao_do_espelho_so_grava_com_a_rodada_inteira() {
         let e = Env::new();
@@ -1553,6 +1770,11 @@ mod tests {
         e.gh.set(
             &pulls_path("o", "r", "feat/2-x"),
             json!([gh_pr(30, "open", false, "feat/2-x")]),
+        );
+        // A releitura pelo número (#349), quando a listagem vem em `304`.
+        e.gh.set(
+            &pull_path("o", "r", 30),
+            gh_pr(30, "open", false, "feat/2-x"),
         );
         e.gh.set(
             &check_runs_path("o", "r", "sha-30"),

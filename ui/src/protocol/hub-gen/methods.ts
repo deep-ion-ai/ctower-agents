@@ -19,12 +19,14 @@ import type { EpicRun } from "./EpicRun";
 import type { EpicRunEvent } from "./EpicRunEvent";
 import type { EpicRunView } from "./EpicRunView";
 import type { HubAssignment } from "./HubAssignment";
+import type { HubCheckLog } from "./HubCheckLog";
 import type { HubDashboard } from "./HubDashboard";
 import type { HubEnv } from "./HubEnv";
 import type { HubHealth } from "./HubHealth";
 import type { HubHistory } from "./HubHistory";
 import type { HubInfo } from "./HubInfo";
 import type { HubPlanAccounts } from "./HubPlanAccounts";
+import type { HubPrFeedback } from "./HubPrFeedback";
 import type { HubProject } from "./HubProject";
 import type { HubProjectView } from "./HubProjectView";
 import type { HubProposal } from "./HubProposal";
@@ -43,6 +45,7 @@ import type { HubUpdateStatus } from "./HubUpdateStatus";
 import type { HubWebSession } from "./HubWebSession";
 import type { HubWorkItem } from "./HubWorkItem";
 import type { HubWorkItemBody } from "./HubWorkItemBody";
+import type { MachineResources } from "./MachineResources";
 import type { MorningDigest } from "./MorningDigest";
 import type { ProjectAdded } from "./ProjectAdded";
 import type { ProjectDeleted } from "./ProjectDeleted";
@@ -76,6 +79,7 @@ export const HUB_METHOD_SCOPES = {
     "hub.dashboard.get",
     "hub.envs.list",
     "hub.envs.set_autonomous",
+    "hub.resources.get",
     "hub.plan.accounts",
     "hub.connections.list",
     "hub.connections.add",
@@ -90,6 +94,7 @@ export const HUB_METHOD_SCOPES = {
     "hub.workitem.history",
     "hub.workitem.body",
     "hub.workitem.pr_feedback",
+    "hub.workitem.check_log",
     "hub.workitem.set_status",
     "hub.workitem.set_priority",
     "hub.workitem.set_model",
@@ -170,11 +175,14 @@ export const HUB_METHOD_SCOPES = {
     "hub.tree.get",
     "hub.dashboard.get",
     "hub.envs.list",
+    "hub.resources.get",
     "hub.plan.accounts",
     "hub.assignments.list",
     "hub.quarantine.list",
     "hub.workitem.history",
     "hub.workitem.body",
+    "hub.workitem.pr_feedback",
+    "hub.workitem.check_log",
     "hub.workitem.set_status",
     "hub.workitem.set_priority",
     "hub.workitem.set_model",
@@ -241,6 +249,7 @@ export interface HubMethods {
   "hub.dashboard.get": { params: null; result: HubDashboard };
   "hub.envs.list": { params: null; result: HubEnv[] };
   "hub.envs.set_autonomous": { params: { env: string; autonomous: boolean }; result: HubEnv | null };
+  "hub.resources.get": { params: null; result: MachineResources };
   "hub.plan.accounts": { params: null; result: HubPlanAccounts };
   "hub.connections.list": { params: null; result: unknown[] };
   "hub.connections.add": { params: { name: string; kind: "github" | "gitlab" | "jira"; endpoint?: string; credential: unknown; options?: { [key: string]: unknown } }; result: unknown };
@@ -254,7 +263,8 @@ export interface HubMethods {
   "hub.quarantine.discard": { params: { owner: string; repo: string; confirm?: boolean | null }; result: QuarantineDiscarded };
   "hub.workitem.history": { params: { owner: string; repo: string; number: number; limit?: number | null; before_hlc?: number | null; include_sub_issues?: boolean | null }; result: HubHistory };
   "hub.workitem.body": { params: { owner: string; repo: string; number: number }; result: HubWorkItemBody };
-  "hub.workitem.pr_feedback": { params: { owner: string; repo: string; number: number }; result: { prs: unknown } };
+  "hub.workitem.pr_feedback": { params: { owner: string; repo: string; number: number }; result: HubPrFeedback };
+  "hub.workitem.check_log": { params: { owner: string; repo: string; number: number; job_id: number }; result: HubCheckLog };
   "hub.workitem.set_status": { params: { owner: string; repo: string; number: number; status: string; reason?: string | null }; result: HubWorkItem };
   "hub.workitem.set_priority": { params: { owner: string; repo: string; number: number; priority: "P0" | "P1" | "P2" | "P3" | null; reason?: string | null }; result: HubWorkItem };
   "hub.workitem.set_model": { params: { owner: string; repo: string; number: number; model?: string | null; effort?: string | null; reason?: string | null }; result: HubWorkItem };

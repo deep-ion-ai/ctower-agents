@@ -1,10 +1,11 @@
 // Detalhe do ambiente (#23): tudo sobre um ambiente numa tela, e os outros
 // lugares (Sala de controle, Configurações › Conexões, Hub › Ambientes,
 // Manutenção › Atualizações) como atalhos para ele.
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { App } from "../App";
 import { FakeDaemonApi } from "../api/fake";
+import { ApiError, RPC_CODES } from "../api/errors";
 import type { EnvInfo } from "../protocol/gen";
 import type { Screen } from "../state/nav";
 import {
@@ -14,6 +15,7 @@ import {
   NO_PROPOSALS,
   RC_AVAILABLE,
   dashboard,
+  envResources,
   hubAssignment,
   hubEnv,
   hubInfo,
@@ -86,6 +88,7 @@ test("Sala de controle: a linha do ambiente abre o detalhe; o envio ao hub segue
   expect(screen.getByRole("heading", { level: 1, name: "wsl" })).toBeInTheDocument();
   expect(within(sections()).getAllByRole("button").map((b) => b.textContent)).toEqual([
     "Conexão",
+    "Recursos",
     "Hub",
     "Projetos atribuídos",
     "Atualização",
@@ -164,13 +167,123 @@ test("índice e ambiente desconhecido", async () => {
 test("web: Atualização, Configuração e Limpeza desabilitadas com o motivo (#26); a conexão não se edita", async () => {
   const api = webApi().onHub("hub.envs.list", [hubEnv()]);
   render(<App api={api} initial={envAt("daemon-wsl", "cleanup")} />);
-  await waitFor(() => expect(within(sections()).getAllByRole("button")).toHaveLength(6));
+  await waitFor(() => expect(within(sections()).getAllByRole("button")).toHaveLength(7));
   for (const s of ["Atualização", "Configuração do daemon", "Limpeza"]) {
     const b = within(sections()).getByRole("button", { name: s });
     expect(b).toBeDisabled();
     expect(b).toHaveAccessibleDescription("Atualização, configuração do daemon e limpeza no app desktop");
   }
-  for (const s of ["Conexão", "Hub", "Projetos atribuídos"]) expect(within(sections()).getByRole("button", { name: s })).toBeEnabled();
+  for (const s of ["Conexão", "Recursos", "Hub", "Projetos atribuídos"]) expect(within(sections()).getByRole("button", { name: s })).toBeEnabled();
   // A seção do desktop pedida cai em Conexão.
   expect(within(body("Conexão")).getByText(/se edita no app desktop/)).toBeInTheDocument();
+});
+
+const RESOURCES_CAPS = { capabilities: ["version-handshake", "resources"] };
+
+test("Recursos: sistema com o aviso do WSL, CPU, memória, discos com tom, uso pelo CT e sessões pela memória", async () => {
+  const { api, user } = setup(envAt("wsl", "resources"), RESOURCES_CAPS);
+  api.on("env.resources", envResources());
+  const r = await findBody("Recursos");
+  expect(await within(r).findByText("Linux (Ubuntu 24.04)")).toBeInTheDocument();
+  expect(within(r).getByRole("note")).toHaveTextContent("Máquina virtual do WSL");
+  expect(within(r).getByText("3 d 4 h")).toBeInTheDocument();
+  expect(within(r).getByText("0,52 · 0,61 · 0,70")).toBeInTheDocument();
+  expect(within(r).getByRole("meter", { name: "Uso da CPU" })).toHaveAttribute("aria-valuenow", "37");
+  expect(within(r).getByRole("meter", { name: "Memória usada" })).toHaveAttribute("aria-valuetext", "6,0 GB de 16,0 GB (38%)");
+  expect(within(r).getByRole("meter", { name: "Swap" })).toHaveAttribute("aria-valuetext", "1,0 GB de 4,0 GB");
+  // Disco: o volume quase cheio em crítico, com os papéis; a raiz sem tom.
+  const home = within(r).getByRole("meter", { name: "/home" });
+  expect(home).toHaveAttribute("aria-valuetext", "3,0 GB livres de 100,0 GB (3,0%) · crítico");
+  expect(home).toHaveAttribute("aria-valuenow", "97");
+  expect(within(r).getByRole("meter", { name: "/" })).toHaveAttribute("aria-valuetext", "300,0 GB livres de 500,0 GB (60%)");
+  expect(within(r).getAllByText("worktrees", { selector: ".badge" })).toHaveLength(1);
+  expect(within(r).getByText("raiz", { selector: ".badge" })).toBeInTheDocument();
+  // Uso pelo Control Tower, com a idade pelo relógio do ambiente.
+  expect(within(r).getByText("7,5 GB")).toBeInTheDocument();
+  expect(within(r).getByText("Medido há 3 min.")).toBeInTheDocument();
+  // Sessões: a maior primeiro; a sem PTY no fim, sem números.
+  const table = within(r).getByRole("table", { name: "Sessões · 3" });
+  const [, ...rows] = within(table).getAllByRole("row");
+  expect(rows.map((x) => within(x).getAllByRole("button")[0].textContent)).toEqual([
+    "acme-web #40",
+    "acme-web #31",
+    "acme-api ACME-123",
+  ]);
+  expect(rows[0]).toHaveTextContent("140,0%");
+  expect(rows[0]).toHaveTextContent("2,0 GB");
+  expect(rows[2]).toHaveTextContent("sem PTY");
+  // A Limpeza e a sessão.
+  await user.click(within(r).getByRole("button", { name: "Abrir a limpeza de wsl ›" }));
+  expect(await screen.findByRole("tab", { name: "Manutenção · Limpeza", selected: true })).toBeInTheDocument();
+});
+
+test("Recursos: a sessão abre o terminal dela", async () => {
+  const { api, user } = setup(envAt("wsl", "resources"), RESOURCES_CAPS);
+  api.on("env.resources", envResources());
+  const r = await findBody("Recursos");
+  await user.click(await within(r).findByRole("button", { name: "acme-web #40" }));
+  await waitFor(() => expect(api.attached.has("s-grande")).toBe(true));
+  expect(screen.queryByRole("group", { name: "Recursos" })).not.toBeInTheDocument();
+});
+
+test("Recursos: antes da primeira medição do uso pelo CT, a explicação", async () => {
+  const { api } = setup(envAt("wsl", "resources"), RESOURCES_CAPS);
+  api.on("env.resources", envResources({ ct_usage: null, sessions: [] }));
+  const r = await findBody("Recursos");
+  expect(await within(r).findByText(/Ainda não medido/)).toBeInTheDocument();
+  expect(within(r).getByText("Nenhuma sessão viva.")).toBeInTheDocument();
+});
+
+test("Recursos: ambiente sem a capability pede a atualização, sem chamar o env.resources", async () => {
+  const { api, user } = setup(envAt("wsl", "resources"));
+  const r = await findBody("Recursos");
+  expect(await within(r).findByText(/atualize o ambiente para ver os recursos/)).toBeInTheDocument();
+  expect(api.callsTo("env.resources")).toHaveLength(0);
+  await user.click(within(r).getByRole("button", { name: "Ir para Atualização ›" }));
+  expect(await screen.findByRole("tab", { name: "wsl · Atualização", selected: true })).toBeInTheDocument();
+});
+
+test("Recursos: relê enquanto visível e para com a janela fora de vista", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  let visibility: DocumentVisibilityState = "visible";
+  const spy = vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+  try {
+    const { api } = setup(envAt("wsl", "resources"), RESOURCES_CAPS);
+    api.on("env.resources", envResources());
+    await findBody("Recursos");
+    await waitFor(() => expect(api.callsTo("env.resources").length).toBeGreaterThanOrEqual(1));
+    const first = api.callsTo("env.resources").length;
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    expect(api.callsTo("env.resources").length).toBe(first + 1);
+    visibility = "hidden";
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(api.callsTo("env.resources").length).toBe(first + 1);
+  } finally {
+    spy.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+test("web: Recursos pelo hub.env.call; ambiente antigo pede a atualização no desktop", async () => {
+  const api = webApi().onHub("hub.envs.list", [hubEnv({ online: true })]).on("env.resources", envResources());
+  render(<App api={api} initial={envAt("daemon-wsl", "resources")} />);
+  const r = await findBody("Recursos");
+  expect(await within(r).findByRole("meter", { name: "/home" })).toBeInTheDocument();
+  expect(within(r).getByText("A limpeza fica no app desktop.")).toBeInTheDocument();
+  expect(within(r).queryByRole("button", { name: /Abrir a limpeza/ })).not.toBeInTheDocument();
+});
+
+test("web: ambiente sem o env.resources (método desconhecido) pede a atualização", async () => {
+  const api = webApi()
+    .onHub("hub.envs.list", [hubEnv({ online: true })])
+    .on("env.resources", () => {
+      throw new ApiError("método desconhecido: env.resources", RPC_CODES.METHOD_NOT_FOUND);
+    });
+  render(<App api={api} initial={envAt("daemon-wsl", "resources")} />);
+  const r = await findBody("Recursos");
+  expect(await within(r).findByText(/atualize o ambiente para ver os recursos/)).toBeInTheDocument();
+  expect(within(r).getByText("A atualização fica no app desktop.")).toBeInTheDocument();
 });

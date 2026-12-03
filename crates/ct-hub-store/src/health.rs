@@ -49,6 +49,16 @@ pub struct HealthThresholds {
     /// `jira_sync_interval_secs`, 300 s no ambiente).
     pub tracker_sync_minutes: u64,
     pub tracker_sync_critical_hours: u64,
+    /// `disco_baixo` (#380): livre abaixo de `disk_free_pct` % do volume ou
+    /// de `disk_free_gb` GB (1024³ bytes) é aviso, o que disparar primeiro;
+    /// abaixo dos `*_critical_*`, crítico.
+    pub disk_free_pct: u64,
+    pub disk_free_gb: u64,
+    pub disk_free_critical_pct: u64,
+    pub disk_free_critical_gb: u64,
+    /// `memoria_alta` (#380): memória usada em % do total.
+    pub memory_used_pct: u64,
+    pub memory_used_critical_pct: u64,
 }
 
 impl Default for HealthThresholds {
@@ -75,6 +85,12 @@ impl Default for HealthThresholds {
             env_silent_critical_hours: 24,
             tracker_sync_minutes: 15,
             tracker_sync_critical_hours: 24,
+            disk_free_pct: 15,
+            disk_free_gb: 20,
+            disk_free_critical_pct: 5,
+            disk_free_critical_gb: 5,
+            memory_used_pct: 90,
+            memory_used_critical_pct: 97,
         }
     }
 }
@@ -122,10 +138,15 @@ pub enum HealthKind {
     /// Projeto Jira sem ambiente de sync, com o sync parado ou em erro
     /// (spec do Jira e GitLab §5.4).
     RastreadorSemSync,
+    /// Volume de um ambiente ou do hub com pouco espaço livre (#380).
+    DiscoBaixo,
+    /// Memória usada de um ambiente ou do hub perto do total (#380).
+    MemoriaAlta,
 }
 
 /// Um sinal. Projeto, número e título faltam quando o sinal não é de um
-/// work item (`ambiente_mudo` não tem projeto; `nao_triado`,
+/// work item (`ambiente_mudo`, `disco_baixo` e `memoria_alta` não têm
+/// projeto; `nao_triado`,
 /// `github_sem_sync` e `rastreador_sem_sync` não têm número).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -148,7 +169,8 @@ pub struct HealthSignal {
     /// Limiar ultrapassado, legível (ex.: "7 dias").
     pub threshold: String,
     pub detail: Option<String>,
-    /// Ambiente do sinal (`ambiente_mudo`, sessões).
+    /// Ambiente do sinal (`ambiente_mudo`, sessões, `disco_baixo` e
+    /// `memoria_alta`; nestes dois, ausente = a máquina do hub).
     pub env: Option<String>,
 }
 
@@ -177,6 +199,10 @@ pub struct HealthFilter {
     /// `owner/repo`; `None` = todos (com os sinais de ambiente).
     pub project: Option<(String, String)>,
     pub min_severity: Severity,
+    /// A máquina do hub, lida agora por quem chama (fora do lock do
+    /// `hub.db`), para os sinais `disco_baixo` e `memoria_alta` do hub
+    /// (#380); `None` = sem esses sinais do hub.
+    pub hub_machine: Option<ct_resources::MachineResources>,
 }
 
 impl Default for HealthFilter {
@@ -184,6 +210,7 @@ impl Default for HealthFilter {
         HealthFilter {
             project: None,
             min_severity: Severity::Info,
+            hub_machine: None,
         }
     }
 }
@@ -282,6 +309,7 @@ impl Hub {
         self.project_signals(t, gh_sync_interval_secs, key.as_deref(), now, &mut out)?;
         if key.is_none() {
             self.env_signals(t, now, &mut out)?;
+            self.resource_signals(t, f.hub_machine.as_ref(), now, &mut out)?;
         }
         out.retain(|s| s.severity >= f.min_severity);
         out.sort_by(|a, b| {
@@ -833,6 +861,156 @@ impl Hub {
         }
         Ok(())
     }
+
+    /// `disco_baixo` e `memoria_alta` (#380): do último retrato de cada
+    /// ambiente e da máquina do hub (`hub`, lida agora). Um retrato recebido
+    /// há mais de `env_silent_critical_hours` (relógio do hub) não gera
+    /// sinal. A janela não é a `env_silent_hours`: o `ambiente_mudo` só cobre
+    /// o ambiente com pendências, e o retrato pode vir a cada
+    /// `report_interval_minutes` do ambiente, acima de uma hora.
+    fn resource_signals(
+        &self,
+        t: &HealthThresholds,
+        hub: Option<&ct_resources::MachineResources>,
+        now: i64,
+        out: &mut Vec<HealthSignal>,
+    ) -> Result<()> {
+        for e in self.list_envs()? {
+            let Some(r) = e.resources else { continue };
+            if now - r.reported_at > hours(t.env_silent_critical_hours) {
+                continue;
+            }
+            machine_signals(t, &r.machine, Some(&e.name), r.reported_at, out);
+        }
+        if let Some(m) = hub {
+            machine_signals(t, m, None, now, out);
+        }
+        Ok(())
+    }
+}
+
+const GIB: f64 = (1u64 << 30) as f64;
+
+/// Bytes em GB (1024³) para pessoas: "12,3 GB".
+fn fmt_gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / GIB).replace('.', ",")
+}
+
+/// Percentual para pessoas: "8%", com uma casa abaixo de 10 ("3,5%"), como
+/// o `pctText` da UI.
+fn fmt_pct(p: f64) -> String {
+    if p > 0.0 && p < 10.0 {
+        format!("{p:.1}%").replace('.', ",")
+    } else {
+        format!("{}%", p.round())
+    }
+}
+
+fn role_text(r: ct_resources::VolumeRole) -> &'static str {
+    use ct_resources::VolumeRole::*;
+    match r {
+        Worktrees => "worktrees",
+        Config => "config",
+        Docs => "docs",
+        Data => "dados",
+        Root => "raiz",
+    }
+}
+
+/// Gravidade de um volume pelo espaço livre (o que disparar primeiro, o
+/// percentual ou o absoluto) e o limiar ultrapassado, legível.
+fn disk_severity(t: &HealthThresholds, total: u64, free: u64) -> Option<(Severity, String)> {
+    if total == 0 {
+        return None;
+    }
+    let pct = free as f64 * 100.0 / total as f64;
+    let gb = free as f64 / GIB;
+    let hit = |p: u64, g: u64| pct < p as f64 || gb < g as f64;
+    let th = |p: u64, g: u64| format!("{p}% ou {g} GB livres");
+    if hit(t.disk_free_critical_pct, t.disk_free_critical_gb) {
+        Some((
+            Severity::Critico,
+            th(t.disk_free_critical_pct, t.disk_free_critical_gb),
+        ))
+    } else if hit(t.disk_free_pct, t.disk_free_gb) {
+        Some((Severity::Aviso, th(t.disk_free_pct, t.disk_free_gb)))
+    } else {
+        None
+    }
+}
+
+/// Os sinais de uma máquina: um `disco_baixo` por volume (com todos os
+/// papéis dele) e um `memoria_alta`. `env` = nome do ambiente (`None` = o
+/// hub); `since` = quando o retrato chegou.
+fn machine_signals(
+    t: &HealthThresholds,
+    m: &ct_resources::MachineResources,
+    env: Option<&str>,
+    since: i64,
+    out: &mut Vec<HealthSignal>,
+) {
+    let base = |kind, severity, value, threshold, detail| HealthSignal {
+        kind,
+        severity,
+        owner: None,
+        repo: None,
+        number: None,
+        item_ref: None,
+        title: None,
+        priority: None,
+        since: Some(since),
+        value,
+        threshold,
+        detail: Some(detail),
+        env: env.map(str::to_owned),
+    };
+    for v in &m.volumes {
+        let Some((sev, th)) = disk_severity(t, v.total, v.free) else {
+            continue;
+        };
+        let roles = v
+            .roles
+            .iter()
+            .map(|r| role_text(*r))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push(base(
+            HealthKind::DiscoBaixo,
+            sev,
+            format!(
+                "{} livres ({})",
+                fmt_gb(v.free),
+                fmt_pct(v.free as f64 * 100.0 / v.total as f64)
+            ),
+            th,
+            format!("volume {} ({roles}) de {}", v.mount, fmt_gb(v.total)),
+        ));
+    }
+    let mem = &m.memory;
+    if mem.total > 0 {
+        let pct = mem.used as f64 * 100.0 / mem.total as f64;
+        let sev = if pct >= t.memory_used_critical_pct as f64 {
+            Some((Severity::Critico, t.memory_used_critical_pct))
+        } else if pct >= t.memory_used_pct as f64 {
+            Some((Severity::Aviso, t.memory_used_pct))
+        } else {
+            None
+        };
+        if let Some((sev, th)) = sev {
+            out.push(base(
+                HealthKind::MemoriaAlta,
+                sev,
+                format!("{} usada", fmt_pct(pct)),
+                format!("{th}%"),
+                format!(
+                    "{} de {}, {} disponível",
+                    fmt_gb(mem.used),
+                    fmt_gb(mem.total),
+                    fmt_gb(mem.available)
+                ),
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1080,6 +1258,92 @@ mod tests {
         assert_eq!(s.since, Some(NOW - 3 * DAY_MS));
     }
 
+    /// #349: o PR aberto no espelho de quem não está mais na observação
+    /// pela branch (concluído sem branch, aguardando o épico com o PR de
+    /// outra branch) é relido pelo número no sync do hub; mesclado ou
+    /// fechado no GitHub, o "PR #n aberto sem atualização" some no ciclo
+    /// seguinte.
+    #[test]
+    fn pr_relido_pelo_numero_tira_o_alerta() {
+        use ct_gh::fake::{fake_gh, FakeGitHub, FAKE_GH_TOKEN_TIMEOUT};
+        use ct_gh::sync::{closed_since, fetch, issues_path, pull_path};
+        use ct_gh::{GhClient, GhConfig};
+        use serde_json::json;
+
+        let h = H::new(open(&[1, 2]));
+        let a = h.item(1, "issue", "concluido", 30 * DAY_MS);
+        let b = h.item(2, "issue", "aguardando_epico", 30 * DAY_MS);
+        h.hub
+            .conn
+            .execute(
+                "UPDATE work_item SET branch = 'feat/2-nova' WHERE id = ?1",
+                [b],
+            )
+            .unwrap();
+        for (n, wi, head) in [(11, a, "feat/1-x"), (12, b, "feat/2-antiga")] {
+            h.hub
+                .conn
+                .execute(
+                    "INSERT INTO pr_cache (project_id, number, work_item_id, head, base, state,
+                                           url, updated_at, synced_at)
+                     VALUES (?1, ?2, ?3, ?4, 'develop', 'open', 'u', ?5, 0)",
+                    params![h.pid, n, wi, head, NOW - 20 * DAY_MS],
+                )
+                .unwrap();
+        }
+        let stale = |r: &HubHealth| -> Vec<Option<String>> {
+            r.signals
+                .iter()
+                .filter(|s| s.kind == PrSemAndamento)
+                .map(|s| s.detail.clone())
+                .collect()
+        };
+        assert_eq!(
+            stale(&h.health()),
+            vec![
+                Some("PR #11 aberto sem atualização".into()),
+                Some("PR #12 aberto sem atualização".into())
+            ]
+        );
+
+        let input = crate::sync_input_from_hub(&h.hub, h.pid, NOW).unwrap();
+        assert!(input.work_items.is_empty());
+        assert_eq!(
+            input.open_prs.iter().map(|p| p.number).collect::<Vec<_>>(),
+            vec![11, 12]
+        );
+
+        let d = tempfile::tempdir().unwrap();
+        let gh = FakeGitHub::start("tok");
+        let bin = fake_gh(d.path(), "tok");
+        let api = GhClient::new(
+            GhConfig::new(&gh.url(), bin.to_str().unwrap())
+                .with_token_timeout(FAKE_GH_TOKEN_TIMEOUT),
+        );
+        gh.set(&issues_path("o", "a", "open", None), json!([]));
+        gh.set(
+            &issues_path("o", "a", "closed", Some(&closed_since(NOW))),
+            json!([]),
+        );
+        let pr = |n: i64, head: &str, merged: bool| {
+            json!({
+                "number": n, "state": "closed",
+                "merged_at": if merged { json!("2026-10-15T11:00:00Z") } else { json!(null) },
+                "head": { "ref": head, "sha": format!("sha-{n}") }, "base": { "ref": "develop" },
+                "html_url": format!("https://github.com/o/a/pull/{n}"),
+                "updated_at": "2026-10-15T11:00:00Z",
+            })
+        };
+        gh.set(&pull_path("o", "a", 11), pr(11, "feat/1-x", true));
+        gh.set(&pull_path("o", "a", 12), pr(12, "feat/2-antiga", false));
+        let snap = fetch(&api, &input).unwrap();
+        assert_eq!(snap.prs.len(), 2);
+        h.hub.apply_github(&snap, "hub").unwrap();
+
+        assert!(stale(&h.health()).is_empty());
+        assert!(h.hub.open_prs(h.pid).unwrap().is_empty());
+    }
+
     #[test]
     fn prs_decisoes_e_sessoes() {
         let mut h = H::new(open(&[1, 2, 3, 4]));
@@ -1307,6 +1571,7 @@ mod tests {
         let f = HealthFilter {
             project: Some(("O".into(), "A".into())),
             min_severity: Info,
+            hub_machine: None,
         };
         assert!(of(
             &h.health_with(&HealthThresholds::default(), 0, &f),
@@ -1316,6 +1581,7 @@ mod tests {
         let f = HealthFilter {
             project: Some(("o".into(), "x".into())),
             min_severity: Info,
+            hub_machine: None,
         };
         assert!(h
             .health_with(&HealthThresholds::default(), 0, &f)
@@ -1366,12 +1632,254 @@ mod tests {
         let f = HealthFilter {
             project: None,
             min_severity: Aviso,
+            hub_machine: None,
         };
         let r = h.health_with(&HealthThresholds::default(), 0, &f);
         assert_eq!(r.signals.len(), 4);
         assert_eq!(r.counts.info, 0);
         assert_eq!("critico".parse::<Severity>(), Ok(Critico));
         assert!("grave".parse::<Severity>().is_err());
+    }
+
+    const GB: u64 = 1 << 30;
+
+    /// Máquina com memória `used`/`total` (GB) e os volumes `(mount,
+    /// total GB, livre em MB, papéis)`.
+    fn machine(
+        mem_used: u64,
+        mem_total: u64,
+        vols: &[(&str, u64, u64, &[ct_resources::VolumeRole])],
+    ) -> ct_resources::MachineResources {
+        use ct_resources::*;
+        MachineResources {
+            os: "Linux (Exemplo 1.0)".into(),
+            kernel: "6.8.0".into(),
+            arch: "x86_64".into(),
+            hostname: "maquina-exemplo".into(),
+            uptime_secs: 60,
+            load_avg: None,
+            cpu: CpuInfo {
+                cores: 4,
+                usage_pct: None,
+            },
+            memory: MemoryInfo {
+                total: mem_total * GB,
+                used: mem_used * GB,
+                available: (mem_total - mem_used) * GB,
+                swap: SwapInfo::default(),
+            },
+            volumes: vols
+                .iter()
+                .map(|(m, total, free_mb, roles)| Volume {
+                    mount: (*m).into(),
+                    total: total * GB,
+                    free: free_mb << 20,
+                    roles: roles.to_vec(),
+                })
+                .collect(),
+            virtualized: None,
+        }
+    }
+
+    fn report(h: &H, m: ct_resources::MachineResources, ago: i64) {
+        let snap = ct_resources::ResourcesSnapshot {
+            machine: m,
+            ct_usage: None,
+            collected_at: 1,
+        };
+        h.hub.set_env_resources("e1", &snap, NOW - ago).unwrap();
+    }
+
+    /// (kind, severidade, ambiente, value) dos sinais de recursos.
+    fn res(r: &HubHealth) -> Vec<(HealthKind, Severity, Option<String>, String)> {
+        r.signals
+            .iter()
+            .filter(|s| matches!(s.kind, DiscoBaixo | MemoriaAlta))
+            .map(|s| (s.kind, s.severity, s.env.clone(), s.value.clone()))
+            .collect()
+    }
+
+    fn with_hub(m: ct_resources::MachineResources) -> HealthFilter {
+        HealthFilter {
+            hub_machine: Some(m),
+            ..Default::default()
+        }
+    }
+
+    /// #380: disco pelo percentual ou pelo absoluto (o que disparar
+    /// primeiro), memória pela usada/total, aviso e crítico, no ambiente e
+    /// no hub; abaixo dos limiares, nada.
+    #[test]
+    fn disco_baixo_e_memoria_alta_pelos_limiares() {
+        use ct_resources::VolumeRole::*;
+        let h = H::new(vec![]);
+        // Tudo folgado: 1 TB com 200 GB livres, memória a 50%.
+        report(
+            &h,
+            machine(4, 8, &[("/", 1000, 200 * 1024, &[Root])]),
+            HOUR_MS / 2,
+        );
+        let t = HealthThresholds::default();
+        let d = HealthFilter::default();
+        assert!(res(&h.health_with(&t, 0, &d)).is_empty());
+
+        // 1 TB com 140 GB livres (14% < 15%): aviso pelo percentual.
+        // 50 GB com 15 GB (30%, mas < 20 GB): aviso pelo absoluto.
+        // 1 TB com 40 GB (4% < 5%): crítico. 50 GB com 4 GB: crítico.
+        // Memória a 92%: aviso.
+        report(
+            &h,
+            machine(
+                92,
+                100,
+                &[
+                    ("/", 1000, 140 * 1024, &[Root]),
+                    ("/w", 50, 15 * 1024, &[Worktrees]),
+                    ("/c", 1000, 40 * 1024, &[Config]),
+                    ("/d", 50, 4 * 1024, &[Docs]),
+                ],
+            ),
+            HOUR_MS / 2,
+        );
+        let r = h.health_with(&t, 0, &d);
+        let wsl = Some("wsl".to_string());
+        assert_eq!(
+            res(&r),
+            vec![
+                (
+                    DiscoBaixo,
+                    Critico,
+                    wsl.clone(),
+                    "40,0 GB livres (4,0%)".into()
+                ),
+                (
+                    DiscoBaixo,
+                    Critico,
+                    wsl.clone(),
+                    "4,0 GB livres (8,0%)".into()
+                ),
+                (
+                    DiscoBaixo,
+                    Aviso,
+                    wsl.clone(),
+                    "140,0 GB livres (14%)".into()
+                ),
+                (
+                    DiscoBaixo,
+                    Aviso,
+                    wsl.clone(),
+                    "15,0 GB livres (30%)".into()
+                ),
+                (MemoriaAlta, Aviso, wsl.clone(), "92% usada".into()),
+            ]
+        );
+        let s = r.signals.iter().find(|s| s.kind == MemoriaAlta).unwrap();
+        assert_eq!(s.threshold, "90%");
+        assert_eq!(s.since, Some(NOW - HOUR_MS / 2));
+        assert!(s.owner.is_none() && s.number.is_none());
+        let s = r
+            .signals
+            .iter()
+            .find(|s| {
+                s.detail
+                    .as_deref()
+                    .is_some_and(|d| d.starts_with("volume /c "))
+            })
+            .unwrap();
+        assert_eq!(s.threshold, "5% ou 5 GB livres");
+        assert_eq!(s.detail.as_deref(), Some("volume /c (config) de 1000,0 GB"));
+
+        // Memória a 97%: crítico.
+        report(&h, machine(97, 100, &[]), 0);
+        assert_eq!(
+            res(&h.health_with(&t, 0, &d)),
+            vec![(MemoriaAlta, Critico, wsl.clone(), "97% usada".into())]
+        );
+
+        // Hub: a máquina dele entra com `env` ausente; o filtro por
+        // projeto tira os sinais de recursos, como o `ambiente_mudo`.
+        let hub = machine(10, 100, &[("/", 100, 1024, &[Config, Data, Root])]);
+        let r = h.health_with(&t, 0, &with_hub(hub.clone()));
+        assert!(res(&r).contains(&(DiscoBaixo, Critico, None, "1,0 GB livres (1,0%)".into())));
+        let f = HealthFilter {
+            project: Some(("o".into(), "a".into())),
+            ..with_hub(hub)
+        };
+        assert!(res(&h.health_with(&t, 0, &f)).is_empty());
+
+        // Limiares configuráveis: com memória crítica só em 99%, 97% é
+        // aviso; com o disco em 0%/0 GB, nada.
+        let t = HealthThresholds {
+            memory_used_critical_pct: 99,
+            disk_free_pct: 0,
+            disk_free_gb: 0,
+            disk_free_critical_pct: 0,
+            disk_free_critical_gb: 0,
+            ..Default::default()
+        };
+        let r = h.health_with(
+            &t,
+            0,
+            &with_hub(machine(10, 100, &[("/", 100, 1024, &[Root])])),
+        );
+        assert_eq!(res(&r), vec![(MemoriaAlta, Aviso, wsl, "97% usada".into())]);
+    }
+
+    /// #380: um retrato recebido há mais de `env_silent_critical_hours` não
+    /// gera sinal; ambiente sem retrato também não. Um retrato de mais de
+    /// `env_silent_hours` ainda vale (o ambiente pode enviar a cada 2 h).
+    #[test]
+    fn retrato_velho_nao_gera_sinal() {
+        use ct_resources::VolumeRole::*;
+        let h = H::new(vec![]);
+        let t = HealthThresholds::default();
+        let d = HealthFilter::default();
+        assert!(res(&h.health_with(&t, 0, &d)).is_empty());
+        let m = || machine(99, 100, &[("/", 100, 1024, &[Root])]);
+        report(&h, m(), 2 * HOUR_MS);
+        assert_eq!(res(&h.health_with(&t, 0, &d)).len(), 2);
+        report(&h, m(), 24 * HOUR_MS);
+        assert_eq!(res(&h.health_with(&t, 0, &d)).len(), 2);
+        report(&h, m(), 24 * HOUR_MS + 1);
+        assert!(res(&h.health_with(&t, 0, &d)).is_empty());
+        let t = HealthThresholds {
+            env_silent_critical_hours: 25,
+            ..Default::default()
+        };
+        assert_eq!(res(&h.health_with(&t, 0, &d)).len(), 2);
+    }
+
+    /// #380: um volume com vários papéis dá um sinal só, com os papéis no
+    /// detalhe; volume ou memória com total zerado não dá sinal.
+    #[test]
+    fn volume_compartilhado_da_um_sinal() {
+        use ct_resources::VolumeRole::*;
+        let h = H::new(vec![]);
+        report(
+            &h,
+            machine(
+                0,
+                0,
+                &[
+                    ("/", 100, 1024, &[Worktrees, Config, Docs, Root]),
+                    ("/vazio", 0, 0, &[Data]),
+                ],
+            ),
+            0,
+        );
+        let r = h.health();
+        let s: Vec<_> = r
+            .signals
+            .iter()
+            .filter(|s| matches!(s.kind, DiscoBaixo | MemoriaAlta))
+            .collect();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].kind, DiscoBaixo);
+        assert_eq!(
+            s[0].detail.as_deref(),
+            Some("volume / (worktrees, config, docs, raiz) de 100,0 GB")
+        );
+        assert_eq!(s[0].env.as_deref(), Some("wsl"));
     }
 
     #[test]

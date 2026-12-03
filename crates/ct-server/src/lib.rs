@@ -20,6 +20,7 @@ mod mcp_gestor;
 mod mcp_pr;
 pub mod permissions;
 pub mod plan;
+pub mod resources;
 pub mod update;
 pub mod ws;
 
@@ -110,7 +111,25 @@ pub(crate) use ct_http::{bearer_ok, unauthorized};
 /// erro `AGENT_TOKEN_MISSING` (-32054) do `session.start_project` com
 /// `epic_plan` sem token de agente; e o pedido do token de agente ao hub no
 /// `GET /sync/config`.
-pub const PROTOCOL_VERSION: &str = "2.29";
+/// 2.30 (#132): `session.feedback { session_id, text, sent }` (também pelo
+/// canal do hub), o envio ao agente com os checks e o review do PR colado na
+/// sessão viva, e `feedback` no `session.resume`/`session.start`; os três
+/// gravam o evento `pr_feedback_sent` com o resumo, sem o texto.
+/// 2.31 (#134): `tracker.check_log` (também pelo canal do hub), o fim do log
+/// de um job do pipeline do MR do GitLab lido pelo glab, e `pr_check_log`
+/// do MCP também para o MR do GitLab.
+/// 2.32 (#378): `env.resources` (máquina, disco ocupado pelo Control Tower e
+/// processos das sessões; também pelo canal do hub), atrás da capacidade
+/// `resources` do `env.info`.
+/// 2.33 (#396): `integrated` no `epic_run.prepare` e a branch de
+/// integração em dia com a base: a que está no `origin` recebe a base
+/// (fast-forward ou merge, sem force), a apagada depois do merge do épico
+/// nasce de novo da base (`published` = `recreated`); a resposta traz
+/// `aligned` (`up_to_date`, `updated` ou `conflict`) e `conflict_files`.
+/// 2.34 (#399): o hook `PostToolUse` (matcher `Bash`) da sessão: o
+/// `gh pr merge` bem-sucedido grava o evento `pr_merge_seen` e o daemon
+/// envia o outbox ao hub na hora, que relê os PRs do projeto.
+pub const PROTOCOL_VERSION: &str = "2.34";
 
 #[derive(Clone)]
 pub struct AppState {
@@ -140,6 +159,8 @@ pub struct AppState {
     pub env_config: Option<Arc<env_config::EnvConfig>>,
     /// Pedidos de permissão esperando a resposta da UI.
     pub permissions: permissions::Shared,
+    /// Recursos da máquina (`env.resources`, #378); `None` = desativado.
+    pub resources: Option<Arc<resources::Resources>>,
 }
 
 impl AppState {
@@ -344,6 +365,7 @@ pub(crate) mod test_util {
                 cleanup: None,
                 env_config: None,
                 permissions: Default::default(),
+                resources: None,
             };
             Srv { env, state }
         }

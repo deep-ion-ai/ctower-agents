@@ -556,6 +556,10 @@ function ItemStartModal({
             ...(autonomous && autonomy ? { autonomous: true } : {}),
             // Só depois da confirmação da pessoa (#124).
             ...(unapproved && overrideApproval ? { override_approval: true } : {}),
+            // Envio ao agente (#132): o pedido está no prompt (pelo `note`).
+            ...(target.feedback && issue.gh_number === target.ghNumber && !(autonomous && autonomy)
+              ? { feedback: target.feedback }
+              : {}),
           })
         : releaseMode
           ? await api.call(clone.env, "session.start_release", { ...tgt, prompt, ...agent, ...size })

@@ -13,6 +13,7 @@ pub mod diff;
 pub mod docs;
 pub mod epic_plan;
 pub mod epic_run;
+pub mod feedback;
 pub mod files;
 mod hooks;
 mod launch;

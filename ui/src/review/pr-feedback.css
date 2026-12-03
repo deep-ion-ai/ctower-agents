@@ -1,0 +1,32 @@
+/* Checks e threads de review do PR do item (#131): tela da issue e cartão Revisões. */
+.pf { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.pf-msg { margin: 0; font-size: 12px; }
+.pf-pr { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.pf-pr-title { margin: 0; font-size: 12px; font-weight: 600; color: var(--text-2); }
+.pf-block { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.pf-sub { margin: 0; font-size: 12px; color: var(--text-2); }
+.pf-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.pf-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: 13px; min-width: 0; }
+.pf-name { overflow-wrap: anywhere; min-width: 0; }
+.pf-author { font-weight: 600; }
+.pf-actions { margin-left: auto; display: inline-flex; gap: 6px; }
+.pf .small { font-size: 12px; margin: 0; }
+.pf-file { border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px 10px; margin: 0; min-width: 0; }
+.pf-file legend { font-size: 12px; color: var(--text-2); padding: 0 4px; overflow-wrap: anywhere; }
+.pf-thread { display: flex; flex-direction: column; gap: 4px; padding-top: 6px; border-top: 1px solid var(--border); min-width: 0; }
+.pf-thread:first-child { border-top: none; padding-top: 0; }
+.pf-pick { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.pf-body { margin: 0; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 9em; overflow: auto; color: var(--text); user-select: text; }
+.pf-thread[data-external] .pf-body { color: var(--text-2); }
+.pf-log { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; min-width: 0; }
+.pf-pre { margin: 0; padding: 8px 10px; max-height: 320px; overflow: auto; font-size: 11px; line-height: 1.45; white-space: pre; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); user-select: text; }
+/* No cartão Revisões: o painel recolhido abaixo da linha do item. */
+.pf-details { flex-basis: 100%; min-width: 0; }
+.pf-details > summary { cursor: pointer; font-size: 12px; color: var(--link); }
+.pf-details[open] > summary { margin-bottom: 8px; }
+.hub-card-list li.pf-li { flex-wrap: wrap; }
+/* "Enviar ao agente" (#132): o botão e, aberto, o pedido para revisar e o destino. */
+.pf-send { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding-top: 8px; border-top: 1px solid var(--border); }
+.pf-send p { margin: 0; }
+.pf-send-text { width: 100%; box-sizing: border-box; min-height: 12em; max-height: 50vh; resize: vertical; font-size: 12px; line-height: 1.45; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); }
+.pf-send .pf-file { display: flex; flex-direction: column; gap: 6px; }

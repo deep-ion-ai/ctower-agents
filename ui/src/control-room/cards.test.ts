@@ -205,6 +205,7 @@ test("épico: andamento e próxima, ou o motivo de estar parado", () => {
   expect(stop("aguardando_aprovacao")).toBe("Plano aguardando sua aprovação");
   expect(stop("falha", { reason: "worktree ocupado" })).toBe("Falha do motor: worktree ocupado");
   expect(stop("ambiente_fora")).toBe("Parada: o ambiente da execução está fora do ar");
+  expect(stop("motor_travado", { reason: "transição inválida" })).toBe("Motor travado: transição inválida");
 });
 
 test("sync: sincronizado, atrasado, com erro e falhando", () => {

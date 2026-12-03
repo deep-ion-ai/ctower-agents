@@ -71,6 +71,30 @@ struct Loc {
 
 const MAX_DEPTH: u8 = 3;
 
+/// Tipo do evento do ledger gravado quando o hook `PostToolUse` vê um
+/// `gh pr merge` bem-sucedido (#399); o hub o observa na ingestão.
+pub const PR_MERGE_SEEN_EVENT: &str = "pr_merge_seen";
+
+/// O comando tem um `gh pr merge` (em qualquer segmento, depois de
+/// atribuições de variável): o hook `PostToolUse` avisa o hub do merge
+/// (#399). Só reconhece; não decide nada.
+pub fn is_gh_pr_merge(cmd: &str) -> bool {
+    tokenize::split_segments(cmd).iter().any(|words| {
+        let mut it = words.iter().skip_while(|w| is_assignment(w));
+        let Some(bin) = it.next() else {
+            return false;
+        };
+        if bin.rsplit('/').next() != Some("gh") {
+            return false;
+        }
+        let pos: Vec<&str> = it
+            .map(String::as_str)
+            .filter(|a| !a.starts_with('-'))
+            .collect();
+        pos.windows(2).any(|w| w == ["pr", "merge"])
+    })
+}
+
 pub fn check_command(cmd: &str, ctx: &GuardContext) -> Verdict {
     let mut loc = Loc {
         dir: None,
@@ -621,6 +645,27 @@ mod tests {
             check_on(Some("wip/12-auth"), "echo 'git push origin develop'"),
             Verdict::Allow
         );
+    }
+
+    #[test]
+    fn reconhece_gh_pr_merge_para_o_aviso_do_hook() {
+        for c in [
+            "gh pr merge 12 --rebase",
+            "gh pr merge --squash --delete-branch",
+            "cd wt && GH_PROMPT_DISABLED=1 gh -R acme/acme-web pr merge 12",
+            "/usr/bin/gh pr merge",
+        ] {
+            assert!(is_gh_pr_merge(c), "{c}");
+        }
+        for c in [
+            "gh pr view 12",
+            "gh pr create --title merge",
+            "echo gh pr merge",
+            "git merge origin/develop",
+            "gh api repos/acme/acme-web/pulls/12/merge",
+        ] {
+            assert!(!is_gh_pr_merge(c), "{c}");
+        }
     }
 
     #[test]

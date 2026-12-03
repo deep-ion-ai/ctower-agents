@@ -18,9 +18,10 @@
 //!   conta sem janela esgotada, vaga em `max_parallel` (nós vivos:
 //!   [`EpicNodeState::is_live`]) e nenhuma área sobreposta à de outro nó
 //!   vivo ([`areas_overlap`]; nó sem áreas não conflita; o `bloqueada` com
-//!   sessão ou PR conta como vivo). Na ordem do plano,
-//!   com o modelo e o esforço do nó. Nó com pedido de decisão pendente não
-//!   inicia.
+//!   sessão ou PR conta como vivo). Na ordem de início ([`start_order`],
+//!   #398): onda, depois quantas sub-issues o nó destrava, depois a posição
+//!   no plano; com o modelo e o esforço do nó. Nó com pedido de decisão
+//!   pendente não inicia.
 //! - **Fechamento:** o do #184 com a base `wip/<épico>`: CI falho pede
 //!   correção e conta tentativa; thread de colaborador pede correção; verde
 //!   pede merge com rebase. Tentativas esgotadas ou PR parado viram pedido
@@ -73,6 +74,12 @@ pub const RESUME_MARGIN_MS: i64 = 5 * 60_000;
 /// Sessão rodando parada num pedido ao humano (permissão, pergunta) por
 /// este tempo vira pedido de decisão (#341).
 pub const WAITING_HUMAN_MS: i64 = 5 * 60_000;
+/// Sessão de plano (ou de integração sem PR) ociosa por este tempo, sem
+/// gravar o plano (abrir o PR), vira pedido de decisão (#400).
+pub const IDLE_NO_SAVE_MS: i64 = 15 * 60_000;
+/// Teto de duração da sessão de plano (#400): passou disso, vira pedido de
+/// decisão, mesmo que a sessão pareça trabalhar.
+pub const PLAN_SESSION_MAX_MS: i64 = 60 * 60_000;
 /// Retomadas automáticas de sessão interrompida por nó, por hora (#341):
 /// além disso, a sessão que cai de novo vira pedido de decisão.
 pub const REVIVE_MAX_PER_HOUR: usize = 3;
@@ -130,6 +137,65 @@ pub struct SessionSnap {
     pub waiting: Option<(i64, String)>,
     /// A última vez que a sessão passou a `running` (#341).
     pub running_at: Option<i64>,
+    /// Quando a sessão começou (#400); `None` = desconhecido.
+    pub started_at: Option<i64>,
+}
+
+/// A sessão de plano ou de integração da execução parada sem avisar (#400):
+/// o texto do pedido `sem_progresso` (da execução, sem sub-issue), ou `None`
+/// se a sessão segue bem.
+///
+/// - parada num pedido ao humano (permissão, pergunta) por
+///   [`WAITING_HUMAN_MS`] sem entrada humana depois;
+/// - ociosa por [`IDLE_NO_SAVE_MS`] (só com `check_idle`: a integração com o
+///   PR aberto fica ociosa à espera do CI e do merge);
+/// - mais de `max_ms` de duração (`None` = sem teto).
+///
+/// `floor` = quando o desenvolvedor respondeu o último pedido deste tipo
+/// (assumir): os prazos contam daí, para o pedido não voltar na hora.
+pub fn run_session_stall(
+    now: i64,
+    x: &SessionSnap,
+    label: &str,
+    floor: i64,
+    check_idle: bool,
+    max_ms: Option<i64>,
+) -> Option<String> {
+    if let Some((at, message)) = &x.waiting {
+        let answered = x.human_input_at.is_some_and(|h| h >= *at);
+        if !answered && now - (*at).max(floor) >= WAITING_HUMAN_MS {
+            let what = if message.is_empty() {
+                "pediu uma resposta".to_string()
+            } else {
+                format!("pediu uma resposta (\"{message}\")")
+            };
+            return Some(format!(
+                "{label}: a sessão {what} e está parada esperando você. Assuma para responder \
+                 no terminal ou reinicie a sessão; para desistir, cancele a execução."
+            ));
+        }
+    }
+    if check_idle && x.state == SessionState::Idle {
+        if let Some(since) = x.idle_since {
+            if now - since.max(floor) >= IDLE_NO_SAVE_MS {
+                return Some(format!(
+                    "{label}: a sessão está ociosa há mais de {} min e não terminou o trabalho. \
+                     Assuma para ver o que houve, reinicie a sessão ou cancele a execução.",
+                    IDLE_NO_SAVE_MS / 60_000
+                ));
+            }
+        }
+    }
+    if let (Some(max), Some(start)) = (max_ms, x.started_at) {
+        if now - start.max(floor) >= max {
+            return Some(format!(
+                "{label}: a sessão passou de {} min sem terminar. Assuma para ver o que houve, \
+                 reinicie a sessão ou cancele a execução.",
+                max / 60_000
+            ));
+        }
+    }
+    None
 }
 
 /// O que o hub sabe de uma sub-issue do plano.
@@ -137,13 +203,18 @@ pub struct SessionSnap {
 pub struct ItemSnap {
     /// Título no espelho; `None` = fora do espelho.
     pub title: Option<String>,
-    /// Impressão digital agora (`ct_hub_store::issue_fingerprint`).
+    /// Impressão digital agora (`ct_hub_store::epic_issue_fingerprint`);
+    /// `None` = fora do espelho ou espelho ainda sem o hash do corpo.
     pub fingerprint: Option<String>,
     /// PR aberto da sub-issue contra a `wip`, com os checks, o feedback e o
     /// estado do fechamento.
     pub open: Option<Closing>,
     /// PR da sub-issue mesclado na `wip`.
     pub merged: Option<i64>,
+    /// Hora do merge desse PR (o `updated_at` do espelho, que o merge
+    /// move): o evento do nó `mesclada` traz quanto o motor levou para
+    /// perceber (#399).
+    pub merged_at: Option<i64>,
 }
 
 /// A integração do épico (#302).
@@ -154,8 +225,9 @@ pub struct IntegrationSnap {
     pub session: Option<SessionSnap>,
     /// PR do épico (`wip` → base) aberto, com o fechamento.
     pub open: Option<Closing>,
-    /// PR do épico mesclado na base.
-    pub merged: bool,
+    /// PR do épico desta execução mesclado na base (o número). O de uma
+    /// execução anterior, até o piso da execução, não conta (#396).
+    pub merged: Option<i64>,
 }
 
 /// Fotografia de uma execução para uma decisão.
@@ -188,6 +260,10 @@ pub struct Snapshot {
     pub integration: IntegrationSnap,
     /// Retomadas automáticas de cada nó na última hora (#341).
     pub revivals: BTreeMap<i64, usize>,
+    /// Quando o desenvolvedor respondeu o último `sem_progresso` da execução
+    /// (sem sub-issue; #400): os prazos da sessão de plano e da de
+    /// integração contam daí. 0 = nunca.
+    pub stall_floor: i64,
 }
 
 /// Uma ação do ciclo. `message` vai para os eventos da execução.
@@ -281,6 +357,14 @@ pub enum Action {
         text: String,
         message: String,
     },
+    /// Regrava a impressão digital da sub-issue no plano em vigor, no
+    /// formato novo (#397), sem pedir decisão: a congelada na aprovação é do
+    /// formato antigo (com `updated_at`) e não se compara com a nova.
+    MigrateFingerprint {
+        number: i64,
+        fingerprint: String,
+        message: String,
+    },
     /// Pedido de decisão ao desenvolvedor; com `block`, o nó fica
     /// `bloqueada`.
     Ask {
@@ -314,6 +398,81 @@ fn back_status(all_merged: bool) -> EpicRunStatus {
     } else {
         EpicRunStatus::Executando
     }
+}
+
+/// A ordem de início entre as prontas (#398): **onda** (profundidade no
+/// grafo de bloqueio do plano, a mesma da tela de aprovação: sem bloqueante
+/// no plano é a onda 0, e cada nó fica uma onda depois do bloqueante mais
+/// tardio; bloqueante fora do plano não conta), depois **quantas sub-issues
+/// o nó destrava** (descendentes no grafo, mais primeiro), depois a
+/// `position` do plano. Nós de um ciclo vão para o fim (com ciclo nada
+/// inicia, mas a ordem fica total).
+pub fn start_order(plan: &EpicPlan) -> Vec<i64> {
+    let in_plan: BTreeSet<i64> = plan.nodes.iter().map(|n| n.number).collect();
+    let mut blockers: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    let mut dependents: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for e in &plan.edges {
+        if in_plan.contains(&e.number) && in_plan.contains(&e.blocker) && e.number != e.blocker {
+            blockers.entry(e.number).or_default().push(e.blocker);
+            dependents.entry(e.blocker).or_default().push(e.number);
+        }
+    }
+    const CYCLE: usize = usize::MAX;
+    fn depth(
+        n: i64,
+        blockers: &BTreeMap<i64, Vec<i64>>,
+        memo: &mut BTreeMap<i64, usize>,
+        visiting: &mut BTreeSet<i64>,
+    ) -> usize {
+        if let Some(d) = memo.get(&n) {
+            return *d;
+        }
+        if !visiting.insert(n) {
+            return CYCLE;
+        }
+        let mut d = 0;
+        for b in blockers.get(&n).into_iter().flatten() {
+            let bd = depth(*b, blockers, memo, visiting);
+            if bd == CYCLE {
+                d = CYCLE;
+                break;
+            }
+            d = d.max(bd + 1);
+        }
+        visiting.remove(&n);
+        memo.insert(n, d);
+        d
+    }
+    let mut memo = BTreeMap::new();
+    let unlocks = |n: i64| {
+        let mut seen: BTreeSet<i64> = BTreeSet::new();
+        let mut stack = vec![n];
+        while let Some(x) = stack.pop() {
+            for d in dependents.get(&x).into_iter().flatten() {
+                if *d != n && seen.insert(*d) {
+                    stack.push(*d);
+                }
+            }
+        }
+        seen.len()
+    };
+    let mut keyed: Vec<(usize, std::cmp::Reverse<usize>, i64, usize, i64)> = plan
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, pn)| {
+            let d = depth(pn.number, &blockers, &mut memo, &mut BTreeSet::new());
+            (
+                d,
+                std::cmp::Reverse(unlocks(pn.number)),
+                pn.position,
+                i,
+                pn.number,
+            )
+        })
+        .collect();
+    keyed.sort();
+    keyed.into_iter().map(|k| k.4).collect()
 }
 
 /// Decide o ciclo de uma execução.
@@ -453,7 +612,19 @@ pub fn decide(s: &Snapshot) -> Outcome {
             .find(|n| n.number == number)
             .and_then(|n| n.fingerprint.as_deref());
         if let (Some(f), Some(g)) = (planned_fp, item.and_then(|i| i.fingerprint.as_deref())) {
-            if f != g
+            if !ct_hub_store::is_epic_fingerprint(f) {
+                // Impressão congelada no formato antigo: a primeira leitura
+                // regrava a nova, sem pedir decisão (#397).
+                out.actions.push(Action::MigrateFingerprint {
+                    number,
+                    fingerprint: g.to_string(),
+                    message: format!(
+                        "{}: impressão digital do plano regravada no formato novo (sem \
+                         comentário nem PR ligado)",
+                        slug(number)
+                    ),
+                });
+            } else if f != g
                 && node.state != EpicNodeState::Mesclada
                 && !s
                     .pending
@@ -508,10 +679,11 @@ pub fn decide(s: &Snapshot) -> Outcome {
                 pr,
                 reason: None,
                 message: format!(
-                    "{}: PR #{} mesclado na {}",
+                    "{}: PR #{} mesclado na {}{}",
                     slug(number),
                     pr.unwrap_or_default(),
-                    s.wip
+                    s.wip,
+                    super::watch::detection_text(item.and_then(|i| i.merged_at), now)
                 ),
             });
             if node.state != EpicNodeState::Assumida {
@@ -677,8 +849,10 @@ pub fn decide(s: &Snapshot) -> Outcome {
         };
         let mut occupied: Vec<i64> = live.iter().copied().collect();
         let max = s.run.max_parallel as usize;
-        for pn in &plan.nodes {
-            let n = pn.number;
+        let by_number: BTreeMap<i64, &ct_hub_store::EpicPlanNode> =
+            plan.nodes.iter().map(|n| (n.number, n)).collect();
+        for n in start_order(plan) {
+            let pn = by_number[&n];
             if !became_ready.contains(&n) || pending_for(n) || asked.contains(&n) {
                 continue;
             }
@@ -738,31 +912,60 @@ fn integration_step(s: &Snapshot, status: EpicRunStatus, exhausted: bool, out: &
     let i = &s.integration;
     let epic = format!("{}/{}#{}", s.run.owner, s.run.repo, s.run.epic);
     let sess_id = s.run.integration_session.clone();
-    let live = i.session.as_ref().is_some_and(|x| x.state.is_live());
     let status_to = |to: EpicRunStatus, message: String| Action::Status {
         to,
         reason: None,
         resume_at: None,
         message,
     };
-    if i.merged {
+    if let Some(pr) = i.merged {
         if status == EpicRunStatus::Integrando {
             out.actions.push(status_to(
                 EpicRunStatus::AguardandoMerge,
-                format!("{epic}: PR do épico aberto"),
+                format!("{epic}: PR #{pr} do épico aberto"),
             ));
+        }
+        // A sessão de integração termina antes (#396): o `concluido` vem
+        // depois do `integration_ended`, no ciclo seguinte, também com a
+        // sessão já parada.
+        if let Some(id) = sess_id {
+            out.actions.push(Action::EndIntegration {
+                session_id: id,
+                message: format!(
+                    "{epic}: PR #{pr} do épico mesclado; a sessão de integração foi encerrada"
+                ),
+            });
+            return;
         }
         out.actions.push(status_to(
             EpicRunStatus::Concluido,
-            format!("{epic}: o PR do épico foi mesclado; execução concluída"),
+            format!("{epic}: o PR #{pr} do épico foi mesclado; execução concluída"),
         ));
-        if let Some(id) = sess_id.filter(|_| live) {
-            out.actions.push(Action::EndIntegration {
-                session_id: id,
-                message: format!("{epic}: a sessão de integração foi encerrada"),
+        return;
+    }
+    // Sessão de integração parada sem avisar (#400): o mesmo pedido das
+    // sub-issues, da execução inteira.
+    if let Some(x) = i.session.as_ref().filter(|x| {
+        x.state.is_live()
+            && !s
+                .pending
+                .contains(&(None, EpicDecisionOrigin::SemProgresso))
+    }) {
+        if let Some(text) = run_session_stall(
+            now,
+            x,
+            &format!("{epic} (sessão de integração)"),
+            s.stall_floor,
+            i.open.is_none(),
+            None,
+        ) {
+            out.actions.push(Action::Ask {
+                number: None,
+                origin: EpicDecisionOrigin::SemProgresso,
+                block: false,
+                text,
             });
         }
-        return;
     }
     if let Some(c) = &i.open {
         if status == EpicRunStatus::Integrando {

@@ -5,7 +5,9 @@
 //! dos ambientes atribuídos, o **ambiente de sync** (`project.sync_env_id`),
 //! manda pelo outbox as fotografias `issue_mirror`, `pr_mirror` e
 //! `tracker_status`, que o hub aplica no `issue_cache`, `pr_cache` e
-//! `sync_state`, as mesmas tabelas do sync do GitHub. Linhas de espelho de
+//! `sync_state`, as mesmas tabelas do sync do GitHub. O `pr_mirror` traz
+//! também os checks do head e o review do MR (#134), aplicados no
+//! `pr_checks` e no `pr_review_item`. Linhas de espelho de
 //! qualquer outro ambiente são descartadas com ack: um escritor só por
 //! projeto.
 //!
@@ -94,6 +96,30 @@ impl Hub {
                     head_sha: m.pr.head_sha.clone(),
                 };
                 self.gh().upsert_pr(pid, &pr, now)?;
+                // Checks e review do MR (#134): a fotografia do ambiente
+                // substitui a do hub. Sem `feedback` (ambiente anterior),
+                // fica o que havia.
+                if let Some(f) = &m.feedback {
+                    match (&f.checks, pr.state) {
+                        (Some(c), ct_core::PrState::Open) if c.pr_number == pr.number => {
+                            self.gh().put_pr_checks(pid, c)?;
+                        }
+                        _ => {
+                            self.gh().delete_pr_checks(pid, pr.number)?;
+                        }
+                    }
+                    if let Some(read_at) = f.reviews_read_at {
+                        self.gh().apply_pr_reviews(
+                            pid,
+                            &[crate::PrReviews {
+                                number: pr.number,
+                                pr_updated_at: read_at,
+                                threads: f.threads.clone(),
+                                changes_requested: f.changes_requested.clone(),
+                            }],
+                        )?;
+                    }
+                }
             }
             SyncChange::TrackerStatus(t) => {
                 // A fotografia do ambiente substitui a anterior; um ciclo sem
@@ -362,6 +388,7 @@ mod tests {
                 updated_at: 20,
                 head_sha: Some("abc".into()),
             },
+            feedback: None,
         })
     }
 
@@ -675,6 +702,103 @@ mod tests {
             .unwrap();
         assert_eq!(p.tracker, t);
         assert_eq!((p.branch_pattern, p.attribution), (None, true));
+    }
+
+    /// MR com checks e review (#134): a fotografia do ambiente de sync
+    /// vira o `pr_checks` e o `pr_review_item` do hub, como no GitHub.
+    #[test]
+    fn checks_e_review_do_mr_chegam_ao_hub() {
+        use crate::{CheckSource, MirrorFeedback, PrCheck, PrChecks, ReviewThread};
+        let hub = hub_jira();
+        hub.add_assignment(OWNER, REPO, "a", None).unwrap();
+        let p = project(&hub);
+        let with = |state: PrState, f: Option<MirrorFeedback>| {
+            let SyncChange::PrMirror(mut m) = mr(5450, 77) else {
+                unreachable!()
+            };
+            m.pr.state = state;
+            m.feedback = f;
+            SyncChange::PrMirror(m)
+        };
+        let check = PrCheck {
+            name: "test".into(),
+            source: CheckSource::CheckRun,
+            conclusion: Some("failure".into()),
+            url: Some("https://gitlab.example.com/grupo/projeto/app/-/jobs/9".into()),
+            job_id: Some(9),
+        };
+        let feedback = MirrorFeedback {
+            checks: Some(PrChecks {
+                pr_number: 77,
+                head: "PROJ-5450".into(),
+                base: "develop".into(),
+                head_sha: "abc".into(),
+                state: crate::ChecksState::Failure,
+                checks: vec![check.clone()],
+                synced_at: 25,
+                runs_etag: None,
+                status_etag: None,
+            }),
+            reviews_read_at: Some(20),
+            threads: vec![ReviewThread {
+                id: "d1".into(),
+                path: "src/a.rs".into(),
+                line: Some(3),
+                outdated: false,
+                author: "beltrano".into(),
+                author_association: "NONE".into(),
+                external: true,
+                body: "comentário".into(),
+                url: "https://gitlab.example.com/grupo/projeto/app/-/merge_requests/77#note_1"
+                    .into(),
+                replies: 1,
+                created_at: 15,
+            }],
+            changes_requested: vec![],
+        };
+        let r = hub
+            .ingest(
+                "a",
+                "a",
+                &[entry(1, with(PrState::Open, Some(feedback.clone())))],
+            )
+            .unwrap();
+        assert_eq!(r.applied, 1);
+        let wi = hub.find_work_item(OWNER, REPO, 5450).unwrap().unwrap();
+        let checks = hub.pr_checks_for_work_item(wi.id).unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].checks, vec![check]);
+        assert_eq!(checks[0].state, crate::ChecksState::Failure);
+        let fb = hub.pr_feedback_for_work_item(wi.id).unwrap();
+        assert_eq!(fb[0].read_at_updated, Some(20));
+        assert_eq!(fb[0].threads.len(), 1);
+        assert!(fb[0].threads[0].external);
+        // A Sala de controle vê o check vermelho do MR.
+        let cr = hub.control_room_projects(1).unwrap();
+        assert_ne!(
+            cr.projects[0].prs[0].checks.state,
+            crate::ControlRoomChecksState::None
+        );
+
+        // Ambiente anterior (sem `feedback`): o hub mantém o que tinha.
+        hub.ingest("a", "a", &[entry(2, with(PrState::Open, None))])
+            .unwrap();
+        assert_eq!(hub.pr_checks_for_work_item(wi.id).unwrap().len(), 1);
+
+        // Discussão resolvida e MR mesclado: os checks saem, o review
+        // fica como a última leitura.
+        let done = MirrorFeedback {
+            checks: None,
+            reviews_read_at: Some(40),
+            threads: vec![],
+            changes_requested: vec![],
+        };
+        hub.ingest("a", "a", &[entry(3, with(PrState::Merged, Some(done)))])
+            .unwrap();
+        assert!(hub.list_pr_checks(p.id).unwrap().is_empty());
+        let fb = hub.pr_feedback_for_work_item(wi.id).unwrap();
+        assert_eq!(fb[0].read_at_updated, Some(40));
+        assert!(fb[0].threads.is_empty());
     }
 
     #[test]

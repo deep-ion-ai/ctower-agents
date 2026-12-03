@@ -9,7 +9,7 @@
 use crate::{Result, Sessions, SessionsError};
 use ct_core::branch::branch_from_pattern;
 use ct_core::WorkItemKind;
-use ct_git::integration::{publish_branch, Published};
+use ct_git::integration::{refresh_branch, AlignOutcome, Published};
 use ct_ledger::Session;
 use serde::Serialize;
 use std::path::Path;
@@ -159,29 +159,39 @@ fn reply_len(d: &[u8]) -> Option<usize> {
     }
 }
 
-/// Resultado de `epic_run.prepare` (#341).
+/// Resultado de `epic_run.prepare` (#341, #396).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct EpicBranch {
     /// A branch de integração do épico, já no `origin`.
     pub branch: String,
-    /// `existing` (já estava no remoto), `local` (subiu a do clone) ou
-    /// `base` (criada a partir da base do projeto).
+    /// `existing` (já estava no remoto), `local` (subiu a do clone), `base`
+    /// (criada a partir da base do projeto) ou `recreated` (estava
+    /// registrada no work item mas não no `origin`, apagada depois do merge
+    /// do épico: nasceu de novo da base, com o mesmo nome).
     pub published: String,
+    /// A base em relação à branch (#396): `up_to_date` (já contida),
+    /// `updated` (trazida por fast-forward ou merge, já no `origin`) ou
+    /// `conflict` (nada enviado; os arquivos em `conflict_files`).
+    pub aligned: String,
+    /// Arquivos em conflito com a base (só com `aligned` = `conflict`).
+    pub conflict_files: Vec<String>,
 }
 
 impl Sessions {
     /// Prepara a branch de integração do épico para a execução (#341), sem
     /// sessão nem worktree: usa a branch registrada no work item do épico
     /// ou calcula o nome pelo padrão do projeto (prefixo `wip`), garante a
-    /// branch no `origin` ([`publish_branch`]: a do clone sobe como está; sem
-    /// nenhuma, nasce da base) e a registra no work item, que o hub recebe
-    /// pelo sync.
+    /// branch no `origin` em dia com a base ([`refresh_branch`], #396: a que
+    /// está lá recebe a base; a do clone com trabalho novo sobe; apagada
+    /// depois do merge do épico, `integrated`, ou nunca criada, nasce da
+    /// base) e a registra no work item, que o hub recebe pelo sync.
     pub fn prepare_epic_branch(
         &self,
         project_id: i64,
         epic: i64,
         title: &str,
+        integrated: bool,
     ) -> Result<EpicBranch> {
         if epic <= 0 {
             return Err(SessionsError::Invalid(format!(
@@ -205,26 +215,41 @@ impl Sessions {
             )
             .map_err(|e| SessionsError::Invalid(e.to_string()))?,
         };
-        let published =
-            publish_branch(Path::new(&project.repo_path), &branch, &project.base_branch)?;
-        if published != Published::Existing {
+        let r = refresh_branch(
+            Path::new(&project.repo_path),
+            &branch,
+            &project.base_branch,
+            integrated,
+        )?;
+        if r.published != Published::Existing || r.aligned != AlignOutcome::UpToDate {
             tracing::info!(
-                "execução de épico: {branch} publicada em {}/{} ({published:?})",
+                "execução de épico: {branch} preparada em {}/{} ({:?}, {:?})",
                 project.gh_owner,
-                project.gh_repo
+                project.gh_repo,
+                r.published,
+                r.aligned
             );
         }
-        if wi.branch.is_none() {
+        let registered = wi.branch.is_some();
+        if !registered {
             self.ledger().set_branch_if_missing(wi.id, &branch)?;
         }
+        let (aligned, conflict_files) = match r.aligned {
+            AlignOutcome::UpToDate => ("up_to_date", Vec::new()),
+            AlignOutcome::Updated => ("updated", Vec::new()),
+            AlignOutcome::Conflict { files } => ("conflict", files),
+        };
         Ok(EpicBranch {
             branch,
-            published: match published {
+            published: match r.published {
                 Published::Existing => "existing",
                 Published::FromLocal => "local",
+                Published::FromBase if registered => "recreated",
                 Published::FromBase => "base",
             }
             .into(),
+            aligned: aligned.into(),
+            conflict_files,
         })
     }
 
@@ -521,7 +546,7 @@ mod tests {
         // Épico sem branch: o nome sai do padrão e a branch nasce da base.
         let b = env
             .sessions
-            .prepare_epic_branch(env.project_id, 20, "Login novo")
+            .prepare_epic_branch(env.project_id, 20, "Login novo", false)
             .unwrap();
         assert_eq!(b.branch, "wip/20-login-novo");
         assert_eq!(b.published, "base");
@@ -533,7 +558,7 @@ mod tests {
         // De novo: o mesmo nome, mesmo com outro título.
         let b = env
             .sessions
-            .prepare_epic_branch(env.project_id, 20, "Outro título")
+            .prepare_epic_branch(env.project_id, 20, "Outro título", false)
             .unwrap();
         assert_eq!(
             (b.branch.as_str(), b.published.as_str()),
@@ -554,7 +579,7 @@ mod tests {
             .unwrap();
         let b = env
             .sessions
-            .prepare_epic_branch(env.project_id, 30, "Título novo")
+            .prepare_epic_branch(env.project_id, 30, "Título novo", false)
             .unwrap();
         assert_eq!(
             (b.branch.as_str(), b.published.as_str()),
@@ -570,8 +595,50 @@ mod tests {
         assert_eq!(remote_sha(&env, "wip/30-antigo"), local);
 
         assert!(matches!(
-            env.sessions.prepare_epic_branch(env.project_id, 0, "x"),
+            env.sessions
+                .prepare_epic_branch(env.project_id, 0, "x", false),
             Err(SessionsError::Invalid(_))
         ));
+    }
+
+    /// #396: a `wip` registrada no work item mas apagada no `origin` depois
+    /// do merge do épico nasce de novo da base, com o mesmo nome; a que está
+    /// atrás da base recebe a base antes da execução.
+    #[test]
+    fn prepare_recria_a_wip_apagada_e_atualiza_a_atrasada() {
+        let env = env();
+        let l = || env.sessions.ledger();
+        let wi = l()
+            .ensure_work_item(env.project_id, 10, ct_core::WorkItemKind::Epic)
+            .unwrap();
+        l().set_work_item_branch(wi.id, "wip/10-x", "/tmp/acme-wt-10")
+            .unwrap();
+        // Execução 1 integrada: a wip some do origin; a cópia do clone fica.
+        git_in(&env.repo, &["push", "-q", "origin", "--delete", "wip/10-x"]);
+        let b = env
+            .sessions
+            .prepare_epic_branch(env.project_id, 10, "X", true)
+            .unwrap();
+        assert_eq!(
+            (b.branch.as_str(), b.published.as_str(), b.aligned.as_str()),
+            ("wip/10-x", "recreated", "up_to_date")
+        );
+        assert_eq!(remote_sha(&env, "wip/10-x"), remote_sha(&env, "develop"));
+
+        // A base anda: a próxima preparação traz a base para a wip.
+        fs::write(env.repo.join("base.txt"), "base\n").unwrap();
+        git_in(&env.repo, &["add", "base.txt"]);
+        git_in(&env.repo, &["commit", "-q", "-m", "base"]);
+        git_in(&env.repo, &["push", "-q", "origin", "develop"]);
+        let b = env
+            .sessions
+            .prepare_epic_branch(env.project_id, 10, "X", true)
+            .unwrap();
+        assert_eq!(
+            (b.published.as_str(), b.aligned.as_str()),
+            ("existing", "updated")
+        );
+        assert!(b.conflict_files.is_empty());
+        assert_eq!(remote_sha(&env, "wip/10-x"), remote_sha(&env, "develop"));
     }
 }

@@ -45,6 +45,12 @@ pub struct IssueRow {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(as = "Option<Vec<String>>", optional))]
     pub assignees: Vec<String>,
+    /// Hash do corpo da issue (`ct_core::body_hash`), para a execução de
+    /// épico saber se o texto mudou sem guardá-lo no espelho (#397). `None`
+    /// = espelho anterior à coluna; ausente no protocolo = `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub body_hash: Option<String>,
 }
 
 /// Um metadado do tracker: `field` é o ID no tracker (`status`,
@@ -176,7 +182,7 @@ const SYNC_COLS: &str =
 
 const ISSUE_COLS: &str =
     "gh_number, title, state, labels, parent_number, has_sub_issues, url, updated_at, sprints, meta,
-     assignees";
+     assignees, body_hash";
 pub(crate) const PR_COLS: &str =
     "number, work_item_id, head, base, state, url, updated_at, head_sha";
 
@@ -193,6 +199,7 @@ fn row_to_issue(r: &Row) -> rusqlite::Result<IssueRow> {
         sprints: json_col(r, 8)?,
         meta: json_col(r, 9)?,
         assignees: json_col(r, 10)?,
+        body_hash: r.get(11)?,
     })
 }
 
@@ -359,14 +366,14 @@ impl GhMirror<'_> {
         self.0.execute(
             "INSERT INTO issue_cache (project_id, gh_number, title, state, labels, parent_number,
                                       has_sub_issues, url, updated_at, synced_at, sprints, meta,
-                                      assignees)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                                      assignees, body_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT (project_id, gh_number) DO UPDATE SET
                 title = excluded.title, state = excluded.state, labels = excluded.labels,
                 parent_number = excluded.parent_number, has_sub_issues = excluded.has_sub_issues,
                 url = excluded.url, updated_at = excluded.updated_at, synced_at = excluded.synced_at,
                 sprints = excluded.sprints, meta = excluded.meta,
-                assignees = excluded.assignees",
+                assignees = excluded.assignees, body_hash = excluded.body_hash",
             params![
                 project_id,
                 i.gh_number,
@@ -380,7 +387,8 @@ impl GhMirror<'_> {
                 synced_at,
                 sprints,
                 meta,
-                assignees
+                assignees,
+                i.body_hash
             ],
         )?;
         Ok(prev)
@@ -667,8 +675,8 @@ impl Ledger {
     /// busca não receba `304` e perca a mudança.
     ///
     /// No ambiente de sync de um projeto Jira (`sync_role`), cada issue que
-    /// mudou entra no outbox como `issue_mirror`, e cada MR que mudou como
-    /// `pr_mirror`, na mesma transação.
+    /// mudou entra no outbox como `issue_mirror`, e cada MR que mudou (ou
+    /// cujos checks mudaram, #134) como `pr_mirror`, na mesma transação.
     pub fn apply_github(&self, s: &GithubSnapshot) -> Result<GithubApplied> {
         self.apply_snapshot(s, true)
     }
@@ -694,6 +702,8 @@ impl Ledger {
         // PRs da branch de integração do modo autônomo (#181), tratados
         // depois dos PRs das issues.
         let mut integration = Vec::new();
+        // MRs que vão ao outbox do espelho (projeto Jira no ambiente de sync).
+        let mut to_mirror: Vec<i64> = Vec::new();
         for pr in &s.prs {
             // PR para a branch de um épico: é da sub-issue, nunca do épico
             // (nem em revisão nem concluído pelos gatilhos comuns).
@@ -721,7 +731,8 @@ impl Ledger {
             let prev = self.gh().upsert_pr(s.project_id, pr, s.synced_at)?;
             out.prs += 1;
             if mirror && before.as_ref() != Some(pr) {
-                self.enqueue_pr_row(&owner, &repo, pr)?;
+                // Vai ao outbox no fim, depois dos checks (#134).
+                to_mirror.push(pr.number);
                 out.mirrored_prs += 1;
             }
             let trigger = match route {
@@ -834,8 +845,15 @@ impl Ledger {
         }
 
         if let Some(c) = &s.pr_checks {
-            self.gh().apply_checks(s.project_id, c, s.synced_at)?;
+            let removed = self.gh().apply_checks(s.project_id, c, s.synced_at)?;
+            // Checks que mudaram ou saíram sem o MR mudar também sobem
+            // (#134).
+            if mirror {
+                to_mirror.extend(c.updates.iter().map(|u| u.pr_number));
+                to_mirror.extend(removed);
+            }
         }
+        self.enqueue_pr_numbers(s.project_id, &to_mirror)?;
         if finish {
             self.gh().finish_ok(s)?;
         }
@@ -873,6 +891,11 @@ impl Ledger {
     /// PRs da branch do work item, do mais recente para o mais antigo.
     pub fn prs_for_work_item(&self, work_item_id: i64) -> Result<Vec<PrRow>> {
         self.gh().prs_for_work_item(work_item_id)
+    }
+
+    /// O PR `number` do projeto no cache; `None` = fora do espelho.
+    pub fn get_pr(&self, project_id: i64, number: i64) -> Result<Option<PrRow>> {
+        self.gh().get_pr(project_id, number)
     }
 
     /// PRs abertos do projeto no cache (head e base ficam fora da limpeza
@@ -980,6 +1003,27 @@ mod tests {
         }];
         let back: IssueRow = serde_json::from_value(serde_json::to_value(&com).unwrap()).unwrap();
         assert_eq!(back, com);
+    }
+
+    /// #397: o hash do corpo vai e volta do cache; `None` fica `None` e some
+    /// do JSON do protocolo.
+    #[test]
+    fn hash_do_corpo_no_cache() {
+        let (l, p) = ledger_with_project();
+        let mut i = issue(1, "open");
+        i.body_hash = Some("abcdef0123456789".into());
+        let s = snap(p.id, vec![i, issue(2, "open")], vec![]);
+        l.apply_github(&s).unwrap();
+        assert_eq!(
+            l.get_issue(p.id, 1).unwrap().unwrap().body_hash.as_deref(),
+            Some("abcdef0123456789")
+        );
+        let sem = l.get_issue(p.id, 2).unwrap().unwrap();
+        assert_eq!(sem.body_hash, None);
+        assert!(serde_json::to_value(&sem)
+            .unwrap()
+            .get("body_hash")
+            .is_none());
     }
 
     /// #149: os responsáveis vão e voltam do cache; o `me` da rodada vai ao

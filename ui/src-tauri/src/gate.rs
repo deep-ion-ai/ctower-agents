@@ -110,6 +110,7 @@ pub const HUB_METHODS: &[&str] = &[
     "hub.recovery.status",
     "hub.recovery.verify",
     "hub.release.status",
+    "hub.resources.get",
     "hub.rules.get",
     "hub.rules.history",
     "hub.rules.import",
@@ -132,8 +133,10 @@ pub const HUB_METHODS: &[&str] = &[
     "hub.web.sessions.list",
     "hub.web.sessions.revoke",
     "hub.workitem.body",
+    "hub.workitem.check_log",
     "hub.workitem.history",
     "hub.workitem.move",
+    "hub.workitem.pr_feedback",
     "hub.workitem.set_model",
     "hub.workitem.set_priority",
     "hub.workitem.set_status",
@@ -321,7 +324,6 @@ mod tests {
         "hub.autopilot.events",
         "hub.backup.remote.list",
         "hub.quarantine.list",
-        "hub.workitem.pr_feedback",
     ];
 
     /// Os métodos do escopo `ui` do registro gerado (`HUB_METHOD_SCOPES.ui`).
