@@ -24,8 +24,10 @@ online: boolean,
  */
 autonomous: boolean, 
 /**
- * Versão do contrato (`protocol`) que o ambiente informou no handshake
- * (#227); `None` = nunca informou.
+ * Protocolo de sync (`SYNC_PROTOCOL_VERSION`) que o ambiente informou no
+ * handshake (#227); `None` = nunca informou. Não é o protocolo RPC do
+ * ambiente (o `PROTOCOL_VERSION` do `ct-server`, do `env.info`), de outra
+ * numeração: para versão do RPC, pergunte ao ambiente (#416).
  */
 protocol: string | null, 
 /**

@@ -456,12 +456,16 @@ pub(crate) async fn env_protocol(port: &dyn EnvPort, env_id: &str) -> Option<(u3
         .call(env_id.to_string(), "env.info", json!({}))
         .await
         .ok()?;
-    Some(
-        v.get("protocol")
-            .and_then(Value::as_str)
-            .and_then(plan::parse_protocol)
-            .unwrap_or((0, 0)),
-    )
+    Some(info_protocol(&v))
+}
+
+/// O protocolo na resposta do `env.info`; sem o campo (ou ilegível) conta
+/// como `0.0`: anterior a tudo.
+pub(crate) fn info_protocol(info: &Value) -> (u32, u32) {
+    info.get("protocol")
+        .and_then(Value::as_str)
+        .and_then(plan::parse_protocol)
+        .unwrap_or((0, 0))
 }
 
 /// Executa um ciclo; devolve quantos eventos gravou. `hub_id` = a

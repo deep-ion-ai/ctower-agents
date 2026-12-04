@@ -159,19 +159,17 @@ test("pronta que espera: áreas em comum com uma viva, ou o paralelismo cheio", 
   expect(readyWait(p, [n(1, "mesclada"), n(2, "pronta")], 2, 2)).toBeNull();
 });
 
-test("ambientes do disparo: atribuído, online e com o protocolo do plano", () => {
+test("ambientes do disparo: atribuído e online, sem filtrar pelo protocolo de sync", () => {
+  // O handshake grava o protocolo de sync (1.0), nunca o do RPC do plano.
   const env = (env_id: string, online: boolean, protocol: string | null) =>
     ({ env_id, name: env_id, online, protocol }) as HubEnv;
   const envs = [
-    env("ok", true, "2.40"),
-    env("offline", false, "2.40"),
-    env("velho", true, "2.3"),
+    env("ok", true, "1.0"),
+    env("offline", false, "1.0"),
     env("mudo", true, null),
-    env("sem-projeto", true, "2.25"),
-    env("limite", true, "2.25"),
-    env("major-novo", true, "3.0"),
+    env("sem-projeto", true, "1.0"),
   ];
-  const assigned = ["ok", "offline", "velho", "mudo", "limite", "major-novo"].map((env_id) => ({ env_id }));
-  expect(runnableEnvs(envs, assigned).map((e) => e.env_id)).toEqual(["ok", "limite", "major-novo"]);
+  const assigned = ["ok", "offline", "mudo"].map((env_id) => ({ env_id }));
+  expect(runnableEnvs(envs, assigned).map((e) => e.env_id)).toEqual(["ok", "mudo"]);
   expect(runnableEnvs(envs, [])).toEqual([]);
 });
