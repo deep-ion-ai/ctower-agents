@@ -99,16 +99,19 @@ async fn check_protocol(port: &dyn EnvPort, env_id: &str, name: &str) -> Result<
         Err((code, _)) if code == CHANNEL_ENV_OFFLINE => {
             return Err(invalid(format!(
                 "o ambiente {name} está offline: espere o canal reabrir ou escolha outro"
-            )))
+            )));
         }
-        Err((code, _)) if code == CHANNEL_TIMEOUT => return Err(invalid(format!(
-            "o ambiente {name} não respondeu ao env.info a tempo: tente de novo ou escolha outro"
-        ))),
+        Err((code, _)) if code == CHANNEL_TIMEOUT => {
+            return Err(invalid(format!(
+                "o ambiente {name} não respondeu ao env.info a tempo: tente de novo ou \
+                 escolha outro"
+            )));
+        }
         Err((_, msg)) => {
             return Err(invalid(format!(
-                "o ambiente {name} não informou a versão pelo env.info ({msg}): atualize-o para \
-                 a sessão de plano"
-            )))
+                "o ambiente {name} não informou a versão pelo env.info ({msg}): atualize-o \
+                 para a sessão de plano"
+            )));
         }
     };
     let protocol = info_protocol(&info);
