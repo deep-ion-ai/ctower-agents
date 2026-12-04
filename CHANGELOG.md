@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.13.1](https://github.com/deep-ion-ai/ctower-agents/compare/v1.13.0...v1.13.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **app:** libera hub.assignments.list na ponte e testa os hubCall da UI ([8261896](https://github.com/deep-ion-ai/ctower-agents/commit/8261896b2b6f4300f502a0a782c9849bf0bc95ea))
+* **app:** libera hub.assignments.list na ponte e testa os hubCall da UI ([6741834](https://github.com/deep-ion-ai/ctower-agents/commit/6741834abc8fc417de2f5156004235f352af18ee)), closes [#415](https://github.com/deep-ion-ai/ctower-agents/issues/415)
+* **hub:** disparo de execução de épico lê o protocolo pelo env.info ([#416](https://github.com/deep-ion-ai/ctower-agents/issues/416)) ([95c31d2](https://github.com/deep-ion-ai/ctower-agents/commit/95c31d2e71691dc2cfb6f700133fbad2eec648eb))
+* **hub:** disparo de execução de épico lê o protocolo pelo env.info ([#416](https://github.com/deep-ion-ai/ctower-agents/issues/416)) ([cc451c0](https://github.com/deep-ion-ai/ctower-agents/commit/cc451c02b5ff77bd273050b8c9d377186db41dd5))
+
 ## [1.13.0](https://github.com/deep-ion-ai/ctower-agents/compare/v1.12.0...v1.13.0) (2026-12-03)
 
 
