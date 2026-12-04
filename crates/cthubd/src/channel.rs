@@ -274,13 +274,49 @@ impl EnvChannels {
     }
 
     /// Marca o ambiente como online nos testes de outros módulos, sem
-    /// socket: o canal fica aberto até o `EnvChannels` cair.
+    /// socket: ele responde ao `env.info` com `protocol` (`None` = responde
+    /// sem o campo, como um ambiente anterior ao protocolo) e erra nos outros
+    /// métodos. Precisa de runtime Tokio (`#[tokio::test]`).
     #[cfg(test)]
-    pub(crate) fn open_for_test(&self, env_id: &str) {
-        let (out, rx) = mpsc::unbounded_channel::<Message>();
-        // O receptor fica vivo com o canal: sem ele, o envio falharia.
-        std::mem::forget(rx);
-        let _ = self.register(env_id, out);
+    pub(crate) fn open_for_test_with_protocol(
+        self: &Arc<Self>,
+        env_id: &str,
+        protocol: Option<&str>,
+    ) {
+        let info = match protocol {
+            Some(p) => json!({ "protocol": p }),
+            None => json!({}),
+        };
+        self.open_for_test_with_info(env_id, Some(info));
+    }
+
+    /// Canal de teste que responde ao `env.info` com `info` (`None` = erro,
+    /// como um ambiente que não sabe responder) e erra nos outros métodos.
+    /// Precisa de runtime Tokio (`#[tokio::test]`).
+    #[cfg(test)]
+    pub(crate) fn open_for_test_with_info(self: &Arc<Self>, env_id: &str, info: Option<Value>) {
+        let (out, mut rx) = mpsc::unbounded_channel::<Message>();
+        let link = self.register(env_id, out);
+        // `Weak`: a task não segura os canais vivos (o laço acaba com eles).
+        let (this, env) = (Arc::downgrade(self), env_id.to_string());
+        tokio::spawn(async move {
+            while let Some(Message::Text(t)) = rx.recv().await {
+                let Ok(req) = serde_json::from_str::<Value>(t.as_str()) else {
+                    continue;
+                };
+                let reply = match (&req["method"], &info) {
+                    (m, Some(result)) if m == "env.info" => {
+                        json!({ "id": req["id"], "result": result })
+                    }
+                    _ => json!({
+                        "id": req["id"],
+                        "error": { "code": -32601, "message": "método de teste" }
+                    }),
+                };
+                let Some(this) = this.upgrade() else { break };
+                this.incoming(&env, &link.pending, &reply.to_string());
+            }
+        });
     }
 
     /// Conexão nova do ambiente; a anterior, se houver, fecha.
