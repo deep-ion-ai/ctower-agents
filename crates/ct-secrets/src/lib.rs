@@ -37,7 +37,7 @@ pub use keys::{
 };
 pub use store::{
     is_hub_only, is_reserved_name, resolve_entries, validate_name, Entry, Kind, Removal, Scope,
-    SecretsStore, FORMAT_VERSION, HUB_ONLY_PREFIX, RESERVED_NAMES, RESERVED_PREFIXES,
+    SecretsStore, Undo, FORMAT_VERSION, HUB_ONLY_PREFIX, RESERVED_NAMES, RESERVED_PREFIXES,
 };
 pub use value::SecretValue;
 pub use zeroize::Zeroizing;
@@ -77,6 +77,9 @@ pub enum SecretsError {
     /// do serde pode citar o trecho (e o valor) que não bateu.
     #[error("conteúdo do store inválido (linha {line}, coluna {column})")]
     Format { line: usize, column: usize },
+    /// O escopo de destino já tem entradas com estes nomes (#423).
+    #[error("o projeto de destino já tem secrets ou variáveis com o mesmo nome: {0}")]
+    ScopeTaken(String),
     #[error("versão de formato do store desconhecida: {0} (esperada {FORMAT_VERSION})")]
     UnknownFormat(u32),
 }

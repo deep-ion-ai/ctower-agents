@@ -30,6 +30,7 @@ pub mod migrate;
 pub mod push;
 pub mod release;
 pub mod remote;
+pub mod rename;
 pub mod resources;
 pub mod secrets;
 mod sync;
@@ -142,7 +143,12 @@ use tokio::sync::broadcast;
 /// 1.34 (#396): `integration_pr_floor` em `EpicRun` (o PR de integração de
 /// uma execução anterior não conclui a nova) e a origem `wip_conflito` dos
 /// pedidos (respostas `conferir_de_novo` e `seguir`).
-pub const PROTOCOL_VERSION: &str = "1.34";
+/// 1.35 (#422): `hub.projects.sync` (sync de um projeto GitHub com o espelho
+/// do hub, sob demanda, só no app desktop).
+/// 1.36 (#423): `hub.projects.rename` (troca o repositório de um projeto
+/// GitHub, com o histórico) e `moved` no `hub.status` (projetos cujo
+/// repositório mudou de nome ou de dono no GitHub), com o aviso `repo_moved`.
+pub const PROTOCOL_VERSION: &str = "1.36";
 
 /// Push `hub.control_room.changed` (#354): os PRs/MRs abertos, os checks
 /// ou uma execução de épico mudaram; a UI relê `hub.control_room.projects`.

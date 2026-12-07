@@ -189,6 +189,9 @@ pub struct Removal {
     pub rev: i64,
 }
 
+/// Conteúdo do store antes de uma mudança ([`SecretsStore::move_scope`]).
+pub struct Undo(Document);
+
 /// Store aberto: o conteúdo decifrado em memória e as chaves para gravar.
 pub struct SecretsStore {
     path: PathBuf,
@@ -380,6 +383,55 @@ impl SecretsStore {
         Ok(true)
     }
 
+    /// Leva as entradas do escopo `from` para `to` com o `rev` dado e grava:
+    /// o repositório do projeto foi trocado (#423). Recusa se `to` já tem
+    /// uma entrada com o mesmo nome. Devolve o conteúdo anterior, para
+    /// [`SecretsStore::undo`]; `None` (sem gravar) se não há o que levar.
+    pub fn move_scope(&mut self, from: &Scope, to: &Scope, rev: i64) -> Result<Option<Undo>> {
+        let names: Vec<&str> = self.scope_names(from);
+        let taken: Vec<&str> = self
+            .scope_names(to)
+            .into_iter()
+            .filter(|n| names.contains(n))
+            .collect();
+        if from == to || (names.is_empty() && !self.doc.removed.iter().any(|r| &r.scope == from)) {
+            return Ok(None);
+        }
+        if !taken.is_empty() {
+            return Err(SecretsError::ScopeTaken(taken.join(", ")));
+        }
+        let mut doc = self.doc.clone();
+        for e in doc.entries.iter_mut().filter(|e| &e.scope == from) {
+            e.scope = to.clone();
+            e.rev = rev;
+        }
+        doc.entries
+            .sort_by(|a, b| (&a.scope, &a.name).cmp(&(&b.scope, &b.name)));
+        doc.removed.retain(|r| &r.scope != from && &r.scope != to);
+        doc.removed.push(Removal {
+            scope: to.clone(),
+            rev,
+        });
+        doc.store_rev = doc.store_rev.max(rev);
+        let before = self.doc.clone();
+        self.commit(doc)?;
+        Ok(Some(Undo(before)))
+    }
+
+    /// Volta ao conteúdo de antes de [`SecretsStore::move_scope`].
+    pub fn undo(&mut self, before: Undo) -> Result<()> {
+        self.commit(before.0)
+    }
+
+    fn scope_names(&self, scope: &Scope) -> Vec<&str> {
+        self.doc
+            .entries
+            .iter()
+            .filter(|e| &e.scope == scope)
+            .map(|e| e.name.as_str())
+            .collect()
+    }
+
     /// Cifra `doc`, troca o arquivo e, só então, adota `doc` em memória.
     fn commit(&mut self, doc: Document) -> Result<()> {
         let plain = Zeroizing::new(serde_json::to_vec(&doc).expect("Document serializa"));
@@ -462,6 +514,31 @@ mod tests {
         ] {
             assert!(!is_reserved_name(n), "{n}");
         }
+    }
+
+    /// #423: os secrets do projeto seguem o repositório trocado; nome
+    /// repetido no destino recusa, e desfazer volta ao que era.
+    #[test]
+    fn move_scope_leva_recusa_e_desfaz() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("secrets.age");
+        let id = Identity::generate();
+        let mut s = SecretsStore::open(&p, id.clone(), &[]).unwrap();
+        let novo = Scope::project("acme", "acme-web").unwrap();
+        assert!(s.move_scope(&proj(), &novo, 1).unwrap().is_none());
+        s.set(proj(), "API_TOKEN", Kind::Secret, v(VALOR), 1)
+            .unwrap();
+        let undo = s.move_scope(&proj(), &novo, 5).unwrap().unwrap();
+        let s2 = SecretsStore::open(&p, id, &[]).unwrap();
+        let e = s2.get(&novo, "API_TOKEN").unwrap();
+        assert_eq!((e.value.expose(), e.rev, s2.store_rev()), (VALOR, 5, 5));
+        assert!(s2.get(&proj(), "API_TOKEN").is_none());
+        s.undo(undo).unwrap();
+        assert!(s.get(&proj(), "API_TOKEN").is_some() && s.get(&novo, "API_TOKEN").is_none());
+        s.set(novo.clone(), "API_TOKEN", Kind::Secret, v("x"), 6)
+            .unwrap();
+        let err = s.move_scope(&proj(), &novo, 7).err().unwrap().to_string();
+        assert!(err.contains("API_TOKEN") && !err.contains(VALOR), "{err}");
     }
 
     #[test]

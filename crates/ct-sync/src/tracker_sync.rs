@@ -879,6 +879,8 @@ impl JiraGitlabSync {
             issues: 0,
             prs: 0,
             status_changes: 0,
+            hub_sent: None,
+            hub_error: None,
         };
         let project = {
             let l = self.handle.ledger();
@@ -1047,6 +1049,8 @@ impl JiraGitlabSync {
                     issues: batched + applied.issues,
                     prs: applied.prs,
                     status_changes: applied.status_changes.len(),
+                    hub_sent: None,
+                    hub_error: None,
                 }
             }
             Err(msg) => {

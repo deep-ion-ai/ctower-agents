@@ -98,6 +98,9 @@ function Warnings() {
   const { hub, web } = useTower();
   const nav = useNav();
   const warnings = hub.health?.warnings ?? [];
+  // Um aviso `repo_moved` por item de `moved`, na mesma ordem (#423).
+  const movedOf = (i: number) =>
+    hub.health?.moved?.[warnings.slice(0, i).filter((w) => w.kind === "repo_moved").length];
   return (
     <Card id="hub-ov-avisos" title={`Avisos · ${warnings.length}`}>
       {warnings.length === 0 ? (
@@ -106,10 +109,22 @@ function Warnings() {
         <ul className="hub-card-list">
           {warnings.map((w, i) => {
             const a = warningAction(w.kind, web);
+            const moved = w.kind === "repo_moved" && !web ? movedOf(i) : undefined;
             return (
               <li key={`${w.kind}:${i}`} data-kind={w.kind}>
                 <span className="sp-dot" data-tone="attention" aria-hidden="true" />
                 <span className="hub-card-text">{w.message}</span>
+                {moved && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() =>
+                      nav.go(projectAt({ name: "project", owner: moved.owner, repo: moved.repo }, "settings", "general"))
+                    }
+                  >
+                    Trocar repositório
+                  </button>
+                )}
                 {a && (
                   <button type="button" className="btn btn-sm" onClick={() => nav.openTab(a.tab)}>
                     {a.label}

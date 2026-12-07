@@ -257,6 +257,12 @@ pub fn origin_url(path: &Path) -> Result<Option<String>, GitError> {
     Ok(run(path, ["remote", "get-url", "origin"]).ok())
 }
 
+/// Troca a URL do `origin` do clone; vale também para os worktrees dele.
+pub fn set_origin_url(path: &Path, url: &str) -> Result<(), GitError> {
+    run(path, ["remote", "set-url", "origin", url])?;
+    Ok(())
+}
+
 /// Clona `owner/repo` em `dest` com o `gh` (`gh repo clone`). Com `token`, o
 /// `gh` usa `GH_TOKEN` em vez do próprio login.
 pub fn gh_clone(

@@ -312,6 +312,55 @@ impl SyncChange {
         }
     }
 
+    /// `owner` e `repo` da linha; `None` na revisão de decisão, que não os
+    /// leva.
+    fn repo_mut(&mut self) -> Option<(&mut String, &mut String)> {
+        Some(match self {
+            SyncChange::Project(c) => (&mut c.owner, &mut c.repo),
+            SyncChange::ProjectRemoved { owner, repo, .. } => (owner, repo),
+            SyncChange::WorkItem(c) => (&mut c.owner, &mut c.repo),
+            SyncChange::Session(c) => (&mut c.owner, &mut c.repo),
+            SyncChange::Decision(c) => (&mut c.owner, &mut c.repo),
+            SyncChange::DecisionReview { .. } => return None,
+            SyncChange::Event(c) => (&mut c.owner, &mut c.repo),
+            SyncChange::IssueMirror(c) => (&mut c.owner, &mut c.repo),
+            SyncChange::PrMirror(c) => (&mut c.owner, &mut c.repo),
+            SyncChange::TrackerStatus(c) => (&mut c.owner, &mut c.repo),
+            SyncChange::RulesProposal(c) => (&mut c.owner, &mut c.repo),
+        })
+    }
+
+    /// Chave (`owner/repo`, minúsculas) do projeto da linha, como ela veio.
+    pub fn repo_key(&self) -> Option<String> {
+        Some(match self {
+            SyncChange::Project(c) => project_key(&c.owner, &c.repo),
+            SyncChange::ProjectRemoved { owner, repo, .. } => project_key(owner, repo),
+            SyncChange::WorkItem(c) => project_key(&c.owner, &c.repo),
+            SyncChange::Session(c) => project_key(&c.owner, &c.repo),
+            SyncChange::Decision(c) => project_key(&c.owner, &c.repo),
+            SyncChange::DecisionReview { .. } => return None,
+            SyncChange::Event(c) => project_key(&c.owner, &c.repo),
+            SyncChange::IssueMirror(c) => project_key(&c.owner, &c.repo),
+            SyncChange::PrMirror(c) => project_key(&c.owner, &c.repo),
+            SyncChange::TrackerStatus(c) => project_key(&c.owner, &c.repo),
+            SyncChange::RulesProposal(c) => project_key(&c.owner, &c.repo),
+        })
+    }
+
+    /// Passa a linha do projeto `from` (`owner/repo`, minúsculas) para
+    /// `owner/repo` (#423). `false` = a linha é de outro projeto. O `uid` dos
+    /// eventos não muda: é a identidade deles no hub.
+    pub fn move_repo(&mut self, from: &str, owner: &str, repo: &str) -> bool {
+        match self.repo_mut() {
+            Some((o, r)) if project_key(o, r) == from => {
+                *o = owner.to_string();
+                *r = repo.to_string();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Linha do espelho do rastreador, que o hub só aceita do ambiente de
     /// sync do projeto.
     pub fn is_mirror(&self) -> bool {
@@ -653,6 +702,13 @@ impl Ledger {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// `seq` da mudança pendente mais nova; `None` = outbox vazio.
+    pub fn outbox_last_seq(&self) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row("SELECT max(seq) FROM sync_outbox", [], |r| r.get(0))?)
     }
 
     /// Apaga do outbox o que o hub confirmou (`seq <= upto`). Retorna quantas saíram.

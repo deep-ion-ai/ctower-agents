@@ -219,6 +219,26 @@ fn dim_param(p: &Value, k: &str) -> Result<u16, (i64, String)> {
     })
 }
 
+/// Envia ao hub o que o sync dos projetos Jira acabou de gravar e anota em
+/// cada resultado se ele recebeu (#422). Sem hub, nada muda. Síncrono.
+pub(crate) fn send_to_hub(
+    sender: Option<&crate::hub_sync::HubSender>,
+    mut results: Vec<ct_sync::ProjectSync>,
+) -> Vec<ct_sync::ProjectSync> {
+    let Some(s) = sender.filter(|_| !results.is_empty()) else {
+        return results;
+    };
+    let error = s.push_written().err();
+    if let Some(e) = &error {
+        tracing::warn!("sync.now: o hub ainda não recebeu: {e}");
+    }
+    for r in &mut results {
+        r.hub_sent = Some(error.is_none());
+        r.hub_error = error.clone();
+    }
+    results
+}
+
 /// Tamanho inicial do PTY: `cols` e `rows` juntos, ou nenhum dos dois.
 fn size_param(p: &Value) -> Result<Option<PtySize>, (i64, String)> {
     match (p.get("cols"), p.get("rows")) {
@@ -906,8 +926,11 @@ impl Conn {
             }
             // Projeto Jira vai ao sync do jira-cli; os demais, ao do GitHub.
             // No Jira, o `sync_now` roda o comando de credencial de novo,
-            // para a prontidão mostrar o estado dele agora (#268).
+            // para a prontidão mostrar o estado dele agora (#268), e o outbox
+            // vai ao hub antes da resposta (#422): é dele que sai a árvore do
+            // hub. No GitHub, o hub busca por conta própria.
             "sync.now" => {
+                let sender = self.st.hub_sender.clone();
                 let gh = self.st.github.clone();
                 let tracker = self.st.tracker.clone();
                 if gh.is_none() && tracker.is_none() {
@@ -916,7 +939,9 @@ impl Conn {
                 let project = p.get("project_id").and_then(Value::as_i64);
                 let v = tokio::task::spawn_blocking(move || match project {
                     Some(id) => match (tracker.filter(|t| t.handles(id)), gh) {
-                        (Some(t), _) => t.sync_now(Some(id)),
+                        (Some(t), _) => t
+                            .sync_now(Some(id))
+                            .map(|r| send_to_hub(sender.as_deref(), r)),
                         (None, Some(g)) => g.sync_project(id).map(|r| vec![r]),
                         (None, None) => Err(ct_sessions::SessionsError::Invalid(
                             "sincronização com o GitHub desativada".into(),
@@ -928,7 +953,7 @@ impl Conn {
                             None => Vec::new(),
                         };
                         if let Some(t) = &tracker {
-                            all.extend(t.sync_now(None)?);
+                            all.extend(send_to_hub(sender.as_deref(), t.sync_now(None)?));
                         }
                         Ok(all)
                     }
@@ -1029,7 +1054,7 @@ impl Conn {
                     }
                     let r = tracker.add_issue(project_id, &key)?;
                     if let (false, Some(s)) = (r.already, sender) {
-                        if let Err(e) = s.push_pending() {
+                        if let Err(e) = s.push_written() {
                             tracing::warn!("tracker.add_issue: envio ao hub adiado: {e}");
                         }
                     }
@@ -3266,6 +3291,7 @@ mod tests {
                         autonomy_runner: false,
                         approval: Default::default(),
                         release: Default::default(),
+                        previous: Vec::new(),
                         owner: "deep-ion-ai".into(),
                         repo: "demo".into(),
                         name: "demo".into(),
@@ -3314,6 +3340,16 @@ mod tests {
             srv.env.sessions.sync_handle(),
             ct_sync::TrackerSyncConfig::new(fake.bin().to_str().unwrap()),
         )));
+        // Hub fora do ar: o resultado diz que ele ainda não recebeu (#422).
+        let dead = DeadHub::new();
+        srv.state.hub_sender = Some(Arc::new(crate::hub_sync::HubSender::new(
+            srv.env.sessions.clone(),
+            crate::hub_sync::HubTarget {
+                url: dead.url.clone(),
+                token: "t".into(),
+            },
+            Duration::from_secs(5),
+        )));
         let url = spawn_server(&srv).await;
         let mut ui = Ui::new(&url).await;
 
@@ -3332,6 +3368,9 @@ mod tests {
             .call("sync.now", json!({ "project_id": srv.env.project_id }))
             .await;
         assert_eq!(v["result"][0]["ok"], true, "{v}");
+        assert_eq!(v["result"][0]["hub_sent"], false, "{v}");
+        let e = v["result"][0]["hub_error"].as_str().unwrap();
+        assert!(e.contains("hub inacessível"), "{v}");
 
         let v = ui.call("env.info", json!({})).await;
         let t = &v["result"]["trackers"][0];

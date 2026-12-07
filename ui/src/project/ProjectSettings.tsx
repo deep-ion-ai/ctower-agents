@@ -15,6 +15,7 @@ import {
   DangerZone,
   DocsCard,
   ProjectSecretsCard,
+  RenameCard,
   RepositoryCard,
   SessionTemplatesCard,
   SyncEnvCard,
@@ -119,6 +120,13 @@ export function ProjectSettings({
         <>
           {body}
           <WipCard project={p} settings={settings} readOnly={web} />
+          <RenameCard
+            project={p}
+            settings={settings}
+            readOnly={web}
+            // O endereço desta tela leva o nome antigo: volta ao índice, com a mensagem.
+            onRenamed={(notice) => nav.go({ name: "project", notice })}
+          />
         </>
       );
       break;

@@ -129,7 +129,9 @@ pub(crate) use ct_http::{bearer_ok, unauthorized};
 /// 2.34 (#399): o hook `PostToolUse` (matcher `Bash`) da sessão: o
 /// `gh pr merge` bem-sucedido grava o evento `pr_merge_seen` e o daemon
 /// envia o outbox ao hub na hora, que relê os PRs do projeto.
-pub const PROTOCOL_VERSION: &str = "2.34";
+/// 2.35 (#422): o `sync.now` de projeto Jira envia o outbox ao hub antes de
+/// responder, com `hub_sent` e `hub_error` no `ProjectSync`.
+pub const PROTOCOL_VERSION: &str = "2.35";
 
 #[derive(Clone)]
 pub struct AppState {

@@ -1053,6 +1053,7 @@ mod tests {
                     autonomy_runner: false,
                     approval: Default::default(),
                     release: Default::default(),
+                    previous: Vec::new(),
                     owner: p.gh_owner.clone(),
                     repo: p.gh_repo.clone(),
                     name: p.name.clone(),

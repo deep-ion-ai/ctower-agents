@@ -310,7 +310,7 @@ export function healthSignal(p: Partial<HealthSignal> = {}): HealthSignal {
 }
 
 export function hubStatus(p: Partial<HubStatus> = {}): HubStatus {
-  return { warnings: [], backup: HUB_BACKUP, quarantine: [], ...p };
+  return { warnings: [], backup: HUB_BACKUP, quarantine: [], moved: [], ...p };
 }
 
 /** `hub.recovery.status` com a chave configurada e verificada agora. */

@@ -10,7 +10,8 @@
 
 use crate::projects::{row_to_project, COLS, COLS_LEN};
 use crate::sync::project_key;
-use crate::{ConfigRules, Ledger, LocationState, Project, Result};
+use crate::{ConfigRules, Ledger, LocationState, Project, Result, SyncChange};
+use ct_core::docs::project_docs_dir_name;
 use ct_core::provider::Connection;
 use ct_core::{
     now_ms, ApprovalConfig, AutonomyConfig, DocsConfig, ForgeConfig, SessionTemplates,
@@ -77,6 +78,11 @@ pub struct ConfigProject {
     /// desligada; o padrão não vai no JSON.
     #[serde(default, skip_serializing_if = "ct_core::ReleaseConfig::is_default")]
     pub release: ct_core::ReleaseConfig,
+    /// Nomes anteriores do repositório (`owner/repo`, minúsculas), do mais
+    /// recente ao mais antigo (#423): a linha local com um deles é a deste
+    /// projeto. Ausentes = o repositório nunca foi trocado.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous: Vec<String>,
 }
 
 fn attribution_default() -> bool {
@@ -222,6 +228,9 @@ impl Ledger {
     /// - cada projeto de `projects` é casado por `owner/repo` (sem
     ///   diferenciar maiúsculas) com qualquer linha, inclusive a legada ou a
     ///   desatribuída, que mantém o `id` local (e o histórico ligado a ela);
+    /// - sem linha com esse nome, vale a de um nome anterior (`previous`): o
+    ///   repositório foi trocado no hub (#423), e a linha passa ao nome novo
+    ///   com o histórico, o outbox pendente e a pasta do clone;
     /// - `resolve` dá o caminho do clone (`repo_path` vazio = padrão do
     ///   ambiente);
     /// - toda linha que não veio em `projects` ganha `unassigned_at` (inclusive
@@ -249,11 +258,15 @@ impl Ledger {
                 if !assigned.insert(key.clone()) {
                     continue;
                 }
-                let path = resolve(p);
                 let protected =
                     serde_json::to_string(&p.protected_branches).expect("Vec<String> serializa");
-                match self.project_by_key(&key)? {
+                let previous = serde_json::to_string(&p.previous).expect("Vec<String> serializa");
+                match self.local_project(&key, p)? {
                     Some(cur) => {
+                        if cur.gh_owner != p.owner || cur.gh_repo != p.repo {
+                            self.move_project(&cur, p)?;
+                        }
+                        let path = resolve(&self.in_clone_dir(cur.id, p.clone())?);
                         let name = self.free_name(&p.name, &key, Some(cur.id))?;
                         let same = cur.name == name
                             && cur.gh_owner == p.owner
@@ -274,14 +287,16 @@ impl Ledger {
                             && cur.approval == p.approval
                             && cur.release == p.release
                             && cur.unassigned_at.is_none()
-                            && self.hub_repo_path(cur.id)?.as_deref() == Some(&p.repo_path);
+                            && self.hub_repo_path(cur.id)?.as_deref() == Some(&p.repo_path)
+                            && self.previous_repos(cur.id)? == p.previous;
                         if same {
                             continue;
                         }
                         self.conn.execute(
                             "UPDATE project SET name = ?2, gh_owner = ?3, gh_repo = ?4,
                                     repo_path = ?5, base_branch = ?6, protected_branches = ?7,
-                                    config_rev = ?8, unassigned_at = NULL, hub_repo_path = ?9
+                                    config_rev = ?8, unassigned_at = NULL, hub_repo_path = ?9,
+                                    previous_repos = ?10
                              WHERE id = ?1",
                             params![
                                 cur.id,
@@ -292,7 +307,8 @@ impl Ledger {
                                 p.base_branch,
                                 protected,
                                 p.rev,
-                                p.repo_path
+                                p.repo_path,
+                                previous
                             ],
                         )?;
                         self.set_provider(cur.id, p)?;
@@ -307,12 +323,13 @@ impl Ledger {
                         out.updated.push(key);
                     }
                     None => {
+                        let path = resolve(p);
                         let name = self.free_name(&p.name, &key, None)?;
                         self.conn.execute(
                             "INSERT INTO project (name, gh_owner, gh_repo, repo_path, base_branch,
                                                   protected_branches, created_at, config_rev,
-                                                  hub_repo_path)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                                  hub_repo_path, previous_repos)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                             params![
                                 name,
                                 p.owner,
@@ -322,7 +339,8 @@ impl Ledger {
                                 protected,
                                 now,
                                 p.rev,
-                                p.repo_path
+                                p.repo_path,
+                                previous
                             ],
                         )?;
                         self.set_provider(self.conn.last_insert_rowid(), p)?;
@@ -506,7 +524,7 @@ impl Ledger {
             rows.collect::<rusqlite::Result<_>>()?
         };
         for (p, hub_path) in rows {
-            let path = resolve(&config_project_of(&p, hub_path));
+            let path = resolve(&self.in_clone_dir(p.id, config_project_of(&p, hub_path))?);
             if path != p.repo_path {
                 self.conn.execute(
                     "UPDATE project SET repo_path = ?2 WHERE id = ?1",
@@ -519,15 +537,105 @@ impl Ledger {
         Ok(())
     }
 
-    /// Linha do projeto por `owner/repo` (a de menor `id`, se houver
-    /// duplicadas legadas).
+    /// Linha local do projeto `p` do hub: a de `key` ou, se ela não existe ou
+    /// está desatribuída, a atribuída com um nome anterior (#423). Sem
+    /// nenhuma atribuída, a de `key` e depois a de um nome anterior.
+    fn local_project(&self, key: &str, p: &ConfigProject) -> Result<Option<Project>> {
+        let mut found = self.project_by_key(key)?;
+        for prev in &p.previous {
+            if found.as_ref().is_some_and(|f| f.unassigned_at.is_none()) {
+                break;
+            }
+            if let Some(old) = self.project_by_key(prev)? {
+                if found.is_none() || old.unassigned_at.is_none() {
+                    found = Some(old);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// O repositório de `cur` foi trocado no hub (#423). Quem chama grava o
+    /// nome novo; aqui vai o que é guardado por `owner/repo`: a pasta do
+    /// clone fica a de antes, o outbox pendente passa ao nome novo, os
+    /// arquivos compartilhados seguem a pasta de docs e os ETags saem.
+    fn move_project(&self, cur: &Project, p: &ConfigProject) -> Result<()> {
+        if cur.config_rev.is_some() && cur.gh_repo != p.repo {
+            self.conn.execute(
+                "UPDATE project SET clone_dir = coalesce(clone_dir, gh_repo) WHERE id = ?1",
+                [cur.id],
+            )?;
+        }
+        let from = project_key(&cur.gh_owner, &cur.gh_repo);
+        let pending: Vec<(i64, String)> = {
+            let mut stmt = self.conn.prepare("SELECT seq, payload FROM sync_outbox")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for (seq, payload) in pending {
+            let Ok(mut change) = serde_json::from_str::<SyncChange>(&payload) else {
+                continue;
+            };
+            if change.move_repo(&from, &p.owner, &p.repo) {
+                self.conn.execute(
+                    "UPDATE sync_outbox SET key = ?2, payload = ?3 WHERE seq = ?1",
+                    params![
+                        seq,
+                        change.key(),
+                        serde_json::to_string(&change).expect("SyncChange serializa")
+                    ],
+                )?;
+            }
+        }
+        self.conn.execute(
+            "UPDATE OR IGNORE shared_file SET path = replace(path, ?2, ?3)
+             WHERE session_id IN (SELECT s.id FROM session s
+                                  JOIN work_item w ON w.id = s.work_item_id
+                                  WHERE w.project_id = ?1)",
+            params![
+                cur.id,
+                format!("/{}/", project_docs_dir_name(&cur.gh_owner, &cur.gh_repo)),
+                format!("/{}/", project_docs_dir_name(&p.owner, &p.repo))
+            ],
+        )?;
+        self.delete_etags(&format!("/repos/{}/{}/", cur.gh_owner, cur.gh_repo))
+    }
+
+    /// `p` com o `repo` da pasta em que o projeto local foi clonado, para o
+    /// caminho padrão (`<repos_root>/<repo>`) não mudar com o nome (#423).
+    fn in_clone_dir(&self, id: i64, p: ConfigProject) -> Result<ConfigProject> {
+        let dir: Option<String> =
+            self.conn
+                .query_row("SELECT clone_dir FROM project WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })?;
+        Ok(match dir {
+            Some(repo) => ConfigProject { repo, ..p },
+            None => p,
+        })
+    }
+
+    /// Nomes anteriores do repositório do projeto (`owner/repo`, minúsculas),
+    /// como vieram do hub (#423).
+    pub fn previous_repos(&self, project_id: i64) -> Result<Vec<String>> {
+        Ok(self.conn.query_row(
+            "SELECT previous_repos FROM project WHERE id = ?1",
+            [project_id],
+            |r| crate::json_col(r, 0),
+        )?)
+    }
+
+    /// Linha do projeto por `owner/repo`. Com mais de uma (duplicadas
+    /// legadas, ou a desatribuída que já tinha o nome novo de um repositório
+    /// trocado, #423), a atribuída e depois a de menor `id`.
     fn project_by_key(&self, key: &str) -> Result<Option<Project>> {
         Ok(self
             .conn
             .query_row(
                 &format!(
                     "SELECT {COLS} FROM project
-                     WHERE lower(gh_owner || '/' || gh_repo) = ?1 ORDER BY id LIMIT 1"
+                     WHERE lower(gh_owner || '/' || gh_repo) = ?1
+                     ORDER BY unassigned_at IS NOT NULL, id LIMIT 1"
                 ),
                 [key],
                 row_to_project,
@@ -642,6 +750,7 @@ fn config_project_of(p: &Project, repo_path: String) -> ConfigProject {
         autonomy_runner: p.autonomy_runner,
         approval: p.approval.clone(),
         release: p.release.clone(),
+        previous: Vec::new(),
     }
 }
 
@@ -715,7 +824,7 @@ fn project_warnings(
 mod tests {
     use super::*;
     use crate::test_support::ledger_with_project;
-    use crate::{LedgerError, ProjectPatch, SyncChange};
+    use crate::{LedgerError, ProjectPatch};
 
     fn cp(repo: &str, rev: i64) -> ConfigProject {
         ConfigProject {
@@ -725,6 +834,7 @@ mod tests {
             autonomy_runner: false,
             approval: Default::default(),
             release: Default::default(),
+            previous: Vec::new(),
             owner: "deep-ion-ai".into(),
             repo: repo.into(),
             name: repo.into(),
@@ -770,6 +880,76 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// #423: a linha local segue o repositório trocado no hub com o `id`, a
+    /// pasta do clone e o outbox pendente.
+    #[test]
+    fn repositorio_trocado_mantem_a_linha_o_clone_e_o_outbox() {
+        let l = Ledger::open_in_memory().unwrap();
+        l.apply_hub_config(&resp(1, vec![cp("demo", 1)]), path)
+            .unwrap();
+        let id = l.list_projects().unwrap()[0].id;
+        l.record_apply(id, 1, LocationState::Ok, None).unwrap();
+        let wi = l
+            .ensure_work_item(id, 7, ct_core::WorkItemKind::Issue)
+            .unwrap();
+        assert!(!l.outbox_pending(100).unwrap().is_empty());
+
+        let mut novo = cp("novo", 2);
+        novo.owner = "acme".into();
+        novo.previous = vec!["deep-ion-ai/demo".into()];
+        let r = l
+            .apply_hub_config(&resp(2, vec![novo.clone()]), path)
+            .unwrap();
+        assert_eq!(r.updated, vec!["acme/novo"]);
+        assert!(r.added.is_empty() && r.unassigned.is_empty(), "{r:?}");
+        let p = l.get_project(id).unwrap();
+        assert_eq!(
+            (p.gh_owner.as_str(), p.gh_repo.as_str(), &*p.repo_path),
+            ("acme", "novo", "/r/demo")
+        );
+        assert_eq!(l.get_work_item(wi.id).unwrap().project_id, id);
+        assert_eq!(l.previous_repos(id).unwrap(), ["deep-ion-ai/demo"]);
+        assert_eq!(l.pending_applies().unwrap().len(), 1, "confere o origin");
+        for mut e in l.outbox_pending(100).unwrap() {
+            assert!(
+                !e.change.move_repo("deep-ion-ai/demo", "x", "y"),
+                "{:?}",
+                e.change
+            );
+        }
+
+        // O mesmo pull de novo e o pull sem mudança não mexem no caminho.
+        let r = l.apply_hub_config(&resp(2, vec![novo]), path).unwrap();
+        assert!(r.is_empty(), "{r:?}");
+        let mut igual = resp(2, vec![]);
+        igual.changed = false;
+        igual.projects = None;
+        assert!(l.apply_hub_config(&igual, path).unwrap().is_empty());
+        assert_eq!(l.get_project(id).unwrap().repo_path, "/r/demo");
+    }
+
+    /// #423: com uma linha desatribuída que já tinha o nome novo, vale a
+    /// atribuída (a do histórico).
+    #[test]
+    fn repositorio_trocado_prefere_a_linha_atribuida() {
+        let l = Ledger::open_in_memory().unwrap();
+        l.apply_hub_config(&resp(1, vec![cp("novo", 1)]), path)
+            .unwrap();
+        l.apply_hub_config(&resp(2, vec![cp("demo", 2)]), path)
+            .unwrap();
+        let id = l.list_projects().unwrap()[0].id;
+        let mut novo = cp("novo", 3);
+        novo.previous = vec!["deep-ion-ai/demo".into()];
+        for rev in [3, 4] {
+            novo.rev = rev;
+            l.apply_hub_config(&resp(rev, vec![novo.clone()]), path)
+                .unwrap();
+            let ps = l.list_projects().unwrap();
+            assert_eq!(ps.len(), 1);
+            assert_eq!((ps[0].id, &*ps[0].repo_path), (id, "/r/demo"));
+        }
     }
 
     #[test]

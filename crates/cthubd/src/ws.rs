@@ -95,6 +95,19 @@ pub struct HubStatus {
     pub backup: BackupStatus,
     /// Linhas de push em quarentena, por projeto e ambiente.
     pub quarantine: Vec<QuarantineGroup>,
+    /// Projetos cujo repositório mudou de nome ou de dono no GitHub (#423).
+    pub moved: Vec<MovedRepo>,
+}
+
+/// Projeto cujo repositório mudou no GitHub, com o nome do cadastro e o de
+/// hoje: a UI oferece `hub.projects.rename`.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct MovedRepo {
+    pub owner: String,
+    pub repo: String,
+    pub new_owner: String,
+    pub new_repo: String,
 }
 
 /// Resposta de `hub.projects.delete`.
@@ -272,6 +285,22 @@ pub(crate) async fn serve(socket: WebSocket, st: HubState, channel: Channel) {
                             "método indisponível na web".into(),
                         )),
                     ),
+                    // Vai ao GitHub e pode demorar (#422): roda à parte, para
+                    // as outras chamadas desta conexão não esperarem.
+                    Ok(req) if req.method == "hub.projects.sync" => {
+                        let (st, out) = (st.clone(), out.clone());
+                        let web = channel.web_session().map(str::to_string);
+                        let span = req.span();
+                        tokio::spawn(
+                            async move {
+                                let r = call(&st, &req.method, req.params, web.as_deref()).await;
+                                let reply = ct_http::rpc::reply(req.id, r);
+                                let _ = out.send(Message::Text(reply.to_string().into()));
+                            }
+                            .instrument(span),
+                        );
+                        continue;
+                    }
                     Ok(req) => {
                         let r = match req.method.as_str() {
                             // Modo seguir do log (#65): por conexão.
@@ -741,6 +770,45 @@ async fn tracker_add_issue(st: &HubState, p: Value) -> RpcResult {
     call_env(st, env, "tracker.add_issue", params).await
 }
 
+/// `hub.projects.sync { owner, repo }` (#422): o sync completo do projeto
+/// GitHub agora, para a árvore do hub já trazer a issue nova; vale também com
+/// o ciclo periódico desligado. Como no ciclo, acorda o motor da execução de
+/// épico quando há PR ou mudança de status. A falha no GitHub volta em
+/// `ok: false` com o `error`.
+async fn project_sync(st: &HubState, p: Value) -> RpcResult {
+    let (owner, repo) = (
+        str_param(&p, "owner")?.to_string(),
+        str_param(&p, "repo")?.to_string(),
+    );
+    let gh = st.github.clone().ok_or_else(|| {
+        (
+            -32000,
+            "sync com o GitHub indisponível neste hub".to_string(),
+        )
+    })?;
+    let hub = st.hub.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        let project = hub
+            .lock()
+            .find_project(&owner, &repo)
+            .map_err(|e| (-32000, e.to_string()))?
+            .ok_or_else(|| (-32000, format!("projeto {owner}/{repo} não está no hub")))?;
+        if project.tracker.kind() != ct_core::TrackerKind::Github {
+            return Err((
+                -32000,
+                "projeto Jira: as issues vêm do ambiente de sync, não do hub".to_string(),
+            ));
+        }
+        Ok(gh.sync_now(project.id))
+    })
+    .await
+    .map_err(|e| (-32603, e.to_string()))??;
+    if crate::github::wakes_epic_runs(std::slice::from_ref(&r)) {
+        st.epic_runs.kick();
+    }
+    Ok(json!(r))
+}
+
 /// Resposta de `hub.plan.accounts` (issue #106).
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -996,12 +1064,34 @@ async fn call(st: &HubState, method: &str, p: Value, web_session: Option<&str>) 
                 .map_err(|e| (-32603, e.to_string()))?
         }
         "hub.tracker.add_issue" => tracker_add_issue(st, p).await,
+        "hub.projects.sync" => project_sync(st, p).await,
         m if m.starts_with("hub.update.") => update_call(st, method, &p).await,
         "hub.projects.add" | "hub.projects.update" => {
             let (st, method) = (st.clone(), method.to_string());
             tokio::task::spawn_blocking(move || project_write(&st, &method, &p))
                 .await
                 .map_err(|e| (-32603, e.to_string()))?
+        }
+        // Fora de `hub_call`: vai ao GitHub e pega o store de secrets antes
+        // do hub (#423).
+        "hub.projects.rename" => {
+            let st2 = st.clone();
+            let r = tokio::task::spawn_blocking(move || {
+                crate::rename::rename(
+                    &st2,
+                    str_param(&p, "owner")?,
+                    str_param(&p, "repo")?,
+                    str_param(&p, "new_owner")?,
+                    str_param(&p, "new_repo")?,
+                )
+                .map_err(|m| (-32000, m))
+            })
+            .await
+            .map_err(|e| (-32603, e.to_string()))??;
+            if let Ok(scope) = Scope::project(&r.project.gh_owner, &r.project.gh_repo) {
+                notify_config_changed(st, &scope).await;
+            }
+            Ok(json!(r))
         }
         m if m.starts_with("hub.recovery.") => {
             let (st, method) = (st.clone(), method.to_string());
@@ -1195,7 +1285,33 @@ fn hub_call_locked(st: &HubState, method: &str, p: &Value) -> RpcResult {
                 );
                 warnings.extend(s.rotate_pending_warnings());
             }
+            let moved: Vec<MovedRepo> = match &st.github {
+                Some(gh) => h
+                    .list_projects()
+                    .map_err(e)?
+                    .into_iter()
+                    .filter_map(|p| {
+                        let (new_owner, new_repo) = gh.moved_to(&p)?;
+                        Some(MovedRepo {
+                            owner: p.gh_owner,
+                            repo: p.gh_repo,
+                            new_owner,
+                            new_repo,
+                        })
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            warnings.extend(moved.iter().map(|m| Warning {
+                kind: "repo_moved",
+                message: format!(
+                    "o repositório {}/{} agora é {}/{} no GitHub: troque em Configurações do \
+                     projeto › Geral › Trocar repositório",
+                    m.owner, m.repo, m.new_owner, m.new_repo
+                ),
+            }));
             Ok(json!(HubStatus {
+                moved,
                 warnings,
                 backup: st.backups.status(),
                 quarantine,
@@ -2459,6 +2575,7 @@ mod export {
         HubStatus::export_all_to(&dir).unwrap();
         BackupConfigView::export_all_to(&dir).unwrap();
         ProjectDeleted::export_all_to(&dir).unwrap();
+        crate::github::ProjectSync::export_all_to(&dir).unwrap();
         AssignmentRemoved::export_all_to(&dir).unwrap();
         QuarantineDiscarded::export_all_to(&dir).unwrap();
         SecretChanged::export_all_to(&dir).unwrap();
@@ -2481,6 +2598,7 @@ mod export {
         crate::secrets::RecoveryGenerated::export_all_to(&dir).unwrap();
         ct_hub_store::ProjectAdded::export_all_to(&dir).unwrap();
         ct_hub_store::DeleteImpact::export_all_to(&dir).unwrap();
+        ct_hub_store::ProjectRenamed::export_all_to(&dir).unwrap();
         ct_hub_store::AssignmentAdded::export_all_to(&dir).unwrap();
         ct_hub_store::HubProjectView::export_all_to(&dir).unwrap();
         ct_hub_store::HubEnv::export_all_to(&dir).unwrap();
@@ -4635,6 +4753,108 @@ pub(crate) mod tests {
         assert_eq!(v["result"], json!([]));
     }
 
+    /// #423: a troca leva histórico, secrets e docs; recusada, não muda nada.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn troca_o_repositorio_do_projeto() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut st, gh) = hub_com_github(tmp.path());
+        let docs = tmp.path().join("docs");
+        let antigo = docs.join("deep-ion-ai__demo/_projeto");
+        std::fs::create_dir_all(&antigo).unwrap();
+        std::fs::write(antigo.join("a.md"), "x").unwrap();
+        st.docs_dir = Some(docs.display().to_string().into());
+        let dirs = crate::config::Dirs {
+            config: tmp.path().join("c"),
+            data: tmp.path().join("d"),
+        };
+        dirs.ensure().unwrap();
+        let secrets =
+            std::sync::Arc::new(crate::secrets::HubSecrets::open(&dirs, st.hub.clone()).unwrap());
+        let scope = |r: &str| Scope::project("deep-ion-ai", r).unwrap();
+        secrets
+            .set(
+                scope("demo"),
+                "API_TOKEN",
+                ct_secrets::Kind::Secret,
+                ct_secrets::SecretValue::new("valor-ficticio"),
+            )
+            .unwrap();
+        st.secrets = Some(secrets.clone());
+        let repo = |id: i64, name: &str| json!({ "id": id, "name": name, "owner": { "login": "deep-ion-ai" } });
+        gh.set("/repos/deep-ion-ai/demo", repo(1, "demo"));
+        gh.set("/repos/deep-ion-ai/demo2", repo(1, "demo2"));
+        gh.set("/repos/deep-ion-ai/alheio", repo(2, "alheio"));
+        let url = spawn_server(&st).await;
+        let mut ui = Ui::new(&url).await;
+        let para = |r: &str| {
+            json!({ "owner": "deep-ion-ai", "repo": "demo",
+                    "new_owner": "deep-ion-ai", "new_repo": r })
+        };
+        let rev = st.hub.lock().config_rev().unwrap();
+
+        // Ainda não renomeado no GitHub, e outro repositório.
+        let v = ui.call("hub.projects.rename", para("demo")).await;
+        assert!(v.to_string().contains("ainda se chama"), "{v}");
+        let v = ui.call("hub.projects.rename", para("alheio")).await;
+        assert!(v.to_string().contains("não é o repositório"), "{v}");
+        gh.rename_repo("deep-ion-ai/demo", "deep-ion-ai/demo2");
+
+        // O sync percebe a mudança, e o status oferece a troca.
+        let h = st.github.clone().unwrap();
+        tokio::task::spawn_blocking(move || h.sync_all())
+            .await
+            .unwrap()
+            .unwrap();
+        let v = ui.call("hub.status", json!({})).await;
+        assert_eq!(v["result"]["moved"][0]["new_repo"], "demo2", "{v}");
+        assert!(v.to_string().contains("repo_moved"), "{v}");
+
+        // Pasta de destino ocupada, e secret repetido no destino: a pasta
+        // já renomeada volta.
+        let novo = docs.join("deep-ion-ai__demo2");
+        std::fs::create_dir_all(novo.join("_projeto")).unwrap();
+        std::fs::write(novo.join("_projeto/b.md"), "y").unwrap();
+        let v = ui.call("hub.projects.rename", para("demo2")).await;
+        assert!(v.to_string().contains("já existe com arquivos"), "{v}");
+        std::fs::remove_file(novo.join("_projeto/b.md")).unwrap();
+        assert_eq!(st.hub.lock().config_rev().unwrap(), rev);
+        secrets
+            .set(
+                scope("demo2"),
+                "API_TOKEN",
+                ct_secrets::Kind::Secret,
+                ct_secrets::SecretValue::new("outro-ficticio"),
+            )
+            .unwrap();
+        let v = ui.call("hub.projects.rename", para("demo2")).await;
+        assert!(v.to_string().contains("API_TOKEN"), "{v}");
+        assert!(antigo.join("a.md").exists() && !novo.exists());
+        assert!(st
+            .hub
+            .lock()
+            .find_project("deep-ion-ai", "demo")
+            .unwrap()
+            .is_some());
+        secrets.delete(&scope("demo2"), "API_TOKEN").unwrap();
+
+        let v = ui.call("hub.projects.rename", para("demo2")).await;
+        assert_eq!(v["result"]["project"]["gh_repo"], "demo2", "{v}");
+        assert_eq!(v["result"]["previous"], "deep-ion-ai/demo");
+        assert!(novo.join("_projeto/a.md").exists());
+        assert!(!docs.join("deep-ion-ai__demo").exists());
+        let e = secrets.resolve(Some("deep-ion-ai/demo2"));
+        assert_eq!(e["API_TOKEN"].value.expose(), "valor-ficticio");
+        let v = ui
+            .call(
+                "hub.tree.get",
+                json!({ "owner": "deep-ion-ai", "repo": "demo2" }),
+            )
+            .await;
+        assert_eq!(v["result"]["untracked"][0]["work_item"]["gh_number"], 5);
+        let v = ui.call("hub.status", json!({})).await;
+        assert_eq!(v["result"]["moved"], json!([]), "{v}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn cadastro_sem_github_e_recusado() {
         let st = hub_com_dados();
@@ -6266,6 +6486,51 @@ pub(crate) mod tests {
                 "{v}"
             );
         }
+    }
+
+    /// "Sincronizar este projeto" (#422): sem ciclo periódico, a issue que a
+    /// API devolve está na árvore quando o método responde; a falha do GitHub
+    /// volta no resultado, e a web não chama.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn projects_sync_atualiza_a_arvore_na_hora() {
+        use ct_gh::sync::{closed_since, issues_path};
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, gh) = hub_com_github(tmp.path());
+        let (o, r) = ("deep-ion-ai", "demo");
+        let url = spawn_server(&st).await;
+        let mut ui = Ui::new(&url).await;
+        let p = json!({ "owner": o, "repo": r });
+
+        // Sem rotas no GitHub falso: 404 na busca.
+        let v = ui.call("hub.projects.sync", p.clone()).await;
+        assert_eq!(v["result"]["ok"], false, "{v}");
+        assert!(v["result"]["error"].is_string(), "{v}");
+
+        gh.set(
+            &issues_path(o, r, "open", None),
+            json!([{ "number": 777, "title": "Issue nova", "state": "open", "labels": [],
+                     "html_url": "https://github.com/x/issues/777",
+                     "updated_at": "2026-10-15T11:00:00Z" }]),
+        );
+        gh.set(
+            &issues_path(o, r, "closed", Some(&closed_since(ct_core::now_ms()))),
+            json!([]),
+        );
+        let v = ui.call("hub.projects.sync", p.clone()).await;
+        assert_eq!(v["result"]["ok"], true, "{v}");
+        assert_eq!(v["result"]["issues"], 1, "{v}");
+        let v = ui.call("hub.tree.get", p.clone()).await;
+        assert!(v["result"].to_string().contains("Issue nova"), "{v}");
+
+        let v = ui
+            .call("hub.projects.sync", json!({ "owner": o, "repo": "nada" }))
+            .await;
+        assert_eq!(
+            v["error"]["message"], "projeto deep-ion-ai/nada não está no hub",
+            "{v}"
+        );
+        let e = call(&st, "hub.projects.sync", p, Some("web-1")).await;
+        assert_eq!(e.unwrap_err().0, -32601);
     }
 
     /// Projeto GitHub: o espelho já traz o repositório todo.

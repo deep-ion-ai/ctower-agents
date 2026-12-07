@@ -455,6 +455,15 @@ UPDATE project
     r#"
 ALTER TABLE issue_cache ADD COLUMN body_hash TEXT;
 "#,
+    // 30: troca do repositório do projeto no hub (#423). `previous_repos` =
+    // nomes anteriores (`owner/repo`, JSON), como vêm do hub: o `origin` do
+    // clone que ainda aponta para um deles é atualizado. `clone_dir` = pasta
+    // do clone em `repos_root` quando o repositório mudou de nome depois de
+    // clonado; nulo = o nome do repositório.
+    r#"
+ALTER TABLE project ADD COLUMN previous_repos TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE project ADD COLUMN clone_dir TEXT;
+"#,
 ];
 
 /// Aplica as migrações pendentes numa transação `IMMEDIATE`, relendo

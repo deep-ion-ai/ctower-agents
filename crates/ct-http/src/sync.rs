@@ -25,7 +25,9 @@ pub const AGENT_TOKEN_REQUEST_HEADER: &str = "x-ctower-agent-token-request";
 
 /// Versão do contrato de sync (`protocol`): sobe quando o que o hub e o
 /// ambiente trocam em `/sync/channel`, `/sync/push` e `/sync/config` muda.
-pub const SYNC_PROTOCOL_VERSION: &str = "1.0";
+/// 1.1 (#423): `previous` nos projetos de `/sync/config`. Um ambiente que não
+/// o entende criaria outro projeto ao receber o repositório trocado.
+pub const SYNC_PROTOCOL_VERSION: &str = "1.1";
 
 /// Cabeçalhos com a versão de quem chama (#227): `protocol` e `version` vão
 /// ao abrir `/sync/channel` e em cada `/sync/push` e `/sync/config`. Hub e
@@ -284,6 +286,17 @@ pub fn channel_push_allowed(event: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Os scripts que chamam o hub com `curl` repetem a versão do contrato.
+    #[test]
+    fn scripts_usam_o_protocolo_do_sync() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+        let want = format!("X-Ctower-Protocol: {SYNC_PROTOCOL_VERSION}\"");
+        for f in ["migrate-to-cthubd.sh", "provision/test-provision.sh"] {
+            let text = std::fs::read_to_string(root.join(f)).unwrap();
+            assert!(text.contains(&want), "{f}: esperado {want}");
+        }
+    }
 
     #[test]
     fn lista_do_canal_sem_terminal_nem_metodos_sensiveis() {
