@@ -334,7 +334,7 @@ step5_start_hub() {
   body="$(curl -fsS --max-time 10 \
     -H "Authorization: Bearer $(tr -d '[:space:]' < "$CT_CONF/hub.token")" \
     -H "X-Ctower-Env-Id: $(tr -d '[:space:]' < "$CT_CONF/env_id")" \
-    -H "X-Ctower-Protocol: 1.0" \
+    -H "X-Ctower-Protocol: 1.1" \
     -H "X-Ctower-Version: $ver" \
     "http://127.0.0.1:$port/sync/config" 2>&1)" \
     || die "o cthubd recusou o hub.token do ctowerd daqui em /sync/config: $body"

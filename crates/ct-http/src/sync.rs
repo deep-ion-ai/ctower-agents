@@ -287,6 +287,17 @@ pub fn channel_push_allowed(event: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Os scripts que chamam o hub com `curl` repetem a versão do contrato.
+    #[test]
+    fn scripts_usam_o_protocolo_do_sync() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+        let want = format!("X-Ctower-Protocol: {SYNC_PROTOCOL_VERSION}\"");
+        for f in ["migrate-to-cthubd.sh", "provision/test-provision.sh"] {
+            let text = std::fs::read_to_string(root.join(f)).unwrap();
+            assert!(text.contains(&want), "{f}: esperado {want}");
+        }
+    }
+
     #[test]
     fn lista_do_canal_sem_terminal_nem_metodos_sensiveis() {
         for m in [
