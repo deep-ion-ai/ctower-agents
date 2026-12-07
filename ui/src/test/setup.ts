@@ -6,6 +6,7 @@ import { forgetTermSize } from "../terminal/size";
 import { resetProjectUi } from "../project/ui-store";
 import { resetSyncRuns } from "../project/sync-now";
 import { resetReviewUi } from "../review/ui-store";
+import { resetSensitive } from "../review/sensitive";
 import { THEME_KEY } from "../state/theme";
 
 vi.mock("../terminal/xterm", () => import("./fakeXterm"));
@@ -17,6 +18,7 @@ afterEach(() => {
   resetProjectUi();
   resetSyncRuns();
   resetReviewUi();
+  resetSensitive();
   delete document.documentElement.dataset.theme;
   localStorage.removeItem(THEME_KEY);
   // Layout do shell, recentes da paleta etc.: cada teste começa do padrão,

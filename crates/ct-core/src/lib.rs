@@ -18,6 +18,7 @@ pub mod release;
 mod model;
 pub mod provider;
 mod repo_url;
+pub mod sensitive;
 pub mod session_templates;
 pub mod tracker;
 pub mod wip;
@@ -42,6 +43,7 @@ pub use release::{
     ReleaseConfig, ReleaseStatus, ReleaseStep, RELEASE_SESSION_KIND, RELEASE_WORK_ITEM,
 };
 pub use repo_url::{github_repo_from_url, repo_from_url, RepoRef};
+pub use sensitive::{default_sensitive_paths, is_sensitive, normalize_sensitive_paths};
 pub use session_templates::SessionTemplates;
 pub use tracker::{
     body_hash, change_label, change_ref, change_short, change_url, default_type_map,

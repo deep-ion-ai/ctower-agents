@@ -62,6 +62,7 @@ import type { RecoveryGenerated } from "./RecoveryGenerated";
 import type { RecoveryStatus } from "./RecoveryStatus";
 import type { SecretChanged } from "./SecretChanged";
 import type { SecretsList } from "./SecretsList";
+import type { SensitivePr } from "./SensitivePr";
 import type { TrackerIssueAdded } from "./TrackerIssueAdded";
 import type { WebSessionsRevoked } from "./WebSessionsRevoked";
 
@@ -98,6 +99,7 @@ export const HUB_METHOD_SCOPES = {
     "hub.workitem.history",
     "hub.workitem.body",
     "hub.workitem.pr_feedback",
+    "hub.prs.sensitive",
     "hub.workitem.check_log",
     "hub.workitem.set_status",
     "hub.workitem.set_priority",
@@ -186,6 +188,7 @@ export const HUB_METHOD_SCOPES = {
     "hub.workitem.history",
     "hub.workitem.body",
     "hub.workitem.pr_feedback",
+    "hub.prs.sensitive",
     "hub.workitem.check_log",
     "hub.workitem.set_status",
     "hub.workitem.set_priority",
@@ -270,6 +273,7 @@ export interface HubMethods {
   "hub.workitem.history": { params: { owner: string; repo: string; number: number; limit?: number | null; before_hlc?: number | null; include_sub_issues?: boolean | null }; result: HubHistory };
   "hub.workitem.body": { params: { owner: string; repo: string; number: number }; result: HubWorkItemBody };
   "hub.workitem.pr_feedback": { params: { owner: string; repo: string; number: number }; result: HubPrFeedback };
+  "hub.prs.sensitive": { params: null; result: SensitivePr[] };
   "hub.workitem.check_log": { params: { owner: string; repo: string; number: number; job_id: number }; result: HubCheckLog };
   "hub.workitem.set_status": { params: { owner: string; repo: string; number: number; status: string; reason?: string | null }; result: HubWorkItem };
   "hub.workitem.set_priority": { params: { owner: string; repo: string; number: number; priority: "P0" | "P1" | "P2" | "P3" | null; reason?: string | null }; result: HubWorkItem };

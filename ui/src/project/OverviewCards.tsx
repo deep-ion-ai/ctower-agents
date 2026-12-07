@@ -26,6 +26,8 @@ import { entryName, markPr, markReviewed, openPr, projectEntries, useReviewEntri
 import { noteReviewed, reviewKey, useReviews, wasReviewed } from "../review/ui-store";
 import { ExternalLink } from "../shell/ExternalLink";
 import { PrFeedbackView } from "../review/PrFeedbackView";
+import { SensitiveNotice } from "../review/SensitiveNotice";
+import { mustOpen, sensitiveOfIssue, sensitiveOfPr, useSensitivePrs } from "../review/sensitive";
 
 /**
  * Saúde do projeto: os sinais de aviso e críticos do hub com este
@@ -462,6 +464,9 @@ export function ProjectProposalsCard({ owner, repo }: { owner: string; repo: str
  * "Checks e review" (#131), recolhido em cada linha de issue: os checks e as
  * threads não resolvidas do PR do item, do espelho do hub (também na web),
  * com o log do job sob demanda. Só lê ao abrir.
+ *
+ * O PR que altera caminhos sensíveis do projeto (#127) mostra o aviso na
+ * linha, e só pode ser marcado depois de aberta a lista dele.
  */
 export function ProjectReviewsCard({ clones }: { clones: readonly Clone[] }) {
   const { api, web } = useTower();
@@ -478,6 +483,7 @@ export function ProjectReviewsCard({ clones }: { clones: readonly Clone[] }) {
   const multiEnv = clones.length > 1;
   const envName = (id: string) => clones.find((c) => c.env === id)?.name ?? id;
   const [width, setWidth] = useCardWidth("reviews", "normal");
+  const sensitive = useSensitivePrs();
   const [feedbackOpen, setFeedbackOpen] = useState<Record<string, boolean>>({});
 
   const mark = async (e: ReviewEntry) => {
@@ -488,6 +494,7 @@ export function ProjectReviewsCard({ clones }: { clones: readonly Clone[] }) {
       // As pendentes e o PR de agora (o dashboard pode estar atrasado).
       const r = await api.call(e.env, "review.get", { work_item_id: e.workItemId });
       const pr = markPr(r);
+      if (pr && e.project) await sensitive.check(e.project.gh_owner, e.project.gh_repo, pr.number);
       let marked = 0;
       if (r.decisions.length > 0) {
         if (!pr)
@@ -558,6 +565,14 @@ export function ProjectReviewsCard({ clones }: { clones: readonly Clone[] }) {
               e.project && !e.gestor && e.ghNumber !== undefined && !noIssue(e.ghNumber)
                 ? { project: e.project, number: e.ghNumber }
                 : null;
+            // O PR em que a revisão fica registrada; sem `review.get` (web), os da issue.
+            const marksPr = markPr(e.review);
+            const warn = !fb
+              ? []
+              : marksPr
+                ? sensitiveOfPr(sensitive.list, fb.project.gh_owner, fb.project.gh_repo, marksPr.number)
+                : sensitiveOfIssue(sensitive.list, fb.project.gh_owner, fb.project.gh_repo, fb.number);
+            const locked = warn.some(mustOpen);
             return (
               <li key={k} className={fb ? "pf-li" : undefined} aria-label={`Revisão de ${name}`}>
                 <span className="badge" data-tone={e.count > 0 ? "attention" : undefined}>
@@ -577,13 +592,15 @@ export function ProjectReviewsCard({ clones }: { clones: readonly Clone[] }) {
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
-                  disabled={busy || web}
+                  disabled={busy || web || locked}
+                  title={locked && !web ? "Abra a lista de caminhos sensíveis do PR antes de marcar" : undefined}
                   aria-describedby={web ? noteId : undefined}
                   aria-label={`Marcar ${name} como revisada`}
                   onClick={() => void mark(e)}
                 >
                   Marcar como revisada
                 </button>
+                <SensitiveNotice prs={warn} />
                 {fb && (
                   <details
                     className="pf-details"

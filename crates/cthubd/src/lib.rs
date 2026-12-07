@@ -148,7 +148,10 @@ use tokio::sync::broadcast;
 /// 1.36 (#423): `hub.projects.rename` (troca o repositório de um projeto
 /// GitHub, com o histórico) e `moved` no `hub.status` (projetos cujo
 /// repositório mudou de nome ou de dono no GitHub), com o aviso `repo_moved`.
-pub const PROTOCOL_VERSION: &str = "1.36";
+/// 1.37 (#127): `sensitive_paths` em `HubProject` e em
+/// `hub.projects.update`, e `hub.prs.sensitive` (PRs que alteram caminhos
+/// sensíveis, também na web).
+pub const PROTOCOL_VERSION: &str = "1.37";
 
 /// Push `hub.control_room.changed` (#354): os PRs/MRs abertos, os checks
 /// ou uma execução de épico mudaram; a UI relê `hub.control_room.projects`.

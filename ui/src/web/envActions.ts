@@ -107,7 +107,8 @@ const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
  * ambiente online (as decisões ficam no ambiente onde a sessão rodou). Os
  * ids são os de cada ambiente: o work item sai do `dashboard.get` dele, e o
  * PR (aberto, ou o último) do `review.get`. Devolve quantas marcou e os
- * ambientes que tinham pendências sem PR.
+ * ambientes que tinham pendências sem PR. `check` confere o PR antes de
+ * marcar (caminhos sensíveis, #127) e o recusa com uma exceção.
  */
 export async function markReviewedOnEnvs(
   api: DaemonApi,
@@ -115,6 +116,7 @@ export async function markReviewedOnEnvs(
   owner: string,
   repo: string,
   ghNumber: number,
+  check: (pr: number) => Promise<void> = async () => {},
 ): Promise<{ marked: number; noPr: string[] }> {
   let marked = 0;
   const noPr: string[] = [];
@@ -132,6 +134,7 @@ export async function markReviewedOnEnvs(
       noPr.push(e.name);
       continue;
     }
+    await check(pr.number);
     const m = await api.call<Marked>(e.id, "review.mark_reviewed", {
       work_item_id: wi.id,
       pr: pr.number,
