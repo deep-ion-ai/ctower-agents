@@ -37,6 +37,16 @@ pub struct ProjectSync {
     pub issues: usize,
     pub prs: usize,
     pub status_changes: usize,
+    /// Projeto Jira no `sync.now` (#422): o hub já recebeu o que esta rodada
+    /// gravou? Ausente = projeto GitHub (o hub busca por conta própria) ou
+    /// ambiente sem hub.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub hub_sent: Option<bool>,
+    /// Por que o hub ainda não recebeu (`hub_sent: false`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub hub_error: Option<String>,
 }
 
 pub struct GithubSync {
@@ -155,6 +165,8 @@ impl GithubSync {
                 issues: 0,
                 prs: 0,
                 status_changes: 0,
+                hub_sent: None,
+                hub_error: None,
             });
         }
         if self.handle.ledger().get_project(project_id)?.tracker.kind()
@@ -167,6 +179,8 @@ impl GithubSync {
                 issues: 0,
                 prs: 0,
                 status_changes: 0,
+                hub_sent: None,
+                hub_error: None,
             });
         }
         // Lock curto para ler; a rede roda sem ele.
@@ -195,6 +209,8 @@ impl GithubSync {
                     issues: applied.issues,
                     prs: applied.prs,
                     status_changes: applied.status_changes.len(),
+                    hub_sent: None,
+                    hub_error: None,
                 }
             }
             Err(e) => {
@@ -207,6 +223,8 @@ impl GithubSync {
                     issues: 0,
                     prs: 0,
                     status_changes: 0,
+                    hub_sent: None,
+                    hub_error: None,
                 }
             }
         };

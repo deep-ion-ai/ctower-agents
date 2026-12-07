@@ -655,6 +655,13 @@ impl Ledger {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// `seq` da mudança pendente mais nova; `None` = outbox vazio.
+    pub fn outbox_last_seq(&self) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row("SELECT max(seq) FROM sync_outbox", [], |r| r.get(0))?)
+    }
+
     /// Apaga do outbox o que o hub confirmou (`seq <= upto`). Retorna quantas saíram.
     pub fn outbox_ack(&self, upto: i64) -> Result<usize> {
         Ok(self

@@ -142,7 +142,9 @@ use tokio::sync::broadcast;
 /// 1.34 (#396): `integration_pr_floor` em `EpicRun` (o PR de integração de
 /// uma execução anterior não conclui a nova) e a origem `wip_conflito` dos
 /// pedidos (respostas `conferir_de_novo` e `seguir`).
-pub const PROTOCOL_VERSION: &str = "1.34";
+/// 1.35 (#422): `hub.projects.sync` (sync de um projeto GitHub com o espelho
+/// do hub, sob demanda, só no app desktop).
+pub const PROTOCOL_VERSION: &str = "1.35";
 
 /// Push `hub.control_room.changed` (#354): os PRs/MRs abertos, os checks
 /// ou uma execução de épico mudaram; a UI relê `hub.control_room.projects`.

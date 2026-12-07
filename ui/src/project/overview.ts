@@ -3,7 +3,7 @@
 // resultado vira uma linha. Funções puras, testadas em overview.test.ts;
 // os cartões ficam em OverviewCards.tsx.
 import type { ProjectSync, SyncState } from "../protocol/gen";
-import type { HealthSignal, HubHealth } from "../protocol/hub-gen";
+import type { HealthSignal, HubHealth, HubProjectSync } from "../protocol/hub-gen";
 import { plural } from "../shell/summary";
 import { ago } from "../util/time";
 import { syncFailures } from "./sync-health";
@@ -45,9 +45,9 @@ export interface SyncPlan {
  *
  * `sync.now` do ambiente aceita `project_id` (o id local do projeto, não o
  * do hub) e sincroniza só ele, pelo jira-cli se o projeto é Jira, senão pelo
- * GitHub; o hub não tem pedido sob demanda (o sync do GitHub dele é só
- * periódico) e o canal reverso da web recusa `sync.now`. Então o botão
- * chama `sync.now` com o `project_id` de cada clone:
+ * GitHub; o canal reverso da web recusa `sync.now`. O botão chama
+ * `sync.now` com o `project_id` de cada clone (e, na visão do hub de um
+ * projeto GitHub, também o `hub.projects.sync`, #422):
  *
  * - projeto Jira (`jira` informado): só no ambiente de sync, o único que
  *   alcança o Jira e alimenta o espelho do hub; sem ele escolhido ou
@@ -74,17 +74,44 @@ export function syncPlan(clones: Clone[], jira: { env: string | null; name: stri
 export type SyncOutcome = { name: string; result: ProjectSync[] } | { name: string; error: string };
 
 /**
+ * O que aconteceu com a árvore do hub (#422), de onde sai a visão do hub:
+ *
+ * - `result`/`error`: projeto GitHub, resposta do `hub.projects.sync`;
+ * - `old`: projeto GitHub num hub sem esse método (só o ciclo periódico);
+ * - `env`: projeto Jira, pelo envio do ambiente de sync (`hub_sent`).
+ *
+ * `null` = visão local, que não depende do hub.
+ */
+export type HubOutcome = { result: HubProjectSync } | { error: string } | "old" | "env" | null;
+
+/** Avisos de quando a árvore só atualiza depois (hub ou ambiente anteriores à #422). */
+export const HUB_NEXT_CYCLE = "A árvore atualiza no próximo ciclo do hub.";
+export const HUB_NEXT_SEND = "A árvore atualiza no próximo envio do ambiente ao hub.";
+
+/**
  * Feedback do "Buscar issues agora" em uma linha: o total buscado nos
  * ambientes que deram certo e o erro de cada um que falhou (na chamada ou
  * no `ProjectSync.error`, quando o rastreador recusou). `change` é "PR"
- * ou "MR", pela forja do projeto.
+ * ou "MR", pela forja do projeto. Na visão do hub, só diz "Sincronizado"
+ * com o hub atualizado; senão, "Buscado", com a falha dele (#422).
  */
-export function syncFeedback(outcomes: SyncOutcome[], change: string): { text: string; error: boolean } {
+export function syncFeedback(
+  outcomes: SyncOutcome[],
+  change: string,
+  hub: HubOutcome = null,
+): { text: string; error: boolean } {
   const okNames: string[] = [];
   const errors: string[] = [];
   let issues = 0;
   let prs = 0;
   let moves = 0;
+  const add = (r: Pick<ProjectSync, "issues" | "prs" | "status_changes">) => {
+    issues += r.issues;
+    prs += r.prs;
+    moves += r.status_changes;
+  };
+  const notSent: string[] = [];
+  let unknownSend = false;
   for (const o of outcomes) {
     if ("error" in o) {
       errors.push(`${o.name}: ${o.error}`);
@@ -97,9 +124,21 @@ export function syncFeedback(outcomes: SyncOutcome[], change: string): { text: s
     }
     okNames.push(o.name);
     for (const r of o.result) {
-      issues += r.issues;
-      prs += r.prs;
-      moves += r.status_changes;
+      add(r);
+      if (r.hub_sent === false) notSent.push(r.hub_error ?? "envio falhou");
+      else if (r.hub_sent === undefined) unknownSend = true;
+    }
+  }
+  let stale = hub === "env" && notSent.length > 0;
+  if (hub && typeof hub === "object") {
+    const error = "error" in hub ? hub.error : hub.result.ok ? null : (hub.result.error ?? "falhou");
+    if (error !== null) {
+      stale = true;
+      errors.push(`hub: ${error}`);
+    } else if ("result" in hub) {
+      // O hub e os ambientes leem o mesmo repositório: o total dele só conta sem o de nenhum ambiente.
+      if (okNames.length === 0) add(hub.result);
+      okNames.push("hub");
     }
   }
   const parts: string[] = [];
@@ -109,10 +148,14 @@ export function syncFeedback(outcomes: SyncOutcome[], change: string): { text: s
       plural(prs, change, `${change}s`),
       ...(moves > 0 ? [plural(moves, "mudança de status", "mudanças de status")] : []),
     ].join(", ");
-    parts.push(`Sincronizado por ${okNames.join(", ")}: ${what}.`);
+    parts.push(`${stale ? "Buscado" : "Sincronizado"} por ${okNames.join(", ")}: ${what}.`);
   }
+  if (okNames.length > 0 && hub === "old") parts.push(HUB_NEXT_CYCLE);
+  if (okNames.length > 0 && hub === "env" && !stale && unknownSend) parts.push(HUB_NEXT_SEND);
+  // Na visão local a árvore já é a do ambiente: o envio pendente não é falha do pedido.
+  if (notSent.length > 0) parts.push(`O hub ainda não recebeu: ${[...new Set(notSent)].join("; ")}.`);
   if (errors.length > 0) parts.push(`Falhou em ${errors.join(" · ")}`);
-  return { text: parts.join(" "), error: errors.length > 0 };
+  return { text: parts.join(" "), error: errors.length > 0 || stale };
 }
 
 export { SYNC_FAIL_ALERT, syncAlert, syncFailures } from "./sync-health";
