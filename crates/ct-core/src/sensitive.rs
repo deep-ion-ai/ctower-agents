@@ -10,10 +10,13 @@
 /// Máximo de entradas na lista.
 pub const SENSITIVE_PATHS_MAX: usize = 100;
 
-/// Lista padrão do próprio Control Tower: CI, provisionamento,
-/// atualizadores, guarda-corpo e release.
+/// Lista padrão do próprio Control Tower: CI, varredura de segredos,
+/// provisionamento, atualizadores, guarda-corpo e release.
 const CTOWER_DEFAULT: &[&str] = &[
     ".github/workflows/",
+    ".gitleaks.toml",
+    ".gitleaksignore",
+    "scripts/segredos.sh",
     "scripts/provision/",
     "crates/ct-update/",
     "crates/ct-server/src/update.rs",
@@ -122,6 +125,7 @@ mod tests {
         let l = default_sensitive_paths("Deep-Ion-AI", "ctower-agents");
         assert!(is_sensitive(&l, ".github/workflows/ci.yml"));
         assert!(is_sensitive(&l, "crates/ct-core/src/guard/mod.rs"));
+        assert!(is_sensitive(&l, ".gitleaks.toml"));
         assert_eq!(normalize_sensitive_paths(&l).unwrap(), l);
         assert!(default_sensitive_paths("acme", "acme-web").is_empty());
     }
