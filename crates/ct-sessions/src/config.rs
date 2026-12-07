@@ -100,7 +100,8 @@ pub struct DaemonConfig {
     pub git_network_timeout_secs: u64,
     /// Repositório de onde vêm as atualizações do ctowerd/ctower (build local).
     pub update_repo: String,
-    /// Branch ou tag seguida pelas atualizações (canal).
+    /// Canal das atualizações: `release` (a última release publicada, o
+    /// padrão, #125), uma branch (ex.: `develop`) ou uma tag.
     pub update_ref: String,
     /// Intervalo da verificação de atualização; `0` desliga (o
     /// `env.check_update` continua funcionando).
@@ -225,7 +226,7 @@ impl Default for DaemonConfig {
             git_local_timeout_secs: 30,
             git_network_timeout_secs: 120,
             update_repo: "https://github.com/deep-ion-ai/ctower-agents.git".into(),
-            update_ref: "main".into(),
+            update_ref: "release".into(),
             update_check_interval_hours: 6,
             cleanup: CleanupConfig::default(),
             resources: ResourcesConfig::default(),
@@ -516,7 +517,7 @@ mod tests {
     fn campos_de_atualizacao() {
         let d = tempfile::tempdir().unwrap();
         let c = DaemonConfig::load(&dirs(d.path())).unwrap();
-        assert_eq!(c.update_ref, "main");
+        assert_eq!(c.update_ref, "release");
         assert_eq!(c.update_check_interval_hours, 6);
         assert!(c.update_repo.ends_with("ctower-agents.git"));
         std::fs::write(

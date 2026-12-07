@@ -23,6 +23,7 @@ const PASS_ENV: &[&str] = &[
     "CTOWER_BIN_DIR",
     "CTOWER_CARGO",
     "CTOWER_GIT",
+    "CTOWER_UPDATE_API",
     "CTOWER_SYSTEMCTL",
     "CTOWER_UPDATE_VERIFY_SECS",
 ];

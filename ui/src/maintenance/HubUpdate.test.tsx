@@ -105,6 +105,19 @@ test("mostra no ar, protocolo, disponível e os commits novos", async () => {
   expect(within(g).getByRole("button", { name: "Atualizar o hub" })).toBeEnabled();
 });
 
+test("hub numa branch avisa e sugere release; hub antigo só avisa (#125)", async () => {
+  const { api } = setup();
+  const g = await waitFor(() => group());
+  // Sem `ref_kind` (hub anterior ao canal release): a troca não funcionaria.
+  expect(await within(g).findByText("Seguindo a branch main: cada merge vira atualização.")).toBeInTheDocument();
+  const on = (ref: string, ref_kind: "branch" | "release") =>
+    upd({ ref, available: { ...upd().available!, ref, ref_kind } });
+  act(() => api.hubPush("hub.update.status", on("main", "branch")));
+  expect(g).toHaveTextContent('use update_ref = "release" no config.toml do hub');
+  act(() => api.hubPush("hub.update.status", on("release", "release")));
+  expect(g).not.toHaveTextContent("cada merge vira atualização");
+});
+
 test("atualizar: fases pelo push, a reconexão e o resultado lido do state.json", async () => {
   let current = upd();
   const { api, user } = setup({ update: () => current });

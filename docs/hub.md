@@ -275,10 +275,11 @@ cthubd update --rollback   # volta para a versão anterior (com --force se o hub
 ```toml
 # ~/.config/cthub/config.toml
 update_repo = "https://github.com/deep-ion-ai/ctower-agents.git"
-update_ref = "main"        # canal: branch (ex.: "develop") ou tag (ex.: "v0.3.0")
+update_ref = "release"     # canal: a última release publicada (padrão), uma branch (ex.: "develop") ou uma tag (ex.: "v0.3.0")
 update_check_interval_hours = 6   # verificação periódica (só confere); 0 desliga
 ```
 
+- **Canal:** os mesmos valores do ambiente ([`ambiente.md`](ambiente.md#atualizar)). Com `release`, só uma release publicada vira atualização (#125); numa branch, a UI avisa que cada merge vira atualização. Quem tem `update_ref = "main"` escrito continua na `main`; para trocar, edite o arquivo e reinicie o `cthubd`.
 - **Onde:** `~/.local/share/cthub/update/`: o clone em `src`, o build em `target`, o binário anterior em `prev/`, o snapshot em `db/`, o andamento em `state.json` e o log em `update.log`.
 - **Node:** antes de tudo (antes do fetch, de qualquer backup e da troca do binário), confere `node --version` (≥ 20) e `npm --version`. Sem eles, falha com a mensagem do requisito e nada muda.
 - **Build:** `npm ci` e `npm run build:web` em `src/ui` e `cargo install --locked` do `crates/cthubd` do commit do `update_ref`, com `CTHUB_WEB_REQUIRED=1`. Se falhar, nada muda.

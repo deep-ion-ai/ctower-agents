@@ -164,6 +164,7 @@ export type { QueueDep } from "./QueueDep";
 export type { QueueItem } from "./QueueItem";
 export type { RecoveryGenerated } from "./RecoveryGenerated";
 export type { RecoveryStatus } from "./RecoveryStatus";
+export type { RefKind } from "./RefKind";
 export type { Relation } from "./Relation";
 export type { ReleaseConfig } from "./ReleaseConfig";
 export type { ReleaseFlow } from "./ReleaseFlow";

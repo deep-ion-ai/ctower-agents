@@ -191,14 +191,14 @@ Rode no Windows (WSL) e no macOS com o Mac mini remoto.
 
 ## 11. Atualizações
 
-Pré-requisito: um commit novo no `update_ref` do ambiente (padrão `main`). Para testar sem mexer em `main`, use `update_ref = "develop"` no `~/.config/ctower/config.toml` da distro e rode `ctower restart`.
+Pré-requisito: uma versão nova no `update_ref` do ambiente (padrão `release`, a última release publicada). Para testar sem publicar uma release, use `update_ref = "develop"` no `~/.config/ctower/config.toml` da distro e rode `ctower restart`.
 
 1. Em **Configurações → Atualizações**, clique **Verificar agora**. **Esperado:** cada ambiente mostra a versão e o commit instalados e "X · N commit(s) novo(s)". O detalhe **Commits novos** lista os commits.
 2. Sem sessões vivas, clique **Atualizar** no ambiente e confirme. **Esperado:** a linha passa por "buscando o código…", "compilando…" e assim por diante. A primeira vez leva alguns minutos, porque é um build completo. Depois aparece "reconectando…" e, sem você fazer nada, "atualizado para X · <commit>". Na distro, `ctower status` mostra a versão nova.
 3. Com uma sessão viva, clique **Atualizar**. **Esperado:** a confirmação avisa que "1 sessão(ões) viva(s) serão encerradas" e o botão vira **Atualizar e encerrar sessões**. Cancele. No terminal da distro, `ctower update` recusa e diz quantas sessões há.
 4. Falha: na distro, troque `update_ref` para um ref que não compila (ou que não existe) e atualize. **Esperado:** a linha mostra "falhou: …" com o **Fim do log**, e o daemon segue na versão anterior, conectado.
 5. Rollback: em **Configurações → Ambiente**, **Reverter** e confirme. **Esperado:** volta à versão anterior e a UI reconecta. Com sessão viva, a confirmação avisa e o botão vira **Reverter e encerrar sessões**.
-5a. Em **Configurações → Ambiente**, troque o **Canal** (`update_ref`) para `develop` e o **Intervalo de sincronização** para 60. **Esperado:** aplica sem restart (o `config.toml` da distro mostra os valores). Intervalo 10 é recusado na hora; **Restaurar padrão** volta a `main`.
+5a. Em **Configurações → Ambiente**, troque o **Canal** (`update_ref`) para `develop` e o **Intervalo de sincronização** para 60. **Esperado:** aplica sem restart (o `config.toml` da distro mostra os valores). Intervalo 10 é recusado na hora; Com `develop`, o item avisa "Seguindo a branch develop: cada merge vira atualização"; **Trocar para release** (ou **Restaurar padrão**) volta a `release` e o aviso some.
 6. App: com uma release mais nova que a instalada, abra o app. **Esperado:** "App X disponível" no cabeçalho. Em **Atualizações → Atualizar o app → Atualizar e reiniciar**, o download mostra a porcentagem, o instalador roda sem perguntas e o app reabre na versão nova.
 7. Incompatível: com um daemon de protocolo major diferente, **Esperado:** o aviso no topo oferece **Atualizar <ambiente>** (daemon defasado) ou **Atualizar o app** (app defasado).
 
