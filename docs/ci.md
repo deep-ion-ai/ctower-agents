@@ -67,7 +67,7 @@ O job `segredos` do `ci.yml` roda em todo PR e em todo push na `develop`, em qua
 - **Testes das regras:** `bash scripts/test-segredos.sh` (roda também no job) prova, num repositório temporário, que um token, um `customfield_` fora da lista, um e-mail e um host de terceiros falham e que valores de exemplo passam.
 - **Atualizar o gitleaks:** troque `GITLEAKS_VERSION` e `GITLEAKS_SHA256_LINUX_X64` no `scripts/segredos.sh` (o sha256 está no `*_checksums.txt` do release).
 
-Para o job bloquear o merge, marque `segredos` como check obrigatório na proteção da `develop` (Settings → Branches).
+Para o job bloquear o merge, `segredos` precisa estar no ruleset de checks da `develop` (veja [Proteções do repositório](#proteções-do-repositório)).
 
 ## App de teste de uma branch
 
@@ -134,7 +134,7 @@ Configuração do GitHub (issue #121). Não está em arquivo do repositório: mu
 | Ruleset `proteger main e develop` | exige PR; impede deleção e force push |
 | Ruleset `checks obrigatorios da develop` | exige `changes / gate`, `versions`, `processos` e `web` |
 
-**Falta exigir o `rust-ok`.** Ele agrega o `rust` (Linux e macOS), cujos checks de matriz não existem quando o job é pulado: nunca exija `rust (linux)` ou `rust (macos)`. Adicione o `rust-ok` só depois que o job estiver na `develop`, senão os PRs abertos ficam pendentes até atualizarem a branch. Até lá, um `rust` vermelho não bloqueia o merge. Em *Settings → Rules → Rulesets → checks obrigatorios da develop → Add checks*.
+**Falta exigir o `rust-ok` e o `segredos`.** O `rust-ok` agrega o `rust` (Linux e macOS), cujos checks de matriz não existem quando o job é pulado: nunca exija `rust (linux)` ou `rust (macos)`. Adicione os dois só depois que os jobs estiverem na `develop`, senão os PRs abertos ficam pendentes até atualizarem a branch. Até lá, um `rust` ou `segredos` vermelho não bloqueia o merge. Em *Settings → Rules → Rulesets → checks obrigatorios da develop → Add checks*.
 
 O mesmo vale para um check novo do `ci` ou do `ui`: ele só bloqueia o merge depois de entrar no ruleset.
 
