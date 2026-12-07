@@ -22,7 +22,7 @@ Um documento por linha, com quem deve ler. A visão geral do projeto está no [R
 
 | Documento | Para quem | O que tem |
 | --- | --- | --- |
-| [`../CONTRIBUTING.md`](../CONTRIBUTING.md) | quem propõe mudanças | fluxo de branches, commits, checks antes do PR e desenvolvimento da `ui/` |
+| [`../CONTRIBUTING.md`](../CONTRIBUTING.md) | quem propõe ideias ou implementa mudanças | fluxo de ideias por Discussions, fluxo de branches, commits, checks antes do PR e desenvolvimento da `ui/` |
 | [`ci.md`](ci.md) | quem mexe no CI | workflows, matriz de jobs e runners |
 | [`providers.md`](providers.md) | quem adiciona um tipo de conexão (GitHub, GitLab, Jira ou outro) | descritor por tipo, fonte de credencial, registro, tipos TS e UI, e o que ainda não existe |
 | [`release.md`](release.md) | quem mantém o repositório | como uma versão é publicada pelo release-please |
