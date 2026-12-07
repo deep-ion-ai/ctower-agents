@@ -14,7 +14,7 @@ import { useStartSession } from "../shell/start";
 import {
   ProjectAutonomyCard,
   ProjectGestorCard, ProjectHealthCard, ProjectProposalsCard, ProjectReviewsCard, ProjectSyncCard } from "./OverviewCards";
-import { projectSyncInfo } from "./sync-now";
+import { projectSyncInfo, syncKey, useSyncRun } from "./sync-now";
 import { ProjectSessions } from "./ProjectSessions";
 import { ProjectSessionGrid } from "./ProjectSessionGrid";
 import { ProjectDayEnd } from "./ProjectDayEnd";
@@ -90,10 +90,12 @@ export function HubProjectScreen({
     setTree(cachedTree<HubTree>(key));
   }, [key]);
 
-  // A visão do hub muda com os envios dos ambientes: recarrega junto.
+  // A visão do hub muda com os envios dos ambientes: recarrega junto, e
+  // também assim que o "Sincronizar este projeto" termina (#422).
+  const { done: synced } = useSyncRun(syncKey({ owner, repo }));
   useEffect(() => {
     void load();
-  }, [hub.dashboard, load]);
+  }, [hub.dashboard, load, synced]);
 
   const clones = hubClones(tower, owner, repo);
   /** Sessões vivas do item em cada ambiente conectado (para abrir o terminal). */

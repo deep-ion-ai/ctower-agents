@@ -272,6 +272,22 @@ pub(crate) async fn serve(socket: WebSocket, st: HubState, channel: Channel) {
                             "método indisponível na web".into(),
                         )),
                     ),
+                    // Vai ao GitHub e pode demorar (#422): roda à parte, para
+                    // as outras chamadas desta conexão não esperarem.
+                    Ok(req) if req.method == "hub.projects.sync" => {
+                        let (st, out) = (st.clone(), out.clone());
+                        let web = channel.web_session().map(str::to_string);
+                        let span = req.span();
+                        tokio::spawn(
+                            async move {
+                                let r = call(&st, &req.method, req.params, web.as_deref()).await;
+                                let reply = ct_http::rpc::reply(req.id, r);
+                                let _ = out.send(Message::Text(reply.to_string().into()));
+                            }
+                            .instrument(span),
+                        );
+                        continue;
+                    }
                     Ok(req) => {
                         let r = match req.method.as_str() {
                             // Modo seguir do log (#65): por conexão.
@@ -741,6 +757,45 @@ async fn tracker_add_issue(st: &HubState, p: Value) -> RpcResult {
     call_env(st, env, "tracker.add_issue", params).await
 }
 
+/// `hub.projects.sync { owner, repo }` (#422): o sync completo do projeto
+/// GitHub agora, para a árvore do hub já trazer a issue nova; vale também com
+/// o ciclo periódico desligado. Como no ciclo, acorda o motor da execução de
+/// épico quando há PR ou mudança de status. A falha no GitHub volta em
+/// `ok: false` com o `error`.
+async fn project_sync(st: &HubState, p: Value) -> RpcResult {
+    let (owner, repo) = (
+        str_param(&p, "owner")?.to_string(),
+        str_param(&p, "repo")?.to_string(),
+    );
+    let gh = st.github.clone().ok_or_else(|| {
+        (
+            -32000,
+            "sync com o GitHub indisponível neste hub".to_string(),
+        )
+    })?;
+    let hub = st.hub.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        let project = hub
+            .lock()
+            .find_project(&owner, &repo)
+            .map_err(|e| (-32000, e.to_string()))?
+            .ok_or_else(|| (-32000, format!("projeto {owner}/{repo} não está no hub")))?;
+        if project.tracker.kind() != ct_core::TrackerKind::Github {
+            return Err((
+                -32000,
+                "projeto Jira: as issues vêm do ambiente de sync, não do hub".to_string(),
+            ));
+        }
+        Ok(gh.sync_now(project.id))
+    })
+    .await
+    .map_err(|e| (-32603, e.to_string()))??;
+    if crate::github::wakes_epic_runs(std::slice::from_ref(&r)) {
+        st.epic_runs.kick();
+    }
+    Ok(json!(r))
+}
+
 /// Resposta de `hub.plan.accounts` (issue #106).
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -996,6 +1051,7 @@ async fn call(st: &HubState, method: &str, p: Value, web_session: Option<&str>) 
                 .map_err(|e| (-32603, e.to_string()))?
         }
         "hub.tracker.add_issue" => tracker_add_issue(st, p).await,
+        "hub.projects.sync" => project_sync(st, p).await,
         m if m.starts_with("hub.update.") => update_call(st, method, &p).await,
         "hub.projects.add" | "hub.projects.update" => {
             let (st, method) = (st.clone(), method.to_string());
@@ -2459,6 +2515,7 @@ mod export {
         HubStatus::export_all_to(&dir).unwrap();
         BackupConfigView::export_all_to(&dir).unwrap();
         ProjectDeleted::export_all_to(&dir).unwrap();
+        crate::github::ProjectSync::export_all_to(&dir).unwrap();
         AssignmentRemoved::export_all_to(&dir).unwrap();
         QuarantineDiscarded::export_all_to(&dir).unwrap();
         SecretChanged::export_all_to(&dir).unwrap();
@@ -6266,6 +6323,51 @@ pub(crate) mod tests {
                 "{v}"
             );
         }
+    }
+
+    /// "Sincronizar este projeto" (#422): sem ciclo periódico, a issue que a
+    /// API devolve está na árvore quando o método responde; a falha do GitHub
+    /// volta no resultado, e a web não chama.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn projects_sync_atualiza_a_arvore_na_hora() {
+        use ct_gh::sync::{closed_since, issues_path};
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, gh) = hub_com_github(tmp.path());
+        let (o, r) = ("deep-ion-ai", "demo");
+        let url = spawn_server(&st).await;
+        let mut ui = Ui::new(&url).await;
+        let p = json!({ "owner": o, "repo": r });
+
+        // Sem rotas no GitHub falso: 404 na busca.
+        let v = ui.call("hub.projects.sync", p.clone()).await;
+        assert_eq!(v["result"]["ok"], false, "{v}");
+        assert!(v["result"]["error"].is_string(), "{v}");
+
+        gh.set(
+            &issues_path(o, r, "open", None),
+            json!([{ "number": 777, "title": "Issue nova", "state": "open", "labels": [],
+                     "html_url": "https://github.com/x/issues/777",
+                     "updated_at": "2026-10-15T11:00:00Z" }]),
+        );
+        gh.set(
+            &issues_path(o, r, "closed", Some(&closed_since(ct_core::now_ms()))),
+            json!([]),
+        );
+        let v = ui.call("hub.projects.sync", p.clone()).await;
+        assert_eq!(v["result"]["ok"], true, "{v}");
+        assert_eq!(v["result"]["issues"], 1, "{v}");
+        let v = ui.call("hub.tree.get", p.clone()).await;
+        assert!(v["result"].to_string().contains("Issue nova"), "{v}");
+
+        let v = ui
+            .call("hub.projects.sync", json!({ "owner": o, "repo": "nada" }))
+            .await;
+        assert_eq!(
+            v["error"]["message"], "projeto deep-ion-ai/nada não está no hub",
+            "{v}"
+        );
+        let e = call(&st, "hub.projects.sync", p, Some("web-1")).await;
+        assert_eq!(e.unwrap_err().0, -32601);
     }
 
     /// Projeto GitHub: o espelho já traz o repositório todo.

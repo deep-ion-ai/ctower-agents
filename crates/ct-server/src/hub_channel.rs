@@ -536,6 +536,21 @@ mod tests {
                 "PROJ-99 não existe no Jira (ou a credencial não tem acesso a ela)".into()
             )
         );
+
+        // "Sincronizar este projeto" (#422): a issue que a busca do Jira
+        // devolve já está na árvore do hub quando o `sync.now` responde.
+        fake.set_issues(&[api_issue("PROJ-20", "Tarefa", "new")]);
+        let (st, pid) = (srv.state.clone(), srv.env.project_id);
+        let r = tokio::task::spawn_blocking(move || {
+            let r = st.tracker.as_ref().unwrap().sync_now(Some(pid)).unwrap();
+            crate::ws::send_to_hub(st.hub_sender.as_deref(), r)
+        })
+        .await
+        .unwrap();
+        assert!(r[0].ok && r[0].hub_sent == Some(true), "{r:?}");
+        let tree =
+            serde_json::to_value(hub.hub.lock().tree("deep-ion-ai", "demo").unwrap()).unwrap();
+        assert!(tree.to_string().contains("Resumo de PROJ-20"), "{tree}");
         task.abort();
     }
 

@@ -77,7 +77,7 @@ name = "mac-mini"                    # vazio = nome da máquina
 port = 7879                          # padrão; CTHUB_PORT sobrepõe
 bind = "100.x.y.z"                   # IP Tailscale; 127.0.0.1 fica sempre no ar
 test_mode = false                    # hub de teste: barra do topo roxa na UI (docker/test, #176)
-gh_sync_interval_secs = 180          # 0 desliga o sync periódico com o GitHub
+gh_sync_interval_secs = 180          # 0 desliga o sync periódico com o GitHub ("Sincronizar este projeto" continua)
 backup_dir = "/Volumes/Backup/cthub" # vazio = ~/.local/share/cthub/backups
 backup_interval_hours = 6            # 0 desliga
 backup_keep = 28
@@ -133,6 +133,8 @@ disk_free_critical_gb = 5
 memory_used_pct = 90                 # memória usada (% do total): memória alta; crítico em memory_used_critical_pct (97)
 memory_used_critical_pct = 97
 ```
+
+**Sync do hub com o GitHub (#422):** o projeto que falha no ciclo periódico espera o próprio backoff (o intervalo dobra até 15 min), sem atrasar os outros. "Sincronizar este projeto", no app desktop, chama `hub.projects.sync { owner, repo }` (hub 1.35) junto com o `sync.now` dos ambientes: o hub busca só aquele projeto na hora, sem olhar o backoff, e a árvore é relida ao terminar. Num projeto Jira, o ambiente de sync envia o que leu ao hub antes de responder (ambiente 2.35).
 
 Os sinais são calculados a cada leitura, sem tabela própria (spec do gestor §5). O GitHub conta como sem sync depois de 3 × `gh_sync_interval_secs` sem sucesso ou com erro no último sync. Um projeto Jira (sincronizado pelo ambiente de sync, não pelo hub) dá `rastreador_sem_sync` quando não tem ambiente de sync, quando o último sync bem-sucedido relatado é mais velho que `tracker_sync_minutes` ou quando o último ciclo terminou com erro; o detalhe cita o ambiente e o erro. `disco_baixo` (um por volume, com os papéis que ele atende e quanto está livre) e `memoria_alta` vêm do último retrato dos recursos de cada ambiente e da máquina do próprio hub, lida a cada consulta (GB = 1024³ bytes); um retrato recebido há mais de `env_silent_critical_hours` (24 h) não gera sinal. A janela não é a `env_silent_hours`, porque o `ambiente_mudo` só aparece com pendências e o ambiente pode enviar o retrato a cada `[resources].report_interval_minutes`, acima de uma hora.
 
