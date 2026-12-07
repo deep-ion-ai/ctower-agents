@@ -1,6 +1,7 @@
 //! Atualização por build local (issues #90 e #181): um clone dedicado em
-//! `<data>/update/src` segue o ref configurado (`update_ref`). Aqui ficam a
-//! verificação, o estado (`state.json`) e o atualizador genérico
+//! `<data>/update/src` segue o canal configurado (`update_ref`): a última
+//! release publicada ([`RELEASE`], o padrão, #125) ou um ref do git. Aqui
+//! ficam a verificação, o estado (`state.json`) e o atualizador genérico
 //! ([`runner::Runner`]), usados pelo `ctower update` (ctowerd + ctower) e
 //! pelo `cthubd update` (cthubd).
 
@@ -34,6 +35,33 @@ use std::process::Command;
 
 /// Quantos commits novos listar na verificação.
 const MAX_COMMITS: usize = 20;
+
+/// `update_ref` do canal padrão (#125): a tag da última release publicada no
+/// GitHub (nem rascunho, nem pre-release), e não um ref com este nome. Uma
+/// branch chamada `release` se segue como `refs/heads/release`.
+pub const RELEASE: &str = "release";
+
+/// O `update_ref` nas mensagens do terminal.
+pub fn ref_label(git_ref: &str) -> &str {
+    if git_ref == RELEASE {
+        "release (a última publicada)"
+    } else {
+        git_ref
+    }
+}
+
+/// O que o `update_ref` segue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RefKind {
+    /// A última release publicada ([`RELEASE`]).
+    Release,
+    /// Uma branch: cada merge vira atualização.
+    Branch,
+    /// Uma tag ou um commit: não anda sozinho.
+    Fixed,
+}
 
 /// Versão e commit de um build.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +106,11 @@ pub struct Available {
     #[serde(rename = "ref")]
     #[cfg_attr(feature = "ts", ts(rename = "ref"))]
     pub git_ref: String,
+    /// O que o ref segue (#125). Ausente num daemon ou hub anterior ao canal
+    /// `release`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub ref_kind: Option<RefKind>,
     pub build: Build,
     pub relation: Relation,
     pub update_available: bool,
@@ -114,13 +147,29 @@ impl Source {
         self.dir.join("src")
     }
 
-    /// Clona, se preciso, e busca o ref. Devolve o commit dele.
+    /// Clona, se preciso, e busca o ref (no canal [`RELEASE`], a tag da
+    /// última release publicada). Devolve o commit dele.
     pub fn fetch(&self) -> Result<String> {
         if self.repo.is_empty() || self.git_ref.is_empty() {
             return Err(Error(
                 "update_repo e update_ref não podem ficar vazios".into(),
             ));
         }
+        // Antes do git: sem saber a release, não há o que buscar (e nunca cai
+        // para uma branch).
+        let target = if self.git_ref == RELEASE {
+            let repo = github_repo(&self.repo).ok_or_else(|| {
+                Error(format!(
+                    "update_ref = \"{RELEASE}\" precisa de um update_repo do GitHub; com {}, \
+                     aponte update_ref para uma branch ou tag",
+                    self.repo
+                ))
+            })?;
+            let tag = download::latest_release(&download::api(), &repo).map_err(Error)?;
+            format!("refs/tags/{tag}")
+        } else {
+            self.git_ref.clone()
+        };
         let src = self.src();
         if src.join(".git").exists() {
             // Respeita uma troca de `update_repo` no config.
@@ -132,13 +181,27 @@ impl Source {
                 .args(["clone", "--quiet", "--no-checkout", &self.repo])
                 .arg(&src))?;
         }
-        run(git(&src).args(["fetch", "--quiet", "--force", "origin", &self.git_ref]))?;
+        run(git(&src).args(["fetch", "--quiet", "--force", "origin", &target]))?;
         run(git(&src).args(["rev-parse", "FETCH_HEAD^{commit}"]))
+    }
+
+    /// O que o ref do último [`Source::fetch`] é, pelo `FETCH_HEAD`
+    /// (`<commit>\t\tbranch 'x' of <repo>`).
+    fn ref_kind(&self) -> RefKind {
+        if self.git_ref == RELEASE {
+            return RefKind::Release;
+        }
+        let head = std::fs::read_to_string(self.src().join(".git/FETCH_HEAD")).unwrap_or_default();
+        match head.lines().next() {
+            Some(l) if l.contains("\tbranch '") => RefKind::Branch,
+            _ => RefKind::Fixed,
+        }
     }
 
     /// Busca o ref e compara com `installed`.
     pub fn check(&self, installed: &Build, now_ms: i64) -> Result<Available> {
         let commit = self.fetch()?;
+        let ref_kind = Some(self.ref_kind());
         let src = self.src();
         let manifest = run(git(&src).args(["show", &format!("{commit}:Cargo.toml")]))?;
         let version = workspace_version(&manifest).unwrap_or_default();
@@ -158,6 +221,7 @@ impl Source {
         };
         Ok(Available {
             git_ref: self.git_ref.clone(),
+            ref_kind,
             build: Build { version, commit },
             update_available: matches!(
                 relation,
@@ -286,7 +350,16 @@ pub fn resolve_bin(name: &str) -> PathBuf {
         .unwrap_or_else(|| p.to_path_buf())
 }
 
-fn relation(src: &Path, installed: &str, remote: &str) -> Result<Relation> {
+/// `owner/repo` de um `update_repo` do GitHub (https ou ssh).
+pub(crate) fn github_repo(repo: &str) -> Option<String> {
+    let repo = repo.trim_end_matches('/').trim_end_matches(".git");
+    let (_, path) = repo.split_once("github.com")?;
+    let path = path.trim_start_matches([':', '/']);
+    let (owner, name) = path.split_once('/')?;
+    (!owner.is_empty() && !name.is_empty() && !name.contains('/')).then(|| path.to_string())
+}
+
+pub(crate) fn relation(src: &Path, installed: &str, remote: &str) -> Result<Relation> {
     if installed.is_empty() {
         return Ok(Relation::Unknown);
     }
@@ -497,6 +570,62 @@ mod tests {
         let a = src.check(&build(&dev), 0).unwrap();
         assert_eq!((a.relation, a.update_available), (Relation::Diverged, true));
         assert!(a.commits.is_empty());
+    }
+
+    #[test]
+    fn tipo_do_ref_seguido() {
+        let (_tmp, origin, src) = setup();
+        let c = commit(&origin, "0.1.0", "base");
+        sh(&origin, &["tag", "v0.1.0"]);
+        sh(&origin, &["tag", "-a", "estavel", "-m", "anotada"]);
+        sh(&origin, &["branch", "release"]);
+        for (r, kind) in [
+            ("main", RefKind::Branch),
+            ("refs/heads/release", RefKind::Branch),
+            ("v0.1.0", RefKind::Fixed),
+            ("estavel", RefKind::Fixed),
+            (c.as_str(), RefKind::Fixed),
+        ] {
+            let s = Source {
+                git_ref: r.into(),
+                ..src.clone()
+            };
+            assert_eq!(s.check(&build(&c), 0).unwrap().ref_kind, Some(kind), "{r}");
+        }
+    }
+
+    #[test]
+    fn repositorio_do_github() {
+        for r in [
+            "https://github.com/acme/web.git",
+            "https://github.com/acme/web/",
+            "git@github.com:acme/web.git",
+            "ssh://git@github.com/acme/web",
+        ] {
+            assert_eq!(github_repo(r).as_deref(), Some("acme/web"), "{r}");
+        }
+        for r in [
+            "/srv/ct",
+            "https://git.example.com/acme/web.git",
+            "https://github.company.example/acme/web",
+            "https://github.com/acme",
+        ] {
+            assert_eq!(github_repo(r), None, "{r}");
+        }
+    }
+
+    /// `release` fora do GitHub é erro: não cai para uma branch.
+    #[test]
+    fn release_fora_do_github() {
+        let (_tmp, origin, src) = setup();
+        commit(&origin, "0.1.0", "base");
+        let e = Source {
+            git_ref: RELEASE.into(),
+            ..src
+        }
+        .check(&build(""), 0)
+        .unwrap_err();
+        assert!(e.to_string().contains("update_repo do GitHub"), "{e}");
     }
 
     #[test]

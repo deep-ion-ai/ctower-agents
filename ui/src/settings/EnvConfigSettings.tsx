@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
-import type { ConfigItem, Phase } from "../protocol/gen";
+import type { Available, ConfigItem, Phase } from "../protocol/gen";
 import { useTower } from "../state/tower";
+import { RELEASE, branchWarning } from "../util/channel";
 
 // Chaves do config.toml editáveis pela UI (#365, métodos do #328):
 // `env.config.get` lista o valor em uso e o padrão; `env.config.set` grava e
@@ -87,13 +88,17 @@ export function useEnvConfig(env: string | undefined): EnvConfig {
 /** Item diferente do padrão (marcador de alterada). */
 export const configChanged = (i: ConfigItem | undefined) => !!i && String(i.value) !== String(i.default);
 
-/** Campo do canal (`update_ref`). */
-export function UpdateRefControl({ cfg }: { cfg: EnvConfig }) {
+/**
+ * Campo do canal (`update_ref`). Numa branch, avisa e oferece o canal
+ * `release` (#125), se o daemon o conhece (é o padrão dele).
+ */
+export function UpdateRefControl({ cfg, available }: { cfg: EnvConfig; available?: Available | null }) {
   const item = cfg.items?.update_ref;
   const current = item ? String(item.value) : "";
   const [ref, setRef] = useState(current);
   useEffect(() => setRef(current), [current]);
   const valid = validRef(ref.trim());
+  const warning = current ? branchWarning(current, available) : null;
   const commit = () => {
     if (valid && ref.trim() !== current) void cfg.set("update_ref", ref.trim());
     else if (!valid) setRef(current);
@@ -110,6 +115,17 @@ export function UpdateRefControl({ cfg }: { cfg: EnvConfig }) {
         onKeyDown={(e) => e.key === "Enter" && commit()}
       />
       {!valid && <span className="state-off hint">Nome de branch ou tag (sem espaços, ~ ^ : ? * [ \).</span>}
+      {warning && <span className="state-off hint">{warning}</span>}
+      {warning && item?.default === RELEASE && (
+        <button
+          type="button"
+          className="link-btn"
+          title="Só a última release publicada vira atualização"
+          onClick={() => void cfg.set("update_ref", RELEASE)}
+        >
+          Trocar para release
+        </button>
+      )}
       {cfg.setErrors.update_ref && (
         <span role="alert" className="state-off hint">
           {cfg.setErrors.update_ref}

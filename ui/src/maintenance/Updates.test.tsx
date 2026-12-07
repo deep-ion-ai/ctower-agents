@@ -102,6 +102,17 @@ test("mostra instalado, disponível, commits e sessões vivas", async () => {
   expect(within(mac).getByRole("button", { name: "Atualizar mac-mini" })).toBeDisabled();
 });
 
+test("canal numa branch avisa que cada merge vira atualização; na release, não (#125)", async () => {
+  const on = (ref: string, ref_kind: "branch" | "release") =>
+    status({ ref, available: { ...status().available!, ref, ref_kind } });
+  setup({ wsl: info("wsl", { update: on("develop", "branch") }), mac: info("mac", { update: on("release", "release") }) });
+  await screen.findAllByText("0.2.0 · 2222222 · 2 commit(s) novo(s)");
+  expect(row("ctower-agents (WSL)")).toHaveTextContent(
+    "Seguindo a branch develop: cada merge vira atualização. Para seguir só as releases publicadas, troque o canal para release",
+  );
+  expect(row("mac-mini")).not.toHaveTextContent("cada merge vira atualização");
+});
+
 test("atualizar acompanha as fases, a reconexão e confirma o commit novo", async () => {
   const infos = { wsl: info("wsl"), mac: info("mac", { update: status({ available: null }) }) };
   const { api, user } = setup(infos);

@@ -24,7 +24,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 /// Padrões de `DaemonConfig` das chaves editáveis.
-const DEFAULT_UPDATE_REF: &str = "main";
+const DEFAULT_UPDATE_REF: &str = ct_update::RELEASE;
 const DEFAULT_GH_SYNC: u64 = 180;
 
 /// Menor intervalo de sync aceito (além de `0`, desligado).
@@ -286,7 +286,7 @@ impl EnvConfig {
                     .map(str::trim)
                     .filter(|r| valid_ref(r))
                     .ok_or_else(|| {
-                        invalid("update_ref deve ser um nome de branch ou tag".into())
+                        invalid("update_ref deve ser release ou um nome de branch ou tag".into())
                     })?;
                 toml_edit::value(r)
             }

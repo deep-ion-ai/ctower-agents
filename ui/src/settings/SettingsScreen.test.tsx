@@ -304,9 +304,9 @@ test("busca pela chave do config.toml acha a configuração do ambiente", async 
 });
 
 /** `env.info` com o atualizador ligado e `env.config.get|set` em memória. */
-function withEnvConfig(api: FakeDaemonApi, ref = "main", secs = 180) {
+function withEnvConfig(api: FakeDaemonApi, ref = "main", secs = 180, refDefault = "main") {
   const items: Record<string, { key: string; value: string | number; default: string | number; configured: boolean }> = {
-    update_ref: { key: "update_ref", value: ref, default: "main", configured: ref !== "main" },
+    update_ref: { key: "update_ref", value: ref, default: refDefault, configured: ref !== refDefault },
     gh_sync_interval_secs: { key: "gh_sync_interval_secs", value: secs, default: 180, configured: secs !== 180 },
   };
   api
@@ -355,6 +355,26 @@ test("canal editável pelo env.config.set: vale ao sair do campo, recusa nome in
     expect(api.calls.filter((c) => c.method === "env.config.set").slice(-1)[0]?.params).toEqual({ key: "update_ref", value: "main" }),
   );
   await waitFor(() => expect(within(canal).queryByText("alterada")).not.toBeInTheDocument());
+});
+
+test("canal numa branch avisa e oferece release (#125)", async () => {
+  const { api, user } = setup(ENV);
+  withEnvConfig(api, "develop", 180, "release");
+  const canal = await screen.findByRole("region", { name: "Atualização: Canal" });
+  expect(await within(canal).findByText("Seguindo a branch develop: cada merge vira atualização.")).toBeInTheDocument();
+  await user.click(within(canal).getByRole("button", { name: "Trocar para release" }));
+  await waitFor(() => expect(within(canal).getByLabelText("Canal de atualização")).toHaveValue("release"));
+  expect(api.calls.find((c) => c.method === "env.config.set")?.params).toEqual({ key: "update_ref", value: "release" });
+  expect(within(canal).queryByText(/cada merge vira atualização/)).not.toBeInTheDocument();
+  expect(within(canal).queryByText("alterada")).not.toBeInTheDocument();
+});
+
+test("daemon sem o canal release: avisa da branch, sem oferecer a troca", async () => {
+  const { api } = setup(ENV);
+  withEnvConfig(api, "main");
+  const canal = await screen.findByRole("region", { name: "Atualização: Canal" });
+  expect(await within(canal).findByText(/Seguindo a branch main/)).toBeInTheDocument();
+  expect(within(canal).queryByRole("button", { name: "Trocar para release" })).not.toBeInTheDocument();
 });
 
 test("intervalo de sincronização: 0 ou ≥ 30, e o erro do daemon aparece no item", async () => {
