@@ -962,9 +962,7 @@ pub async fn serve(dirs: Dirs) -> Result<(), Box<dyn std::error::Error>> {
         // olha no mesmo instante, sem esperar o próprio ciclo (#341).
         let kick_on = |epic_runs: Arc<crate::epic_run::Engine>| {
             move |r: &[github::ProjectSync]| {
-                if r.iter()
-                    .any(|p| p.ok && (p.prs > 0 || p.status_changes > 0))
-                {
+                if github::wakes_epic_runs(r) {
                     epic_runs.kick();
                 }
             }

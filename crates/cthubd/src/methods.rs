@@ -60,6 +60,8 @@ pub const METHODS: &[MethodSpec] = &[
         scopes: UI,
     },
     MethodSpec { name: "hub.projects.impact", params: "{ owner: string; repo: string }", result: "DeleteImpact", scopes: UI },
+    // "Sincronizar este projeto" (#422): sync do hub com o GitHub, já.
+    MethodSpec { name: "hub.projects.sync", params: "{ owner: string; repo: string }", result: "HubProjectSync", scopes: UI },
     // Última release e entregas na base sem release, por projeto (#355).
     MethodSpec { name: "hub.projects.release", params: "null", result: "ProjectRelease[]", scopes: UI_WEB },
     MethodSpec { name: "hub.tree.get", params: "{ owner: string; repo: string }", result: "HubTree", scopes: UI_WEB },

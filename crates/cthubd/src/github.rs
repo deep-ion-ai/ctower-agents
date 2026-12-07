@@ -22,7 +22,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 /// `id`, `owner` e `repo` que o GitHub dá hoje a `slug` (`owner/repo`),
@@ -50,6 +50,8 @@ pub const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
 
 /// Resultado do sync de um projeto.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(rename = "HubProjectSync"))]
 pub struct ProjectSync {
     pub project_id: i64,
     pub ok: bool,
@@ -80,8 +82,19 @@ pub struct HubGithub {
     /// Projetos cujo repositório mudou de nome ou de dono no GitHub (#423):
     /// `project_id` → (`owner`, `repo`) de hoje, visto no último sync.
     moved: Mutex<HashMap<i64, (String, String)>>,
-    /// Uma sincronização por vez.
-    running: Mutex<()>,
+    /// Uma sincronização por vez em cada projeto: o pedido de um projeto
+    /// (#422) não espera o ciclo periódico passar pelos outros.
+    running: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
+    /// Projetos que falharam no ciclo periódico (#422): cada um espera o
+    /// próprio backoff.
+    backoff: Mutex<HashMap<i64, Backoff>>,
+}
+
+/// Falhas seguidas de um projeto no ciclo periódico.
+struct Backoff {
+    failures: u32,
+    /// Antes disso, o ciclo pula o projeto.
+    retry_at: Instant,
 }
 
 impl HubGithub {
@@ -99,7 +112,8 @@ impl HubGithub {
             hub_id: hub_id.to_string(),
             events,
             moved: Mutex::new(HashMap::new()),
-            running: Mutex::new(()),
+            running: Mutex::default(),
+            backoff: Mutex::default(),
         }
     }
 
@@ -274,11 +288,44 @@ impl HubGithub {
             .ok_or_else(|| format!("a branch {branch} não existe em {owner}/{repo}"))
     }
 
-    /// Todos os projetos do hub. A falha de um (no GitHub ou no `hub.db`)
-    /// não impede os outros: fica em `sync_state.last_error` e no resultado.
-    /// Síncrono: chame fora do runtime.
+    /// Todos os projetos do hub, inclusive os que esperam o backoff. A falha
+    /// de um (no GitHub ou no `hub.db`) não impede os outros: fica em
+    /// `sync_state.last_error` e no resultado. Síncrono: chame fora do
+    /// runtime.
     pub fn sync_all(&self) -> ct_ledger::Result<Vec<ProjectSync>> {
-        let _one = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let ids = self.cycle_projects()?;
+        self.sync_projects(ids)
+    }
+
+    /// Um ciclo periódico: como o [`Self::sync_all`], mas pula o projeto que
+    /// ainda espera o backoff das próprias falhas (#422). Síncrono: chame
+    /// fora do runtime.
+    pub fn sync_due(&self, interval: Duration) -> ct_ledger::Result<Vec<ProjectSync>> {
+        let mut ids = self.cycle_projects()?;
+        {
+            let mut b = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+            b.retain(|id, _| ids.contains(id));
+            let now = Instant::now();
+            ids.retain(|id| b.get(id).is_none_or(|x| x.retry_at <= now));
+        }
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(r) = self.sync_locked(id) else {
+                continue;
+            };
+            if !r.ok {
+                let mut b = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+                let failures = b.get(&id).map_or(0, |x| x.failures).saturating_add(1);
+                let retry_at = Instant::now() + next_delay(interval, failures);
+                b.insert(id, Backoff { failures, retry_at });
+            }
+            out.push(r);
+        }
+        Ok(out)
+    }
+
+    /// Início de um ciclo: vence as propostas antigas e lista os projetos.
+    fn cycle_projects(&self) -> ct_ledger::Result<Vec<i64>> {
         // Propostas pendentes há mais de 14 dias viram obsoletas (spec do
         // gestor §8.3), no mesmo ciclo periódico.
         if self.hub.lock().expire_proposals(ct_core::now_ms())? > 0 {
@@ -288,33 +335,14 @@ impl HubGithub {
         }
         // Projeto Jira não é sincronizado pelo hub: o espelho vem do
         // ambiente de sync (spec do Jira e GitLab §5.2).
-        let ids: Vec<i64> = self
+        Ok(self
             .hub
             .lock()
             .list_projects()?
             .iter()
             .filter(|p| p.tracker.kind() == ct_core::TrackerKind::Github)
             .map(|p| p.id)
-            .collect();
-        let mut out = Vec::new();
-        for project_id in ids {
-            let r = self.sync_one(project_id).unwrap_or_else(|e| ProjectSync {
-                project_id,
-                ok: false,
-                error: Some(e.to_string()),
-                ..ProjectSync::default()
-            });
-            if r.skipped {
-                continue;
-            }
-            // Sem UI conectada não há receptor: tudo bem.
-            let _ = self.events.send(json!({
-                "event": "hub_sync_status",
-                "data": { "project_id": project_id, "ok": r.ok, "error": r.error },
-            }));
-            out.push(r);
-        }
-        Ok(out)
+            .collect())
     }
 
     /// Um projeto: lê com lock curto, busca sem ele e aplica só se o
@@ -403,7 +431,7 @@ impl HubGithub {
     /// Uma rodada da consulta dirigida aos PRs em revisão da execução de
     /// épico ([`crate::epic_run::watch`], #403): sem execução ativa com PR
     /// aberto na `wip`, nenhuma consulta. Cada projeto com PR que deixou de
-    /// estar aberto passa pelo sync completo (um por vez com o periódico).
+    /// estar aberto passa pelo sync completo (um por vez em cada projeto).
     /// Síncrono: chame fora do runtime.
     pub fn watch_once(
         &self,
@@ -449,30 +477,67 @@ impl HubGithub {
         self.sync_projects(ids)
     }
 
-    /// O sync completo de cada projeto, um por vez com o periódico.
+    /// "Sincronizar este projeto" (#422): o sync completo de um projeto
+    /// GitHub, já, sem olhar o backoff. Se o cadastro muda durante a busca,
+    /// busca de novo. A falha vem em `ok` e `error`. Síncrono: chame fora do
+    /// runtime.
+    pub fn sync_now(&self, project_id: i64) -> ProjectSync {
+        for _ in 0..3 {
+            if let Some(r) = self.sync_locked(project_id) {
+                return r;
+            }
+        }
+        ProjectSync {
+            project_id,
+            error: Some("o cadastro do projeto mudou durante a busca; tente de novo".into()),
+            ..ProjectSync::default()
+        }
+    }
+
+    /// O sync completo de cada projeto.
     fn sync_projects(
         &self,
         ids: impl IntoIterator<Item = i64>,
     ) -> ct_ledger::Result<Vec<ProjectSync>> {
-        let mut out = Vec::new();
-        for project_id in ids {
-            let _one = self.running.lock().unwrap_or_else(|e| e.into_inner());
-            let r = self.sync_one(project_id).unwrap_or_else(|e| ProjectSync {
-                project_id,
-                ok: false,
-                error: Some(e.to_string()),
-                ..ProjectSync::default()
-            });
-            if r.skipped {
-                continue;
-            }
-            let _ = self.events.send(json!({
-                "event": "hub_sync_status",
-                "data": { "project_id": project_id, "ok": r.ok, "error": r.error },
-            }));
-            out.push(r);
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| self.sync_locked(id))
+            .collect())
+    }
+
+    /// O sync completo de um projeto, um por vez nele, com o aviso à UI.
+    /// `None` = descartado (`skipped`). O sucesso, de qualquer caminho, zera
+    /// o backoff do projeto.
+    fn sync_locked(&self, project_id: i64) -> Option<ProjectSync> {
+        let lock = Arc::clone(
+            self.running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(project_id)
+                .or_default(),
+        );
+        let _one = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let r = self.sync_one(project_id).unwrap_or_else(|e| ProjectSync {
+            project_id,
+            ok: false,
+            error: Some(e.to_string()),
+            ..ProjectSync::default()
+        });
+        if r.skipped {
+            return None;
         }
-        Ok(out)
+        if r.ok {
+            self.backoff
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&project_id);
+        }
+        // Sem UI conectada não há receptor: tudo bem.
+        let _ = self.events.send(json!({
+            "event": "hub_sync_status",
+            "data": { "project_id": project_id, "ok": r.ok, "error": r.error },
+        }));
+        Some(r)
     }
 
     /// Última release e entregas na base sem release (#355), depois do
@@ -618,7 +683,14 @@ pub fn encode_branch(b: &str) -> String {
         .collect()
 }
 
-/// Espera até o próximo ciclo: `interval` dobrando a cada falha seguida,
+/// O resultado pede um ciclo do motor da execução de épico: PR aplicado ou
+/// work item que mudou de status (#341).
+pub fn wakes_epic_runs(r: &[ProjectSync]) -> bool {
+    r.iter()
+        .any(|p| p.ok && (p.prs > 0 || p.status_changes > 0))
+}
+
+/// Espera até a próxima tentativa: `interval` dobrando a cada falha seguida,
 /// até `MAX_BACKOFF` (ou `interval`, se for maior).
 pub fn next_delay(interval: Duration, failures: u32) -> Duration {
     let cap = MAX_BACKOFF.max(interval);
@@ -628,8 +700,9 @@ pub fn next_delay(interval: Duration, failures: u32) -> Duration {
         .min(cap)
 }
 
-/// Sync logo após o boot e depois a cada `interval`, com backoff enquanto
-/// algum projeto falhar. `after` recebe o resultado de cada ciclo bem
+/// Sync logo após o boot e depois a cada `interval`. O projeto que falha
+/// espera o próprio backoff, sem atrasar os outros (#422); o ciclo inteiro
+/// só atrasa quando nem a lista de projetos foi lida. `after` recebe o resultado de cada ciclo bem
 /// lido (o motor da execução de épico acorda com PR novo ou mesclado, #341).
 pub fn spawn_periodic(
     sync: Arc<HubGithub>,
@@ -640,7 +713,7 @@ pub fn spawn_periodic(
         let mut failures = 0u32;
         loop {
             let s = Arc::clone(&sync);
-            let ok = match tokio::task::spawn_blocking(move || s.sync_all()).await {
+            let ok = match tokio::task::spawn_blocking(move || s.sync_due(interval)).await {
                 Ok(Ok(r)) => {
                     after(&r);
                     let changes: usize = r.iter().map(|p| p.status_changes).sum();
@@ -654,7 +727,7 @@ pub fn spawn_periodic(
                             p.error.as_deref().unwrap_or("")
                         );
                     }
-                    r.iter().all(|p| p.ok)
+                    true
                 }
                 Ok(Err(e)) => {
                     tracing::warn!("github: sync falhou: {e}");
@@ -1731,6 +1804,72 @@ mod tests {
         h.record_sync_error(a, "x").unwrap();
         assert!(h.sync_state(a).unwrap().is_none());
         assert!(h.sync_states().unwrap().iter().all(|s| s.project_id != a));
+    }
+
+    /// #422: o projeto com erro espera o próprio backoff e os outros seguem
+    /// em todo ciclo; o pedido sob demanda ignora o backoff e, com sucesso,
+    /// devolve o projeto ao ciclo.
+    #[test]
+    fn falha_de_um_projeto_nao_atrasa_os_outros() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = FakeGitHub::start("tok");
+        let bin = fake_gh(tmp.path(), "tok");
+        let client = GhClient::new(
+            GhConfig::new(&gh.url(), bin.to_str().unwrap())
+                .with_token_timeout(ct_gh::fake::FAKE_GH_TOKEN_TIMEOUT),
+        );
+        // `o/a` sem rotas: a busca falha com 404.
+        publica(&gh, "b");
+        let hub = dois_projetos();
+        let id = |r: &str| hub.lock().find_project("o", r).unwrap().unwrap().id;
+        let (a, b) = (id("a"), id("b"));
+        let (events, _rx) = broadcast::channel(64);
+        let sync = HubGithub::new(hub.clone(), client, "hub-id", events);
+        let ids = |r: &[ProjectSync]| r.iter().map(|p| (p.project_id, p.ok)).collect::<Vec<_>>();
+        let hora = Duration::from_secs(3600);
+
+        let mut r = ids(&sync.sync_due(hora).unwrap());
+        r.sort();
+        assert_eq!(r, vec![(a, false), (b, true)]);
+        for _ in 0..2 {
+            assert_eq!(ids(&sync.sync_due(hora).unwrap()), vec![(b, true)]);
+        }
+        // Sob demanda, ainda com erro: tenta já, e a espera continua.
+        let r = sync.sync_now(a);
+        assert!(!r.ok && r.error.is_some(), "{r:?}");
+        assert_eq!(ids(&sync.sync_due(hora).unwrap()), vec![(b, true)]);
+        // Consertado: o pedido funciona e o ciclo volta a incluir o projeto.
+        publica(&gh, "a");
+        assert!(sync.sync_now(a).ok);
+        assert_eq!(sync.sync_due(hora).unwrap().len(), 2);
+    }
+
+    /// #422: o pedido de um projeto não espera o sync de outro em andamento.
+    #[test]
+    fn sync_de_um_projeto_nao_espera_o_de_outro() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = FakeGitHub::start("tok");
+        let bin = fake_gh(tmp.path(), "tok");
+        let client = GhClient::new(
+            GhConfig::new(&gh.url(), bin.to_str().unwrap())
+                .with_token_timeout(ct_gh::fake::FAKE_GH_TOKEN_TIMEOUT),
+        );
+        publica(&gh, "b");
+        let hub = dois_projetos();
+        let id = |r: &str| hub.lock().find_project("o", r).unwrap().unwrap().id;
+        let (a, b) = (id("a"), id("b"));
+        let (events, _rx) = broadcast::channel(64);
+        let sync = Arc::new(HubGithub::new(hub.clone(), client, "hub-id", events));
+        // `a` "em andamento": o lock dele preso aqui.
+        let lock = Arc::clone(sync.running.lock().unwrap().entry(a).or_default());
+        let _preso = lock.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = Arc::clone(&sync);
+        std::thread::spawn(move || tx.send(s.sync_now(b)));
+        let r = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("não espera o outro");
+        assert!(r.ok, "{r:?}");
     }
 
     #[test]

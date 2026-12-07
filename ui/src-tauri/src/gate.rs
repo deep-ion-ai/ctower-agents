@@ -97,6 +97,7 @@ pub const HUB_METHODS: &[&str] = &[
     "hub.projects.move",
     "hub.projects.release",
     "hub.projects.rename",
+    "hub.projects.sync",
     "hub.projects.update",
     "hub.proposals.decide",
     "hub.proposals.list",

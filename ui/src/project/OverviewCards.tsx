@@ -95,10 +95,9 @@ export function ProjectHealthCard({ owner, repo, project }: { owner: string; rep
  * paleta (`runProjectSync`). Na web, o botão fica desabilitado com o motivo
  * (#26): o canal reverso recusa `sync.now` (spec do épico #205 §5.2).
  *
- * Na visão do hub de um projeto GitHub, o que muda na hora é o espelho do
- * ambiente (issues, PRs e os gatilhos de status, que chegam ao hub no envio
- * seguinte, em segundos); o espelho do próprio hub segue o ciclo periódico
- * dele. Num projeto Jira, o ambiente de sync é a fonte do espelho do hub.
+ * Na visão do hub de um projeto GitHub, o hub também busca na hora
+ * (`hub.projects.sync`, #422). Num projeto Jira, o ambiente de sync é a
+ * fonte do espelho do hub e envia o que leu antes de responder.
  */
 export function ProjectSyncCard({ info }: { info: ProjectSyncInfo }) {
   const { api, web } = useTower();

@@ -97,9 +97,9 @@ pub(crate) fn rename(
         renamed.rev
     );
     // Relê o espelho (links das issues e dos PRs) sem esperar o ciclo.
-    let key = ct_ledger::project_key(&new_owner, &new_repo);
+    let id = renamed.project.id;
     std::thread::spawn(move || {
-        if let Err(e) = gh.merge_seen(&[key]) {
+        if let Some(e) = gh.sync_now(id).error {
             tracing::warn!("github: sync depois da troca de repositório falhou: {e}");
         }
     });

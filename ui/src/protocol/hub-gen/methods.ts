@@ -28,6 +28,7 @@ import type { HubInfo } from "./HubInfo";
 import type { HubPlanAccounts } from "./HubPlanAccounts";
 import type { HubPrFeedback } from "./HubPrFeedback";
 import type { HubProject } from "./HubProject";
+import type { HubProjectSync } from "./HubProjectSync";
 import type { HubProjectView } from "./HubProjectView";
 import type { HubProposal } from "./HubProposal";
 import type { HubProposals } from "./HubProposals";
@@ -76,6 +77,7 @@ export const HUB_METHOD_SCOPES = {
     "hub.projects.rename",
     "hub.projects.delete",
     "hub.projects.impact",
+    "hub.projects.sync",
     "hub.projects.release",
     "hub.tree.get",
     "hub.dashboard.get",
@@ -247,6 +249,7 @@ export interface HubMethods {
   "hub.projects.rename": { params: { owner: string; repo: string; new_owner: string; new_repo: string }; result: ProjectRenamed };
   "hub.projects.delete": { params: { owner: string; repo: string; confirm?: boolean | null }; result: ProjectDeleted };
   "hub.projects.impact": { params: { owner: string; repo: string }; result: DeleteImpact };
+  "hub.projects.sync": { params: { owner: string; repo: string }; result: HubProjectSync };
   "hub.projects.release": { params: null; result: ProjectRelease[] };
   "hub.tree.get": { params: { owner: string; repo: string }; result: HubTree };
   "hub.dashboard.get": { params: null; result: HubDashboard };

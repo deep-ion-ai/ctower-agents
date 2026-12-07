@@ -49,7 +49,7 @@ function setup(protocol: string, screenName: "project" | "hub" = "project") {
 }
 
 test("troca com o nome que o hub viu no GitHub e volta ao índice com a mensagem", async () => {
-  const { api, user } = setup("1.35");
+  const { api, user } = setup("1.36");
   const card = await screen.findByRole("region", { name: "Trocar repositório" });
   expect(await within(card).findByText("acme-org/acme-web")).toBeInTheDocument();
   await user.click(within(card).getByRole("button", { name: "Trocar repositório…" }));
@@ -60,13 +60,13 @@ test("troca com o nome que o hub viu no GitHub e volta ao índice com a mensagem
 });
 
 test("hub anterior não mostra a troca", async () => {
-  setup("1.34");
+  setup("1.35");
   await screen.findByRole("region", { name: "Trabalho em andamento" });
   expect(screen.queryByRole("region", { name: "Trocar repositório" })).toBeNull();
 });
 
 test("o aviso do hub leva à troca", async () => {
-  const { user } = setup("1.35", "hub");
+  const { user } = setup("1.36", "hub");
   await user.click(await screen.findByRole("button", { name: "Trocar repositório" }));
   expect(await screen.findByRole("region", { name: "Trocar repositório" })).toBeInTheDocument();
 });

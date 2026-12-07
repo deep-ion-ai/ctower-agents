@@ -8,7 +8,7 @@ import { keyOf } from "./form";
 import type { SettingsRun } from "./run";
 
 /** Hub que sabe trocar o repositório (`hub.projects.rename`, #423). */
-export const RENAME_PROTOCOL = "1.35";
+export const RENAME_PROTOCOL = "1.36";
 
 /** `owner/repo` de um texto, que pode ser a URL do GitHub. */
 export function parseRepo(text: string): { owner: string; repo: string } | null {

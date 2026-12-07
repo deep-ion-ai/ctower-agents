@@ -98,6 +98,7 @@ export type { HubLocation } from "./HubLocation";
 export type { HubPlanAccounts } from "./HubPlanAccounts";
 export type { HubPrFeedback } from "./HubPrFeedback";
 export type { HubProject } from "./HubProject";
+export type { HubProjectSync } from "./HubProjectSync";
 export type { HubProjectView } from "./HubProjectView";
 export type { HubProposal } from "./HubProposal";
 export type { HubProposals } from "./HubProposals";

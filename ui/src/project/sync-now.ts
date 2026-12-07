@@ -1,17 +1,19 @@
 // "Sincronizar este projeto" de qualquer lugar (#90): o cartão "Buscar
 // issues", o cabeçalho do projeto, o menu da lista de Projetos e a paleta
-// usam o mesmo plano (`syncPlan`), o mesmo `sync.now { project_id }` e o
-// mesmo feedback (`syncFeedback`). O andamento e o último resultado de cada
+// usam o mesmo plano (`syncPlan`), o mesmo `sync.now { project_id }`, o
+// mesmo `hub.projects.sync` (projeto GitHub na visão do hub, #422) e o mesmo
+// feedback (`syncFeedback`). O andamento e o último resultado de cada
 // projeto ficam num store de módulo: disparado da lista ou da paleta, o
 // cartão e o cabeçalho mostram o mesmo "Buscando issues…" e o resultado.
 import { useSyncExternalStore } from "react";
 import type { SyncState } from "../protocol/gen";
 import type { Screen } from "../state/nav";
 import type { Tower } from "../state/tower";
+import { errorKind, toApiError } from "../api/errors";
 import { isJira } from "../hub/tracker";
 import { changeLabel } from "../util/item";
 import { hubClones, localClone, type Clone } from "./clones";
-import { pickSync, syncFeedback, syncPlan, type SyncOutcome, type SyncPlan } from "./overview";
+import { pickSync, syncFeedback, syncPlan, type HubOutcome, type SyncOutcome, type SyncPlan } from "./overview";
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
@@ -58,6 +60,12 @@ export interface ProjectSyncInfo {
   change: string;
   /** Estado da última rodada (o pior entre hub e ambientes); `null` = sem dado. */
   state: SyncState | null;
+  /**
+   * De onde a árvore do hub é atualizada (#422): o próprio hub (projeto
+   * GitHub, `hub.projects.sync`), o envio do ambiente de sync (`"env"`,
+   * Jira) ou `null` na visão local.
+   */
+  hub: { owner: string; repo: string } | "env" | null;
 }
 
 const envSync = (t: Src, c: Clone): SyncState | null =>
@@ -81,6 +89,7 @@ export function projectSyncInfo(t: Src, a: SyncAddr): ProjectSyncInfo {
       plan: syncPlan(c ? [c] : [], null),
       change: changeLabel(project),
       state: t.dashboards[a.env]?.sync.find((x) => x.project_id === a.projectId) ?? null,
+      hub: null,
     };
   }
   const { hub } = t;
@@ -103,6 +112,7 @@ export function projectSyncInfo(t: Src, a: SyncAddr): ProjectSyncInfo {
     plan: syncPlan(clones, jira),
     change: changeLabel(project),
     state: pickSync([view?.sync, ...clones.map((c) => envSync(t, c))]),
+    hub: jira ? "env" : hp ? { owner: hp.gh_owner, repo: hp.gh_repo } : null,
   };
 }
 
@@ -110,9 +120,11 @@ export function projectSyncInfo(t: Src, a: SyncAddr): ProjectSyncInfo {
 export interface SyncRun {
   busy: boolean;
   msg: { text: string; error: boolean } | null;
+  /** Quantos pedidos já terminaram: ao mudar, a tela relê a árvore do hub (#422). */
+  done: number;
 }
 
-const IDLE: SyncRun = { busy: false, msg: null };
+const IDLE: SyncRun = { busy: false, msg: null, done: 0 };
 const runs = new Map<string, SyncRun>();
 const listeners = new Set<() => void>();
 
@@ -135,30 +147,46 @@ export function useSyncRun(key: string): SyncRun {
   );
 }
 
+/** `hub.projects.sync`; num hub (ou app) sem o método, `"old"`. */
+function hubSync(api: Pick<Tower["api"], "hubCall">, p: { owner: string; repo: string }): Promise<HubOutcome> {
+  return api.hubCall("hub.projects.sync", p).then(
+    (result): HubOutcome => ({ result }),
+    (e): HubOutcome => (errorKind(e) === "method_not_found" ? "old" : { error: toApiError(e).message }),
+  );
+}
+
 /**
- * `sync.now` com o `project_id` em cada ambiente do plano, com o resultado
+ * `sync.now` com o `project_id` em cada ambiente do plano e, junto, o sync
+ * do próprio hub (projeto GitHub na visão do hub, #422), com o resultado
  * ou o erro de cada um (`syncFeedback`). Um segundo pedido enquanto o
  * primeiro roda é ignorado. Sem ambiente no plano, o feedback é o motivo.
  */
-export async function runProjectSync(api: Pick<Tower["api"], "call">, info: ProjectSyncInfo): Promise<SyncRun["msg"]> {
-  if (runs.get(info.key)?.busy) return null;
+export async function runProjectSync(
+  api: Pick<Tower["api"], "call" | "hubCall">,
+  info: ProjectSyncInfo,
+): Promise<SyncRun["msg"]> {
+  const { busy, done } = runs.get(info.key) ?? IDLE;
+  if (busy) return null;
   if (info.plan.targets.length === 0) {
     const msg = { text: info.plan.reason ?? "Nenhum ambiente conectado tem este projeto.", error: true };
-    setRun(info.key, { busy: false, msg });
+    setRun(info.key, { busy: false, msg, done });
     return msg;
   }
-  setRun(info.key, { busy: true, msg: null });
-  const outcomes = await Promise.all(
-    info.plan.targets.map(
-      (x): Promise<SyncOutcome> =>
-        api.call(x.env, "sync.now", { project_id: x.projectId }).then(
-          (result) => ({ name: x.name, result }),
-          (e) => ({ name: x.name, error: e instanceof Error ? e.message : String(e) }),
-        ),
+  setRun(info.key, { busy: true, msg: null, done });
+  const [hub, outcomes] = await Promise.all([
+    info.hub && info.hub !== "env" ? hubSync(api, info.hub) : info.hub,
+    Promise.all(
+      info.plan.targets.map(
+        (x): Promise<SyncOutcome> =>
+          api.call(x.env, "sync.now", { project_id: x.projectId }).then(
+            (result) => ({ name: x.name, result }),
+            (e) => ({ name: x.name, error: e instanceof Error ? e.message : String(e) }),
+          ),
+      ),
     ),
-  );
-  const msg = syncFeedback(outcomes, info.change);
-  setRun(info.key, { busy: false, msg });
+  ]);
+  const msg = syncFeedback(outcomes, info.change, hub);
+  setRun(info.key, { busy: false, msg, done: done + 1 });
   return msg;
 }
 
