@@ -60,6 +60,6 @@ Versão 1.x, com o hub, os ambientes, o app de macOS e a UI web completos; a ver
 
 ## Contribuir, licença e segurança
 
-- Contribuições são bem-vindas: veja [CONTRIBUTING.md](CONTRIBUTING.md).
+- Ideias são bem-vindas em [Discussions](https://github.com/deep-ion-ai/ctower-agents/discussions/categories/ideas); issues e PRs são só de colaboradores. Veja o fluxo em [CONTRIBUTING.md](CONTRIBUTING.md).
 - Código aberto sob a licença [Apache-2.0](LICENSE).
 - Vulnerabilidades: siga o [SECURITY.md](SECURITY.md), sem abrir issue pública.
