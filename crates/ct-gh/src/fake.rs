@@ -35,6 +35,8 @@ struct State {
     posted: Vec<(String, Value)>,
     /// `GET` que responde `302` para outro caminho deste servidor.
     redirects: HashMap<String, String>,
+    /// Repositórios renomeados (`owner/repo` antigo → novo).
+    renamed: HashMap<String, String>,
     /// Texto servido sem exigir token (o endereço temporário do log).
     raw: HashMap<String, String>,
     /// Respostas do `POST /graphql`: (variáveis esperadas, resposta).
@@ -138,6 +140,16 @@ impl FakeGitHub {
             .insert(path.to_string(), to.to_string());
     }
 
+    /// O repositório `from` (`owner/repo`) passou a ser `to`: como no GitHub,
+    /// o caminho antigo responde `301` na leitura e `307` na escrita (#423).
+    pub fn rename_repo(&self, from: &str, to: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .renamed
+            .insert(from.to_string(), to.to_string());
+    }
+
     /// Publica `text` em `path` como texto, sem exigir token (como o
     /// endereço temporário para onde o GitHub redireciona o log).
     pub fn set_text(&self, path: &str, text: &str) {
@@ -231,6 +243,14 @@ fn out_addr(stream: &TcpStream) -> String {
         .unwrap_or_default()
 }
 
+/// O caminho novo de `path`, se ele é de um repositório renomeado.
+fn renamed_path(renamed: &HashMap<String, String>, path: &str) -> Option<String> {
+    renamed.iter().find_map(|(from, to)| {
+        let rest = path.strip_prefix(&format!("/repos/{from}"))?;
+        (rest.is_empty() || rest.starts_with(['/', '?'])).then(|| format!("/repos/{to}{rest}"))
+    })
+}
+
 fn etag_of(v: &Value) -> String {
     let mut h = DefaultHasher::new();
     v.to_string().hash(&mut h);
@@ -292,6 +312,11 @@ fn handle(stream: TcpStream, st: &Mutex<State>) -> std::io::Result<()> {
         } else if let Some(to) = s.redirects.get(&path) {
             let loc = format!("http://{}{to}", out_addr(&stream));
             (302, vec![("Location".to_string(), loc)], String::new())
+        } else if let Some(to) = renamed_path(&s.renamed, &path) {
+            let loc = format!("http://{}{to}", out_addr(&stream));
+            let code = if method == "GET" { 301 } else { 307 };
+            let body = json!({ "message": "Moved Permanently", "url": loc }).to_string();
+            (code, vec![("Location".to_string(), loc)], body)
         } else if method == "DELETE" {
             let read = path.replace("/git/refs/", "/git/ref/");
             let a = s.routes.remove(&path).is_some();

@@ -51,6 +51,7 @@ import type { MorningDigest } from "./MorningDigest";
 import type { ProjectAdded } from "./ProjectAdded";
 import type { ProjectDeleted } from "./ProjectDeleted";
 import type { ProjectRelease } from "./ProjectRelease";
+import type { ProjectRenamed } from "./ProjectRenamed";
 import type { ProposalDecided } from "./ProposalDecided";
 import type { PushRemoved } from "./PushRemoved";
 import type { PushTestResult } from "./PushTestResult";
@@ -73,6 +74,7 @@ export const HUB_METHOD_SCOPES = {
     "hub.projects.add",
     "hub.projects.update",
     "hub.projects.move",
+    "hub.projects.rename",
     "hub.projects.delete",
     "hub.projects.impact",
     "hub.projects.sync",
@@ -244,6 +246,7 @@ export interface HubMethods {
   "hub.projects.add": { params: { [key: string]: unknown }; result: ProjectAdded };
   "hub.projects.update": { params: { owner: string; repo: string; [key: string]: unknown }; result: HubProject };
   "hub.projects.move": { params: { owner: string; repo: string; before?: { owner: string; repo: string } | null; after?: { owner: string; repo: string } | null }; result: HubProject };
+  "hub.projects.rename": { params: { owner: string; repo: string; new_owner: string; new_repo: string }; result: ProjectRenamed };
   "hub.projects.delete": { params: { owner: string; repo: string; confirm?: boolean | null }; result: ProjectDeleted };
   "hub.projects.impact": { params: { owner: string; repo: string }; result: DeleteImpact };
   "hub.projects.sync": { params: { owner: string; repo: string }; result: HubProjectSync };

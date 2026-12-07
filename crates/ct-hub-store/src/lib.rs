@@ -45,6 +45,7 @@ mod proposals;
 mod push;
 mod release;
 mod releases;
+mod rename;
 mod rules;
 mod tracker;
 mod views;
@@ -108,6 +109,7 @@ pub use proposals::{
     HubProposal, HubProposals, NewProposal, ProposalDecided, ProposalFilter, PROPOSAL_PENDING_MAX,
     PROPOSAL_TTL_MS,
 };
+pub use rename::ProjectRenamed;
 pub use rules::{
     HubRuleVersion, HubRules, HubRulesHistory, HubRulesProposal, HubRulesProposals,
     RulesProposalFilter,
@@ -1142,6 +1144,17 @@ ALTER TABLE epic_run ADD COLUMN integration_pr_floor INTEGER;
     r#"
 ALTER TABLE issue_cache ADD COLUMN body_hash TEXT;
 "#,
+    // 55: nomes anteriores do repositório de um projeto (#423), em
+    // minúsculas como `project.key`. `rev` = `config_rev` da troca.
+    r#"
+CREATE TABLE project_alias (
+  key        TEXT PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES project(id),
+  rev        INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX project_alias_project_idx ON project_alias(project_id);
+"#,
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1697,7 +1710,9 @@ impl Hub {
         let mut out = IngestResult::default();
         let mut states: std::collections::HashMap<String, ProjectState> = Default::default();
         for e in entries {
-            let key = match self.route(&e.change)? {
+            // Nome anterior do repositório (#423): vale o projeto de hoje.
+            let change = self.canonical(&e.change)?;
+            let key = match self.route(&change)? {
                 Route::Project(k) => k,
                 Route::Ignore => {
                     out.ignored += 1;
@@ -1714,15 +1729,15 @@ impl Hub {
             };
             match state {
                 ProjectState::Live => {
-                    if self.apply(env_id, &e.change)? {
+                    if self.apply(env_id, &change)? {
                         out.applied += 1;
-                        if matches!(e.change, SyncChange::RulesProposal(_)) {
+                        if matches!(*change, SyncChange::RulesProposal(_)) {
                             out.rules_proposals += 1;
                         }
-                        if matches!(e.change, SyncChange::PrMirror(_)) {
+                        if matches!(*change, SyncChange::PrMirror(_)) {
                             out.pr_mirrors += 1;
                         }
-                        if matches!(&e.change, SyncChange::Event(ev)
+                        if matches!(&*change, SyncChange::Event(ev)
                             if ev.kind == ct_core::guard::PR_MERGE_SEEN_EVENT)
                             && !out.pr_merges_seen.contains(&key)
                         {
@@ -5812,7 +5827,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, HUB_MIGRATIONS.len() as i64);
-        assert_eq!(v, 54);
+        assert_eq!(v, 55);
         let k = hub.env_pubkey("env-nb").unwrap().unwrap();
         assert_eq!(k.pubkey, "age1chave");
         assert_eq!(k.delivered.as_deref(), Some("age1chave"));

@@ -142,6 +142,48 @@ pub fn ensure_checkout(
     Ok(())
 }
 
+/// O repositório foi trocado no hub (#423): se o `origin` do clone no GitHub
+/// ainda é um dos nomes anteriores (`owner/repo`, minúsculas), passa a ser
+/// `owner/repo`, com o mesmo protocolo. Pasta ausente, sem `origin` ou de
+/// outro repositório fica como está: quem confere é o [`ensure_checkout`].
+/// Devolve se trocou.
+pub fn follow_renamed_origin(
+    owner: &str,
+    repo: &str,
+    previous: &[String],
+    repo_path: &str,
+) -> Result<bool, CheckoutError> {
+    let path = Path::new(repo_path);
+    if previous.is_empty() || !path.exists() {
+        return Ok(false);
+    }
+    let Some(url) = ct_git::origin_url(path).ok().flatten() else {
+        return Ok(false);
+    };
+    let Some(cur) = repo_from_url(&url).filter(|r| {
+        r.host == "github.com" && previous.iter().any(|p| p.eq_ignore_ascii_case(&r.path))
+    }) else {
+        return Ok(false);
+    };
+    let Some(at) = url
+        .to_ascii_lowercase()
+        .rfind(&cur.path.to_ascii_lowercase())
+    else {
+        return Ok(false);
+    };
+    let new = format!(
+        "{}{owner}/{repo}{}",
+        &url[..at],
+        &url[at + cur.path.len()..]
+    );
+    ct_git::set_origin_url(path, &new).map_err(|e| {
+        CheckoutError::Invalid(format!(
+            "não foi possível trocar o origin de {repo_path} para {owner}/{repo}: {e}"
+        ))
+    })?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,6 +385,45 @@ mod tests {
                 Ok(()),
                 "{url}"
             );
+        }
+    }
+
+    /// #423: o `origin` com o nome anterior passa ao novo, no mesmo
+    /// protocolo, e o worktree o enxerga; o de outro repositório fica.
+    #[test]
+    fn origin_segue_o_repositorio_trocado() {
+        let tmp = tempfile::tempdir().unwrap();
+        let antes = ["acme/app".to_string()];
+        for (i, (url, want)) in [
+            (
+                "git@github.com:Acme/App.git",
+                "git@github.com:acme-org/acme-web.git",
+            ),
+            (
+                "https://github.com/acme/app",
+                "https://github.com/acme-org/acme-web",
+            ),
+            (
+                "https://github.com/acme/outro.git",
+                "https://github.com/acme/outro.git",
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let dir = tmp.path().join(format!("r{i}"));
+            repo(&dir, Some(url));
+            git_in(&dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+            let wt = tmp.path().join(format!("wt{i}"));
+            git_in(
+                &dir,
+                &["worktree", "add", "-q", "-b", "x", wt.to_str().unwrap()],
+            );
+            let p = dir.to_str().unwrap();
+            let moved = follow_renamed_origin("acme-org", "acme-web", &antes, p).unwrap();
+            assert_eq!(moved, url != want, "{url}");
+            assert_eq!(ct_git::origin_url(&wt).unwrap().as_deref(), Some(*want));
+            assert!(!follow_renamed_origin("acme-org", "acme-web", &antes, p).unwrap());
         }
     }
 

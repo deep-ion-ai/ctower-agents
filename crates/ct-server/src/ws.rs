@@ -3291,6 +3291,7 @@ mod tests {
                         autonomy_runner: false,
                         approval: Default::default(),
                         release: Default::default(),
+                        previous: Vec::new(),
                         owner: "deep-ion-ai".into(),
                         repo: "demo".into(),
                         name: "demo".into(),
