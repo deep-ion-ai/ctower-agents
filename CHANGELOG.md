@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.14.0](https://github.com/deep-ion-ai/ctower-agents/compare/v1.13.1...v1.14.0) (2026-12-07)
+
+
+### Features
+
+* **hub:** trocar o repositório de um projeto já cadastrado, sem perder o histórico ([67d6719](https://github.com/deep-ion-ai/ctower-agents/commit/67d671933adb00a3413e1f0e12fbf5e36cdaecfa))
+* **hub:** trocar o repositório de um projeto já cadastrado, sem perder o histórico ([e8bbeaf](https://github.com/deep-ion-ai/ctower-agents/commit/e8bbeaf3f9339a83fa2c20d0aed2fff88b9aaa23)), closes [#423](https://github.com/deep-ion-ai/ctower-agents/issues/423)
+
+
+### Bug Fixes
+
+* **hub:** "Sincronizar este projeto" atualiza a árvore do hub na hora ([19c4899](https://github.com/deep-ion-ai/ctower-agents/commit/19c48996275c371c55d0a46a6c62b7979de9832c))
+* **hub:** "Sincronizar este projeto" atualiza a árvore do hub na hora ([67b25fb](https://github.com/deep-ion-ai/ctower-agents/commit/67b25fb4e547e888317af4e078d998a329b8710a)), closes [#422](https://github.com/deep-ion-ai/ctower-agents/issues/422)
+* **scripts:** protocolo de sync 1.1 na migração e no teste do provision ([ed6f025](https://github.com/deep-ion-ai/ctower-agents/commit/ed6f025b18c5268bff633b3aa943ba92e547d3bb)), closes [#423](https://github.com/deep-ion-ai/ctower-agents/issues/423)
+
 ## [1.13.1](https://github.com/deep-ion-ai/ctower-agents/compare/v1.13.0...v1.13.1) (2026-12-04)
 
 
