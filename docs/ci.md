@@ -47,6 +47,28 @@ gh workflow run ui --ref <branch>
 
 O job `processos` do `ci.yml` roda `scripts/lint-processos.sh` em todo PR. Ele falha com `Command::new` fora de `crates/ct-proc` e `crates/ct-pty` e da lista de exceções do próprio script (cada uma com o motivo). Todo processo do daemon sai por `ct_proc` (prazo, `stdin` nulo, sessão e grupo próprios); o git passa por `ct_git`, com prazos em `git_local_timeout_secs` e `git_network_timeout_secs` (`docs/ambiente.md`). Código de teste (`tests/` e o trecho depois de `#[cfg(test)]`) fica de fora. Uma exceção sem `Command::new` também falha, para a lista não envelhecer.
 
+## Varredura de segredos
+
+O job `segredos` do `ci.yml` roda em todo PR e em todo push na `develop`, em qualquer escopo (inclusive no PR de release), e falha se o diff trouxer um segredo ou um dado de outro projeto. Ele usa o [gitleaks](https://github.com/gitleaks/gitleaks) do release oficial, com versão e sha256 fixos no `scripts/segredos.sh`, roda com `contents: read`, sem nenhum secret, e não deixa o token do checkout no clone.
+
+- **O que é varrido:** só os commits novos (`base..head` do PR, `before..sha` do push). No disparo manual (`workflow_dispatch`), o histórico todo. O valor do achado sai mascarado no log (o repositório é público).
+- **Regras do gitleaks:** as padrão (tokens do GitHub, GitLab, Anthropic, chaves privadas etc.).
+- **Regras do projeto** (`.gitleaks.toml`), alinhadas à regra "nada de dados de outros projetos":
+
+  | Regra | Barra | Passa |
+  |---|---|---|
+  | `ctower-customfield-fora-da-lista` | `customfield_NNNNN` | só os IDs fictícios da lista na regra |
+  | `ctower-email-fora-de-exemplo` | e-mail | `example.com`, `exemplo.com` (e subdomínios), TLDs reservados (`.test`, `.local`, `.invalid`, `.example`), `git@github.com`, `@users.noreply.github.com`, `noreply@anthropic.com` |
+  | `ctower-host-fora-da-lista` | URL `http(s)://` com nome com ponto ou IPv4 | os domínios de exemplo acima, `127.0.0.1`, as faixas de teste `192.0.2.x` e `10.0.0.x` e os serviços públicos da lista na regra (GitHub, GitLab, claude.ai, Anthropic etc.) |
+
+  Nomes de um rótulo só (`http://hub:8080`) não são varridos.
+- **Falso positivo:** vai para uma exceção versionada, revisada no PR. Valor fictício de fixture: uma linha em `regexes` (da regra, ou do allowlist de tokens fictícios). Achado de commit antigo: o fingerprint (impresso no log do achado) numa linha do `.gitleaksignore`. Nunca desligue o job nem use `[skip ci]`.
+- **Rodar local:** `bash scripts/segredos.sh` varre o histórico todo; `bash scripts/segredos.sh origin/develop..HEAD`, só a sua branch. Fora do Linux x86_64, aponte `GITLEAKS_BIN` para um gitleaks 8.30.1.
+- **Testes das regras:** `bash scripts/test-segredos.sh` (roda também no job) prova, num repositório temporário, que um token, um `customfield_` fora da lista, um e-mail e um host de terceiros falham e que valores de exemplo passam.
+- **Atualizar o gitleaks:** troque `GITLEAKS_VERSION` e `GITLEAKS_SHA256_LINUX_X64` no `scripts/segredos.sh` (o sha256 está no `*_checksums.txt` do release).
+
+Para o job bloquear o merge, marque `segredos` como check obrigatório na proteção da `develop` (Settings → Branches).
+
 ## App de teste de uma branch
 
 Para testar o app de uma branch antes do merge (ex.: a de um épico), sem criar tag nem release:
