@@ -474,3 +474,40 @@ fn canal_padrao_segue_so_a_release_publicada() {
     assert!(u.read("bin/ctowerd").contains("old"));
     assert_eq!(u.read("systemctl.log"), "");
 }
+
+/// #125: no repositório que exige login (404 sem token), a última release
+/// vem do `gh` autenticado.
+#[test]
+fn release_de_repositorio_privado_vem_do_gh() {
+    let env = Env::new();
+    let c1 = commit(&env.origin, "0.1.0", "primeiro");
+    let p = env.tmp.path();
+    let origin = p.join("github.com/acme/privado");
+    std::fs::create_dir_all(origin.parent().unwrap()).unwrap();
+    std::fs::rename(&env.origin, &origin).unwrap();
+    git(&origin, &["tag", "v0.1.0"]);
+    std::fs::write(
+        p.join("config/config.toml"),
+        format!("update_repo = \"{}\"\n", origin.display()),
+    )
+    .unwrap();
+    // A API falsa só conhece o acme/web: aqui responde 404.
+    let api = fake_api(p.join("latest"));
+    std::fs::create_dir_all(p.join("path")).unwrap();
+    let port = env.daemon(&c1);
+    let check = |gh: &str| {
+        script(&p.join("path/gh"), gh);
+        let path = std::env::var("PATH").unwrap();
+        env.ctower(port)
+            .args(["update", "--check"])
+            .env("CTOWER_UPDATE_API", &api)
+            .env("PATH", format!("{}:{path}", p.join("path").display()))
+            .assert()
+    };
+    check(r#"[ "$*" = "api repos/acme/privado/releases/latest" ] && echo '{"tag_name":"v0.1.0"}'"#)
+        .success()
+        .stdout(contains("Em dia."));
+    check("echo 'HTTP 404: Not Found' >&2; exit 1")
+        .failure()
+        .stderr(contains("gh api falhou (saída 1): HTTP 404: Not Found"));
+}
