@@ -171,3 +171,20 @@ jobs:
           cargo test -p cthubd --features ts --locked export_ts
           git add -N ui/src/protocol/gen ui/src/protocol/hub-gen
           git diff --exit-code ui/src/protocol/gen ui/src/protocol/hub-gen
+
+  # Check estável do rust para o ruleset da develop (docs/ci.md, issue #121).
+  # Os nomes da matriz ("rust (linux)", "rust (macos)") não existem quando o job
+  # é pulado, e um check exigido que não aparece deixa o PR pendente para sempre.
+  # Passa com o rust verde ou pulado; falha se ele ou o changes falhar ou for
+  # cancelado.
+  rust-ok:
+    needs: [changes, rust]
+    if: always()
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_LINUX || '"ubuntu-22.04"') }}
+    steps:
+      - env:
+          CHANGES: ${{ needs.changes.result }}
+          RUST: ${{ needs.rust.result }}
+        run: |
+          echo "changes: $CHANGES; rust: $RUST"
+          [ "$CHANGES" = success ] && { [ "$RUST" = success ] || [ "$RUST" = skipped ]; }

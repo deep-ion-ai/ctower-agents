@@ -30,7 +30,7 @@ O que cada corte deixa de verificar:
 - **PR do release-please e back-merge**: o código já passou pelo `develop → main`. O commit de release só mexe em versão, `CHANGELOG.md` e lockfiles, que é o que o `versions` confere. Pelos arquivos, esses PRs casariam com os filtros (`Cargo.toml`, `ui/**`) e rodariam tudo de novo.
 - **macOS**: o `rust` no macOS roda em todo PR que mexe em Rust e no push na `develop`, então os problemas de plataforma aparecem antes do `develop → main`. O app Tauri (`ui/src-tauri`: fmt, clippy e testes) só roda no `develop → main`, no disparo manual e na release.
 
-Nenhum check é obrigatório no ruleset da `main` e da `develop`, que exige PR e impede deleção e force push. Se um dia algum for, um job *skipped* conta como satisfeito, então os PRs do bot continuam mescláveis.
+A `develop` exige os checks listados em [Proteções do repositório](#proteções-do-repositório). A `main` não exige nenhum. Um job *skipped* conta como satisfeito.
 
 O job `rust` também roda o `scripts/provision/test-provision.sh`, que executa o `provision.sh --hub --env` com HOME temporário e `sudo`, `systemctl` e `cargo` falsos (usa os binários de `target/debug`). O teste confere que o ambiente sai ligado ao hub local (o token gravado vale no `/sync/config` de um `cthubd` de verdade) e que rodar de novo não muda nada. Ele também roda à mão, sem tocar no sistema: `cargo build -p cthubd -p ctowerd -p ctower && scripts/provision/test-provision.sh`. Mudanças em `scripts/provision/**` e `packaging/**` disparam o job. O job também roda o `docker/autonomo/test-entrypoint.sh` (entrypoint do ambiente autônomo, #179, com HOME temporário e `ctowerd`, `claude` e `gh` falsos), e mudanças em `docker/autonomo/**` também o disparam.
 
@@ -82,7 +82,7 @@ O job `macos` gera o `.dmg` sem os artefatos do updater e o deixa como artefato 
 
 ## PR de release (release-please)
 
-O release-please abre o PR de release com o `GITHUB_TOKEN`, e o job `back-merge` abre o PR `main → develop` da mesma forma. Os runs de `ci` e `ui` que eles disparam ficam em *action_required* e só rodam se alguém aprovar na aba Checks. Nenhum deles é exigido (issue #159). Aprovados, rodam só o `versions` (escopo `release`). O job `lockfiles` do `release` já roda o `scripts/check-versions.py` na branch do PR depois de sincronizar os lockfiles. Por isso, um `versions` aprovado antes desse commit pode falhar; basta rodá-lo de novo depois.
+O release-please abre o PR de release com o `GITHUB_TOKEN`, e o job `back-merge` abre o PR `main → develop` da mesma forma. Os runs de `ci` e `ui` que eles disparam ficam em *action_required* e só rodam se alguém aprovar na aba Checks. No PR de release (base `main`) nenhum é exigido (issue #159). No back-merge (base `develop`) os checks são exigidos: aprove os runs antes de mesclar (o `ctower release merge-back` já faz isso). Aprovados, rodam só o `versions` (escopo `release`). O job `lockfiles` do `release` já roda o `scripts/check-versions.py` na branch do PR depois de sincronizar os lockfiles. Por isso, um `versions` aprovado antes desse commit pode falhar; basta rodá-lo de novo depois.
 
 Se a `main` passar a exigir checks, exclua o PR de release da regra ou reavalie dar ao release-please um token que dispare o CI (GitHub App ou PAT). Hoje, o épico #140 decidiu não usar nenhum dos dois.
 
@@ -119,3 +119,23 @@ Cuidados:
 - Os workflows usam `cache-bin: false` no `rust-cache` porque, num runner próprio, o `CARGO_HOME` é o do usuário e o pós-job do cache apagaria de `~/.cargo/bin` o que não foi instalado no job (rustup, `ctowerd`, `ctower`).
 - Linux: `build-essential`, `pkg-config`, `libssl-dev`, `libwebkit2gtk-4.1-dev`, Git e Python 3.11+; no WSL, o systemd ligado. macOS: Xcode Command Line Tools e rustup; o job `macos` gera só `darwin-aarch64`.
 - Um runner desligado deixa os jobs dele na fila.
+
+## Proteções do repositório
+
+Configuração do GitHub (issue #121). Não está em arquivo do repositório: mude em *Settings* ou com `gh api`, e atualize esta seção.
+
+| Item | Estado |
+|---|---|
+| Criar issues e PRs | só colaboradores (`issueCreationPolicy` e `pullRequestCreationPolicy` = `COLLABORATORS_ONLY`) |
+| Secret scanning e push protection | ligados |
+| Alertas do Dependabot | ligados; as atualizações de segurança automáticas ficam desligadas (geram PRs) |
+| Discussions | ligado; ideias em *Ideas* (com votos), perguntas em *Q&A* |
+| Wiki | desligado |
+| Ruleset `proteger main e develop` | exige PR; impede deleção e force push |
+| Ruleset `checks obrigatorios da develop` | exige `changes / gate`, `versions`, `processos` e `web` |
+
+**Falta exigir o `rust-ok`.** Ele agrega o `rust` (Linux e macOS), cujos checks de matriz não existem quando o job é pulado: nunca exija `rust (linux)` ou `rust (macos)`. Adicione o `rust-ok` só depois que o job estiver na `develop`, senão os PRs abertos ficam pendentes até atualizarem a branch. Até lá, um `rust` vermelho não bloqueia o merge. Em *Settings → Rules → Rulesets → checks obrigatorios da develop → Add checks*.
+
+O mesmo vale para um check novo do `ci` ou do `ui`: ele só bloqueia o merge depois de entrar no ruleset.
+
+**PRs abertos por workflow.** O release-please e o `back-merge` abrem PRs com o `GITHUB_TOKEN`. Se, com a restrição a colaboradores, o job `release-please` ou o `back-merge` falhar ao criar o PR, volte a política de PRs para `all` (*Settings → General → Features → Pull requests*) e registre a decisão.
