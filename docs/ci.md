@@ -51,7 +51,7 @@ O job `processos` do `ci.yml` roda `scripts/lint-processos.sh` em todo PR. Ele f
 
 O job `segredos` do `ci.yml` roda em todo PR e em todo push na `develop`, em qualquer escopo (inclusive no PR de release), e falha se o diff trouxer um segredo ou um dado de outro projeto. Ele usa o [gitleaks](https://github.com/gitleaks/gitleaks) do release oficial, com versão e sha256 fixos no `scripts/segredos.sh`, roda com `contents: read`, sem nenhum secret, e não deixa o token do checkout no clone.
 
-- **O que é varrido:** só os commits novos (`base..head` do PR, `before..sha` do push). No disparo manual (`workflow_dispatch`), o histórico todo. O valor do achado sai mascarado no log (o repositório é público).
+- **O que é varrido:** só os commits novos (`base..head` do PR, `before..sha` do push). No disparo manual (`workflow_dispatch`), o histórico todo. Nos commits de merge, só o que eles têm além da junção automática dos pais, como a resolução de um conflito (`--remerge-diff`, git 2.35+). O valor do achado sai mascarado no log (o repositório é público).
 - **Regras do gitleaks:** as padrão (tokens do GitHub, GitLab, Anthropic, chaves privadas etc.).
 - **Regras do projeto** (`.gitleaks.toml`), alinhadas à regra "nada de dados de outros projetos":
 

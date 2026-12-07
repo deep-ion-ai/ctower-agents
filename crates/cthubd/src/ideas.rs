@@ -553,6 +553,24 @@ mod tests {
         assert!(t.issues().is_empty() && t.writes().is_empty());
     }
 
+    /// O formulário aberto numa ideia que saiu não decide a que entrou depois.
+    #[test]
+    fn id_de_ideia_que_saiu_nao_passa_para_outra() {
+        let t = T::new();
+        let old = t.list().ideas.iter().map(|i| i.id).max().unwrap();
+        t.open(vec![]);
+        t.sync();
+        t.text(9, false);
+        t.open(vec![discussion(9, 1, None)]);
+        t.sync();
+        assert!(t.id(9) > old);
+        let e = t
+            .sync
+            .decide_idea(old, Decision::Reject { note: "x".into() });
+        assert!(e.unwrap_err().contains("não está mais aberta"));
+        assert!(t.writes().is_empty());
+    }
+
     #[test]
     fn fechada_no_github_sai_e_sem_rotulo_avisa() {
         let t = T::new();

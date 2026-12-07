@@ -26,6 +26,9 @@ range="${1:-}"
 # Push de branch nova: o `before` do GitHub é só zeros.
 case "$range" in 0000000000000000000000000000000000000000..*) range="" ;; esac
 
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
 bin="${GITLEAKS_BIN:-}"
 if [ -z "$bin" ]; then
   [ "$(uname -s)-$(uname -m)" = "Linux-x86_64" ] || {
@@ -35,10 +38,7 @@ if [ -z "$bin" ]; then
   # GITLEAKS_DIR: pasta onde o binário baixado fica (e é reaproveitado numa
   # segunda chamada, como no teste); sem ela, uma pasta temporária some no fim.
   dir="${GITLEAKS_DIR:-}"
-  if [ -z "$dir" ]; then
-    dir="$(mktemp -d)"
-    trap 'rm -rf "$dir"' EXIT
-  fi
+  [ -n "$dir" ] || dir="$tmp"
   mkdir -p "$dir"
   if [ ! -x "$dir/gitleaks" ]; then
     tgz="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
@@ -58,8 +58,37 @@ if [ -n "$range" ] && ! git rev-list "$range" > /dev/null; then
   exit 2
 fi
 
-args=(git --config .gitleaks.toml --redact --verbose --no-banner --no-color --exit-code 1)
-[ -z "$range" ] || args+=(--log-opts "$range")
+# O `git log -p` omite o diff dos merges: um segredo posto na resolução de um
+# conflito passaria. O --remerge-diff (git 2.35+) mostra só o que o merge tem
+# além da junção automática dos pais, sem revarrer o que veio da outra branch.
+git log -1 --remerge-diff --format= > /dev/null || {
+  echo "::error::a varredura dos merges precisa do git 2.35 ou mais novo" >&2
+  exit 2
+}
+
+# Uma varredura com as opções do `git log` dadas. O gitleaks também sai com 0
+# quando o git falha no meio: um erro no log dele é falha da varredura.
+varre() {
+  local rc=0
+  "$bin" git --config .gitleaks.toml --redact --verbose --no-banner --no-color --exit-code 1 \
+    --log-opts "$1" . 2> "$tmp/log" || rc=$?
+  cat "$tmp/log" >&2
+  if [ "$rc" = 0 ] && grep -q ' ERR ' "$tmp/log"; then
+    echo "::error::o gitleaks não varreu tudo (erro acima)" >&2
+    rc=2
+  fi
+  return "$rc"
+}
 
 echo "gitleaks $("$bin" version): ${range:-histórico todo}" >&2
-"$bin" "${args[@]}" .
+commits="${range:---full-history --all}"
+rc=0
+varre "--remerge-diff $commits" || rc=$?
+# O --remerge-diff não mostra merge de três ou mais pais: nesses, o diff contra
+# cada pai.
+# shellcheck disable=SC2086 # `--full-history --all` são duas opções
+polvos="$(git rev-list --min-parents=3 $commits)"
+if [ -n "$polvos" ]; then
+  varre "-m --min-parents=3 $commits" || rc=$?
+fi
+exit "$rc"

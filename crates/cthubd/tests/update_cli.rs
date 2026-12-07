@@ -241,18 +241,30 @@ fn check_mostra_a_versao_disponivel() {
         .stdout(contains("1 commit(s) novo(s)"));
 }
 
+/// A URL do GitHub que o git resolve para o repositório local `origin`.
+fn github_env(repo: &str, origin: &Path) -> [(&'static str, String); 3] {
+    [
+        ("GIT_CONFIG_COUNT", "1".into()),
+        (
+            "GIT_CONFIG_KEY_0",
+            format!("url.{}.insteadOf", origin.display()),
+        ),
+        (
+            "GIT_CONFIG_VALUE_0",
+            format!("https://github.com/{repo}.git"),
+        ),
+    ]
+}
+
 /// #125: sem `update_ref`, o hub instala a última release publicada, e não a
 /// ponta da `main`.
 #[test]
 fn canal_padrao_instala_a_ultima_release() {
     let u = Upd::new();
-    // Clone local com o caminho de um repositório do GitHub.
-    let origin = u.path("github.com/acme/web");
-    std::fs::create_dir_all(origin.parent().unwrap()).unwrap();
-    std::fs::rename(u.path("origin"), &origin).unwrap();
+    let origin = u.path("origin");
     std::fs::write(
         u.path("config/config.toml"),
-        format!("update_repo = \"{}\"\n", origin.display()),
+        "update_repo = \"https://github.com/acme/web.git\"\n",
     )
     .unwrap();
     git(&origin, &["tag", "v0.2.0", &u.c2]);
@@ -276,6 +288,7 @@ fn canal_padrao_instala_a_ultima_release() {
     std::fs::write(u.path("after-restart.json"), health(&u.c2)).unwrap();
     u.cmd(&[])
         .env("CTOWER_UPDATE_API", &api)
+        .envs(github_env("acme/web", &origin))
         .assert()
         .success()
         .stdout(contains("Concluído: cthubd 0.2.0"));

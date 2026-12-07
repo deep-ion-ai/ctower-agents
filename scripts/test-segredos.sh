@@ -76,5 +76,42 @@ echo "$fp" > .gitleaksignore
 t6="$(commita "exceção")"
 confere "fingerprint em .gitleaksignore silencia o achado" 0 "$ok..$t1"
 
+# O que só existe no commit de merge também é varrido: na resolução de um
+# conflito, num arquivo novo e num merge de três pais.
+git switch -qc lado "$t6"
+echo "lado" > conflito.md
+lado="$(commita "lado")"
+git switch -q main
+echo "main" > conflito.md
+m0="$(commita "main")"
+junta() { # arquivo e conteúdo que só o merge tem, depois as branches
+  local arq="$1" texto="$2"
+  shift 2
+  git merge -q --no-ff --no-commit "$@" > /dev/null 2>&1 || true
+  echo "$texto" > "$arq"
+  git add -A && git commit -qm "merge" && git rev-parse HEAD
+}
+m1="$(junta conflito.md "resolvido" lado)"
+confere "merge sem achado passa" 0 "$m0..$m1"
+git reset -q --hard "$m0"
+m2="$(junta conflito.md 'campo: customfield_''12345' lado)"
+confere "achado na resolução do conflito falha" 1 "$m0..$m2" "ctower-customfield-fora-da-lista"
+for b in a b; do
+  git switch -qc "polvo-$b" "$lado"
+  echo "$b" > "polvo-$b.md"
+  commita "polvo $b" > /dev/null
+done
+git switch -qc polvo "$lado"
+echo "polvo" > polvo-c.md
+p0="$(commita "polvo")"
+m3="$(junta novo.md 'campo: customfield_''12345' polvo-a polvo-b)"
+[ "$(git rev-list --min-parents=3 "$p0..$m3" | wc -l)" -eq 1 ] || { echo 'FALHOU: merge de três pais não montado' >&2; exit 1; }
+confere "achado num merge de três pais falha" 1 "$p0..$m3" "ctower-customfield-fora-da-lista"
+
+# O git que falha dentro do gitleaks não vira "sem achados".
+printf '#!/bin/sh\n[ "$1" = version ] || echo "1:00PM ERR [git] fatal" >&2\n' > "$tmp/gitleaks-falso"
+chmod +x "$tmp/gitleaks-falso"
+GITLEAKS_BIN="$tmp/gitleaks-falso" confere "erro do git no gitleaks falha" 2 "$t4..$t5" "não varreu tudo"
+
 [ "$falhas" = 0 ] || { echo "$falhas teste(s) falharam" >&2; exit 1; }
 echo "segredos: tudo certo"

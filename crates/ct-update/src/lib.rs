@@ -350,13 +350,12 @@ pub fn resolve_bin(name: &str) -> PathBuf {
         .unwrap_or_else(|| p.to_path_buf())
 }
 
-/// `owner/repo` de um `update_repo` do GitHub (https ou ssh).
+/// `owner/repo` de um `update_repo` do GitHub (https ou ssh). O host é
+/// comparado inteiro: `mirror-github.com` não é o GitHub.
 pub(crate) fn github_repo(repo: &str) -> Option<String> {
-    let repo = repo.trim_end_matches('/').trim_end_matches(".git");
-    let (_, path) = repo.split_once("github.com")?;
-    let path = path.trim_start_matches([':', '/']);
-    let (owner, name) = path.split_once('/')?;
-    (!owner.is_empty() && !name.is_empty() && !name.contains('/')).then(|| path.to_string())
+    ct_core::repo_from_url(repo)
+        .filter(|r| r.host == "github.com")
+        .map(|r| r.path)
 }
 
 pub(crate) fn relation(src: &Path, installed: &str, remote: &str) -> Result<Relation> {
@@ -601,6 +600,7 @@ mod tests {
             "https://github.com/acme/web/",
             "git@github.com:acme/web.git",
             "ssh://git@github.com/acme/web",
+            "https://fulano@github.com/acme/web.git",
         ] {
             assert_eq!(github_repo(r).as_deref(), Some("acme/web"), "{r}");
         }
@@ -608,6 +608,10 @@ mod tests {
             "/srv/ct",
             "https://git.example.com/acme/web.git",
             "https://github.company.example/acme/web",
+            "https://mirror-github.com/acme/web.git",
+            "https://github.com.example.com/acme/web.git",
+            "https://git.example.com/github.com/acme/web.git",
+            "/srv/github.com/acme/web",
             "https://github.com/acme",
         ] {
             assert_eq!(github_repo(r), None, "{r}");

@@ -1185,9 +1185,11 @@ END;
     // segundo passo no GitHub: o comentário da aprovada ou o fechamento da
     // rejeitada. `idea_source` é a última leitura de cada projeto: `blocked`
     // vem do que o GitHub informa, e `denied`, de uma escrita recusada.
+    // AUTOINCREMENT: a decisão vem só com o `id`, e o de uma ideia que saiu
+    // não pode passar a ser o de outra discussion.
     r#"
 CREATE TABLE idea (
-  id            INTEGER PRIMARY KEY,
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
   project_id    INTEGER NOT NULL REFERENCES project(id),
   number        INTEGER NOT NULL,
   title         TEXT NOT NULL,
