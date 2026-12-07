@@ -1,3 +1,4 @@
+import { ApiError } from "../api/errors";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { App } from "../App";
@@ -1050,6 +1051,7 @@ function setupOverview(hubUp = true) {
         : info("daemon-mac", { hub_config: LINKED }),
     )
     .on("sync.now", [{ project_id: 1, ok: true, error: null, issues: 12, prs: 3, status_changes: 1 }])
+    .onHub("hub.projects.sync", { project_id: 1, ok: true, error: null, issues: 12, prs: 3, status_changes: 1 })
     .on("session.start_gestor", session({ id: "9e570000-0000-0000-0000-000000000001", work_item_id: 900 }))
     .onHub("hub.health.get", {
       generated_at: NOW,
@@ -1095,11 +1097,12 @@ test("Visão geral (#19): Buscar issues agora roda sync.now só deste projeto no
   await waitFor(() => expect(api.callsTo("sync.now")).toHaveLength(1));
   expect(api.callsTo("sync.now")[0]).toMatchObject({ env: "wsl", params: { project_id: 1 } });
   expect(await within(sync).findByRole("status")).toHaveTextContent(
-    "Sincronizado por WSL: 12 issues, 3 PRs, 1 mudança de status.",
+    "Sincronizado por WSL, hub: 12 issues, 3 PRs, 1 mudança de status.",
   );
 
   // Falha do ambiente: o erro, como alerta.
   api.on("sync.now", () => Promise.reject(new Error("sincronização com o GitHub desativada")));
+  api.onHub("hub.projects.sync", () => Promise.reject(new ApiError("método desconhecido", -32601)));
   await user.click(within(sync).getByRole("button", { name: "Buscar issues agora este projeto" }));
   expect(await within(sync).findByRole("alert")).toHaveTextContent("Falhou em WSL: sincronização com o GitHub desativada");
 });
@@ -1166,7 +1169,40 @@ test("cabeçalho (#90): Sincronizar este projeto roda sync.now só deste projeto
   await waitFor(() => expect(api.callsTo("sync.now")).toHaveLength(1));
   expect(api.callsTo("sync.now")[0]).toMatchObject({ env: "wsl", params: { project_id: 1 } });
   // Na aba Itens, o resultado fica no próprio cabeçalho (o mesmo texto do cartão).
-  expect(await within(head).findByRole("status")).toHaveTextContent("Sincronizado por WSL: 12 issues, 3 PRs, 1 mudança de status.");
+  expect(await within(head).findByRole("status")).toHaveTextContent("Sincronizado por WSL, hub: 12 issues, 3 PRs, 1 mudança de status.");
+});
+
+test("Sincronizar este projeto (#422): pede o sync do hub, relê a árvore ao terminar e mostra a falha dele", async () => {
+  const api = setupOverview();
+  render(<App api={api} initial={{ name: "project", owner: "deep-ion-ai", repo: "ctower-agents", view: "items" }} />);
+  const user = userEvent.setup();
+  await screen.findByText("visão do hub");
+  const head = document.querySelector<HTMLElement>(".project-head")!;
+  const click = async () => user.click(within(head).getByRole("button", { name: "Sincronizar este projeto" }));
+  // A issue nova só está na árvore depois do sync do hub.
+  api.onHub("hub.projects.sync", () => {
+    const [first, ...rest] = TREE.roots;
+    const nova = { ...first, issue: { ...first.issue!, title: "Issue recém-criada" } };
+    api.onHub("hub.tree.get", { ...TREE, roots: [nova, ...rest] });
+    return { project_id: 1, ok: true, error: null, issues: 12, prs: 3, status_changes: 0 };
+  });
+  await click();
+  expect(await within(head).findByRole("status")).toHaveTextContent("Sincronizado por WSL, hub: 12 issues");
+  expect(api.hubCallsTo("hub.projects.sync")[0].params).toEqual({ owner: "deep-ion-ai", repo: "ctower-agents" });
+  expect((await screen.findAllByText(/Issue recém-criada/)).length).toBeGreaterThan(0);
+
+  api.onHub("hub.projects.sync", { project_id: 1, ok: false, error: "GitHub: HTTP 502", issues: 0, prs: 0, status_changes: 0 });
+  await click();
+  const alerta = await within(head).findByRole("alert");
+  expect(alerta).toHaveTextContent("Falhou em hub: GitHub: HTTP 502");
+  expect(alerta).not.toHaveTextContent("Sincronizado");
+
+  // Hub anterior ao método: como antes, com o aviso do próximo ciclo.
+  api.onHub("hub.projects.sync", () => Promise.reject(new ApiError("método desconhecido: hub.projects.sync", -32601)));
+  await click();
+  expect(await within(head).findByRole("status")).toHaveTextContent(
+    /^Sincronizado por WSL: .* A árvore atualiza no próximo ciclo do hub\.$/,
+  );
 });
 
 test("falha repetida (#90): cartão e cabeçalho mostram desde quando e o erro, com o tentar de novo", async () => {

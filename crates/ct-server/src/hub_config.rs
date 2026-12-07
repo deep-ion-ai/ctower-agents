@@ -30,7 +30,7 @@
 //!   (`X-Ctower-Env-Pubkey`, de `<config>/env.key`) e grava a entrega do hub,
 //!   quando vem, em `<data>/secrets-cache.age` (veja `crate::env_secrets`).
 
-use crate::checkout::{ensure_checkout, expand_home};
+use crate::checkout::{ensure_checkout, expand_home, follow_renamed_origin};
 use crate::hub_sync::{status_error, HubSender, MAX_BACKOFF};
 use ct_http::sync::{
     ConfigProject, ConfigReply, ConfigResponse, AGENT_TOKEN_REQUEST_HEADER, ENV_ID_HEADER,
@@ -663,15 +663,33 @@ impl HubSender {
             // `_projeto/` nasce ao aplicar a atribuição (#440). Sem
             // `docs_root`, com docs desligados ou inacessível, nada (aviso).
             self.sessions.ensure_project_docs(&p);
-            let r = ensure_checkout(
-                &p.gh_owner,
-                &p.gh_repo,
-                &p.forge,
-                &self.sessions.project_connections(&p).gitlab_host(),
-                &p.repo_path,
-                &gh_bin,
-                token.as_deref(),
-            );
+            // O repositório trocado no hub (#423): o clone e os worktrees
+            // passam ao `origin` novo antes da conferência.
+            let previous = self
+                .sessions
+                .ledger()
+                .previous_repos(p.id)
+                .unwrap_or_default();
+            let r = follow_renamed_origin(&p.gh_owner, &p.gh_repo, &previous, &p.repo_path)
+                .and_then(|moved| {
+                    if moved {
+                        tracing::info!(
+                            "hub: origin de {} trocado para {}/{}",
+                            p.repo_path,
+                            p.gh_owner,
+                            p.gh_repo
+                        );
+                    }
+                    ensure_checkout(
+                        &p.gh_owner,
+                        &p.gh_repo,
+                        &p.forge,
+                        &self.sessions.project_connections(&p).gitlab_host(),
+                        &p.repo_path,
+                        &gh_bin,
+                        token.as_deref(),
+                    )
+                });
             let (state, error) = match &r {
                 Ok(()) => (LocationState::Ok, None),
                 Err(e) => {
@@ -1454,6 +1472,7 @@ pub(crate) mod tests {
             autonomy_runner: false,
             approval: Default::default(),
             release: Default::default(),
+            previous: Vec::new(),
             owner: "o".into(),
             repo: "r".into(),
             name: "r".into(),

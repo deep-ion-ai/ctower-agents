@@ -300,7 +300,7 @@ impl HubSecrets {
 
     /// Snapshot logo depois de uma alteração gravada, com o lock do store.
     /// Uma falha só vira aviso: a alteração local já está feita.
-    fn snapshot_after_change(&self, store: &SecretsStore) {
+    pub(crate) fn snapshot_after_change(&self, store: &SecretsStore) {
         match self.snapshots.take(store.path()) {
             Ok(Some(p)) => tracing::debug!("snapshot de secrets em {}", p.display()),
             Ok(None) => {}
@@ -317,7 +317,7 @@ impl HubSecrets {
         self
     }
 
-    fn store(&self) -> std::sync::MutexGuard<'_, SecretsStore> {
+    pub(crate) fn store(&self) -> std::sync::MutexGuard<'_, SecretsStore> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 

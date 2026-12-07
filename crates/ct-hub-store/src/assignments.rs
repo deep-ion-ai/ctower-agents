@@ -505,6 +505,7 @@ impl Hub {
                     autonomy_runner: false,
                     approval: crate::json_col(r, 18)?,
                     release: crate::json_col(r, 19)?,
+                    previous: Vec::new(),
                 };
                 // O ambiente do modo, com ele ligado, é o que roda as
                 // sessões autônomas (#181); os outros só conhecem a branch
@@ -522,6 +523,7 @@ impl Hub {
                 // Regras do agente vigentes (#357): mudar incrementa o
                 // `config_rev`, e o conjunto vai inteiro a cada mudança.
                 p.rules = self.config_rules(id)?;
+                p.previous = self.project_aliases(id)?;
                 out.push(p);
             }
             out

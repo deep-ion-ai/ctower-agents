@@ -18,7 +18,7 @@ pub mod fake;
 
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -117,6 +117,12 @@ pub enum GhError {
         /// Quando o limite volta (ms Unix), se informado.
         reset_at: Option<i64>,
     },
+    /// Uma escrita recebeu um redirecionamento (`3xx`): não foi feita (#423).
+    #[error(
+        "o repositório mudou de nome ou de dono: o GitHub respondeu {status} e nada foi alterado; \
+         troque o repositório em Configurações do projeto"
+    )]
+    Moved { status: u16 },
     #[error("resposta inesperada do GitHub: {0}")]
     Parse(String),
 }
@@ -132,7 +138,14 @@ pub struct GhClient {
     /// pedido de novo quando o token muda. Compartilhado entre os clientes
     /// derivados (um por projeto, #275).
     login: Arc<Mutex<HashMap<String, String>>>,
+    /// Repositórios (`owner/repo`, minúsculas) cuja leitura foi
+    /// redirecionada ([`GhClient::take_moved`], #423). Compartilhado como o
+    /// `login`.
+    moved: Arc<Mutex<HashSet<String>>>,
 }
+
+/// Redirecionamentos seguidos numa leitura.
+const MAX_REDIRECTS: usize = 5;
 
 /// Teto de logins guardados: passou, o cache recomeça.
 const MAX_LOGINS: usize = 32;
@@ -145,7 +158,12 @@ struct Page {
 
 impl GhClient {
     pub fn new(cfg: GhConfig) -> Self {
-        let agent = ureq::AgentBuilder::new().timeout(cfg.timeout).build();
+        // Os redirecionamentos são tratados aqui (#423): o `ureq` seguiria a
+        // leitura sem o token e daria a escrita redirecionada como feita.
+        let agent = ureq::AgentBuilder::new()
+            .timeout(cfg.timeout)
+            .redirects(0)
+            .build();
         let auth = match &cfg.token {
             Some(t) => Auth::Fixed(t.clone()),
             None => Auth::Gh(Arc::new(Mutex::new(None))),
@@ -155,6 +173,7 @@ impl GhClient {
             agent,
             auth,
             login: Arc::new(Mutex::new(HashMap::new())),
+            moved: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -233,15 +252,17 @@ impl GhClient {
         );
         let mut renewed = false;
         let resp = loop {
-            match self.request("GET", &url)?.call() {
+            match self.read(&url, None) {
                 Ok(r) => break r,
-                Err(ureq::Error::Status(401, _)) if !renewed => {
+                Err(e) if !renewed && e.unauthorized() => {
                     self.discard_token();
                     renewed = true;
                 }
-                Err(ureq::Error::Status(404 | 410, _)) => return Ok(None),
-                Err(ureq::Error::Status(code, r)) => return Err(status_error(code, r)),
-                Err(ureq::Error::Transport(t)) => return Err(GhError::Network(t.to_string())),
+                Err(ReadError::Http(e)) => match *e {
+                    ureq::Error::Status(404 | 410, _) => return Ok(None),
+                    e => return Err(http_error(e)),
+                },
+                Err(ReadError::Gh(e)) => return Err(e),
             }
         };
         let tail = read_tail(resp.into_reader(), max_bytes)
@@ -270,7 +291,7 @@ impl GhClient {
         let mut renewed = false;
         loop {
             return match self.request("DELETE", &url)?.call() {
-                Ok(_) => Ok(true),
+                Ok(r) => written(r).map(|_| true),
                 Err(ureq::Error::Status(401, _)) if !renewed => {
                     self.discard_token();
                     renewed = true;
@@ -312,7 +333,7 @@ impl GhClient {
         let mut renewed = false;
         loop {
             return match self.request(method, &url)?.send_json(body) {
-                Ok(r) => json_or_null(r),
+                Ok(r) => written(r).and_then(json_or_null),
                 Err(ureq::Error::Status(401, _)) if !renewed => {
                     self.discard_token();
                     renewed = true;
@@ -379,7 +400,7 @@ impl GhClient {
         let mut renewed = false;
         loop {
             return match self.request("POST", url)?.send_json(body) {
-                Ok(r) => json_or_null(r),
+                Ok(r) => written(r).and_then(json_or_null),
                 Err(ureq::Error::Status(401, _)) if !renewed => {
                     self.discard_token();
                     renewed = true;
@@ -426,15 +447,61 @@ impl GhClient {
             .set("User-Agent", concat!("ctowerd/", env!("CARGO_PKG_VERSION"))))
     }
 
+    /// Um GET, seguindo os redirecionamentos (#423). O repositório que mudou
+    /// de nome ou de dono redireciona (`301`, `307` ou `308`) para outro
+    /// caminho da mesma API, que recebe o token, e fica anotado em `moved`.
+    /// Qualquer outro (o `302` para o endereço temporário do log, ou outro
+    /// host) vai sem o token.
+    fn read(&self, url: &str, etag: Option<&str>) -> Result<ureq::Response, ReadError> {
+        let api = format!("{}/", self.cfg.api_url);
+        let with_etag = |req: ureq::Request| match etag {
+            Some(e) => req.set("If-None-Match", e),
+            None => req,
+        };
+        let mut req = with_etag(self.request("GET", url)?);
+        let mut trusted = true;
+        for _ in 0..=MAX_REDIRECTS {
+            let r = req.call().map_err(|e| ReadError::Http(Box::new(e)))?;
+            let status = r.status();
+            if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+                return Ok(r);
+            }
+            let location = r
+                .header("location")
+                .ok_or_else(|| GhError::Parse(format!("{status} sem Location")))?;
+            let next = match location.strip_prefix('/') {
+                Some(path) if !path.starts_with('/') => format!("{api}{path}"),
+                _ => location.to_string(),
+            };
+            trusted = trusted && matches!(status, 301 | 307 | 308) && next.starts_with(&api);
+            req = if trusted {
+                if let Some(key) = url.strip_prefix(&self.cfg.api_url).and_then(repo_of_path) {
+                    self.moved.lock().unwrap().insert(key);
+                }
+                with_etag(self.request("GET", &next)?)
+            } else {
+                self.agent
+                    .get(&next)
+                    .set("User-Agent", concat!("ctowerd/", env!("CARGO_PKG_VERSION")))
+            };
+        }
+        Err(GhError::Parse("redirecionamentos demais".into()).into())
+    }
+
+    /// Alguma leitura de `owner/repo` foi redirecionada desde a última
+    /// consulta? `true` = o repositório mudou de nome ou de dono (#423).
+    pub fn take_moved(&self, owner: &str, repo: &str) -> bool {
+        self.moved
+            .lock()
+            .unwrap()
+            .remove(&format!("{owner}/{repo}").to_lowercase())
+    }
+
     /// Um GET; `None` = `304`. Um `401` descarta o token e tenta uma vez mais.
     fn get(&self, url: &str, etag: Option<&str>) -> Result<Option<Page>, GhError> {
         let mut renewed = false;
         loop {
-            let mut req = self.request("GET", url)?;
-            if let Some(e) = etag {
-                req = req.set("If-None-Match", e);
-            }
-            return match req.call() {
+            return match self.read(url, etag) {
                 Ok(r) if r.status() == 304 => Ok(None),
                 Ok(r) => {
                     let etag = r.header("etag").map(String::from);
@@ -444,13 +511,13 @@ impl GhClient {
                         .map_err(|e| GhError::Parse(e.to_string()))?;
                     Ok(Some(Page { body, etag, next }))
                 }
-                Err(ureq::Error::Status(401, _)) if !renewed => {
+                Err(e) if !renewed && e.unauthorized() => {
                     self.discard_token();
                     renewed = true;
                     continue;
                 }
-                Err(ureq::Error::Status(code, r)) => Err(status_error(code, r)),
-                Err(ureq::Error::Transport(t)) => Err(GhError::Network(t.to_string())),
+                Err(ReadError::Http(e)) => Err(http_error(*e)),
+                Err(ReadError::Gh(e)) => Err(e),
             };
         }
     }
@@ -519,6 +586,48 @@ impl GhClient {
             Err(ureq::Error::Transport(t)) => Err(GhError::Network(t.to_string())),
         }
     }
+}
+
+/// Falha de [`GhClient::read`]: a resposta do GitHub (quem chama decide o que
+/// fazer com o status) ou um erro do próprio cliente.
+enum ReadError {
+    Http(Box<ureq::Error>),
+    Gh(GhError),
+}
+
+impl ReadError {
+    fn unauthorized(&self) -> bool {
+        matches!(self, ReadError::Http(e) if matches!(**e, ureq::Error::Status(401, _)))
+    }
+}
+
+impl From<GhError> for ReadError {
+    fn from(e: GhError) -> Self {
+        ReadError::Gh(e)
+    }
+}
+
+fn http_error(e: ureq::Error) -> GhError {
+    match e {
+        ureq::Error::Status(code, r) => status_error(code, r),
+        ureq::Error::Transport(t) => GhError::Network(t.to_string()),
+    }
+}
+
+/// A resposta de uma escrita, se ela foi feita: um `3xx` não é sucesso.
+fn written(r: ureq::Response) -> Result<ureq::Response, GhError> {
+    match r.status() {
+        status @ 300..=399 => Err(GhError::Moved { status }),
+        _ => Ok(r),
+    }
+}
+
+/// `owner/repo` (minúsculas) de um caminho `/repos/{owner}/{repo}...`.
+fn repo_of_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/repos/")?;
+    let mut parts = rest.split(['/', '?']);
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    Some(format!("{owner}/{repo}").to_lowercase())
 }
 
 /// Comentário criado por [`GhClient::comment_pr`] (`github.pr.comment`).
@@ -723,6 +832,45 @@ mod tests {
         fn invalidate(&self) {
             *self.descartes.lock().unwrap() += 1;
         }
+    }
+
+    /// #423: a leitura de um repositório renomeado segue com o token (e
+    /// marca a mudança); a escrita que recebe 307 vira erro, sem efeito.
+    #[test]
+    fn repositorio_renomeado_le_com_token_e_recusa_escrita() {
+        let gh = FakeGitHub::start("tok");
+        let c = GhClient::new(GhConfig::new(&gh.url(), "/nao/existe/gh").with_token("tok".into()));
+        gh.set("/repos/acme/web", json!({ "id": 7 }));
+        gh.set_pages(
+            "/repos/acme/web/issues?per_page=1",
+            vec![json!([1]), json!([2])],
+        );
+        let branch = "/repos/acme/web/git/refs/heads/x";
+        gh.set(branch, json!({}));
+        assert_eq!(c.get_json("/repos/acme/web").unwrap().unwrap()["id"], 7);
+        assert!(!c.take_moved("acme", "web"));
+
+        gh.rename_repo("acme/app", "acme/web");
+        assert_eq!(c.get_json("/repos/acme/app").unwrap().unwrap()["id"], 7);
+        let list = "/repos/acme/app/issues?per_page=1";
+        let Fetched::Modified { body, etag } = c.get_all(list, None).unwrap() else {
+            panic!("sem corpo");
+        };
+        assert_eq!(body, [json!(1), json!(2)]);
+        let again = c.get_all(list, etag.as_deref()).unwrap();
+        assert_eq!(again, Fetched::NotModified);
+        assert!(c.take_moved("Acme", "App"));
+        assert!(!c.take_moved("acme", "app"));
+
+        let moved = GhError::Moved { status: 307 };
+        assert!(moved.to_string().contains("mudou de nome ou de dono"));
+        let old = "/repos/acme/app/git/refs/heads/x";
+        assert_eq!(c.delete(old), Err(moved.clone()));
+        assert_eq!(c.post_json(old, &json!({})), Err(moved.clone()));
+        assert_eq!(c.put_json(old, &json!({})), Err(moved.clone()));
+        assert_eq!(c.patch_json(old, &json!({})), Err(moved));
+        assert!(gh.posted().is_empty());
+        assert_eq!(c.delete(branch), Ok(true), "a branch ainda estava lá");
     }
 
     /// #149: o login do token é pedido uma vez e de novo só quando o token

@@ -354,7 +354,7 @@ impl Ledger {
 
     /// ETags cujo caminho começa com `prefix` (sem `LIKE`: `_` e `%` são
     /// válidos em nomes de repositório).
-    fn delete_etags(&self, prefix: &str) -> Result<()> {
+    pub(crate) fn delete_etags(&self, prefix: &str) -> Result<()> {
         self.conn.execute(
             "DELETE FROM gh_etag WHERE substr(key, 1, length(?1)) = ?1",
             [prefix],

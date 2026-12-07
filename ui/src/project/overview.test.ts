@@ -83,6 +83,43 @@ test("syncFeedback: soma os que deram certo e lista os erros (da chamada ou do r
   });
 });
 
+test("syncFeedback na visão do hub (#422): só diz Sincronizado com o hub atualizado", () => {
+  const r = { project_id: 1, ok: true, error: null, issues: 2, prs: 1, status_changes: 0 };
+  const wsl = [{ name: "WSL", result: [r] }];
+  // GitHub: o hub lê o mesmo repositório, sem somar de novo.
+  expect(syncFeedback(wsl, "PR", { result: r })).toEqual({ text: "Sincronizado por WSL, hub: 2 issues, 1 PR.", error: false });
+  expect(syncFeedback(wsl, "PR", { error: "prazo esgotado" })).toEqual({
+    text: "Buscado por WSL: 2 issues, 1 PR. Falhou em hub: prazo esgotado",
+    error: true,
+  });
+  expect(syncFeedback([{ name: "WSL", error: "offline" }], "PR", { result: r })).toEqual({
+    text: "Sincronizado por hub: 2 issues, 1 PR. Falhou em WSL: offline",
+    error: true,
+  });
+  expect(syncFeedback(wsl, "PR", "old")).toEqual({
+    text: "Sincronizado por WSL: 2 issues, 1 PR. A árvore atualiza no próximo ciclo do hub.",
+    error: false,
+  });
+  // Jira: vale o envio do ambiente de sync.
+  const jira = (x: object) => [{ name: "WSL", result: [{ ...r, ...x }] }];
+  expect(syncFeedback(jira({ hub_sent: true }), "MR", "env")).toEqual({
+    text: "Sincronizado por WSL: 2 issues, 1 MR.",
+    error: false,
+  });
+  const falhou = jira({ hub_sent: false, hub_error: "hub inacessível" });
+  expect(syncFeedback(falhou, "MR", "env")).toEqual({
+    text: "Buscado por WSL: 2 issues, 1 MR. O hub ainda não recebeu: hub inacessível.",
+    error: true,
+  });
+  // Ambiente anterior: não diz se enviou.
+  expect(syncFeedback(wsl, "MR", "env").text).toContain("A árvore atualiza no próximo envio do ambiente ao hub.");
+  // Visão local: a árvore é a do ambiente.
+  expect(syncFeedback(falhou, "MR")).toEqual({
+    text: "Sincronizado por WSL: 2 issues, 1 MR. O hub ainda não recebeu: hub inacessível.",
+    error: false,
+  });
+});
+
 // #90: estado do sync do projeto no cartão, no cabeçalho e no aviso.
 describe("sync do projeto (#90)", () => {
   const H = 3_600_000;

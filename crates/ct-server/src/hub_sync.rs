@@ -150,24 +150,25 @@ struct Flight {
 struct FlightGuard<'a> {
     sender: &'a HubSender,
     flight: Arc<Flight>,
+    /// O que o envio conseguiu; `None` = interrompido.
+    result: Option<Flushed>,
 }
 
 impl Drop for FlightGuard<'_> {
     fn drop(&mut self) {
-        let mut r = self.flight.result.lock().unwrap_or_else(|e| e.into_inner());
-        if r.is_none() {
-            *r = Some(Flushed {
-                error: Some("envio interrompido".into()),
-                ..Flushed::default()
-            });
-        }
-        drop(r);
-        self.flight.done.notify_all();
+        // Sai do ar antes de publicar o resultado: quem acorda e pede outro
+        // envio (`push_written`) não reencontra este, já terminado.
         *self
             .sender
             .inflight
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.flight.result.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(self.result.take().unwrap_or_else(|| Flushed {
+                error: Some("envio interrompido".into()),
+                ..Flushed::default()
+            }));
+        self.flight.done.notify_all();
     }
 }
 
@@ -386,6 +387,38 @@ impl HubSender {
         }
     }
 
+    /// Envia o que já está gravado e só dá `Ok` com a confirmação do hub
+    /// (#422). O envio que já estava em andamento pode ter lido o outbox antes
+    /// das mudanças de quem chama: nesse caso, faz (ou espera) mais um, que
+    /// começou depois delas. Síncrono: chame fora do runtime.
+    pub fn push_written(&self) -> Result<(), String> {
+        let last = self
+            .sessions
+            .ledger()
+            .outbox_last_seq()
+            .map_err(|e| e.to_string())?;
+        let Some(last) = last else {
+            // Nada pendente: tudo o que foi gravado já tem confirmação.
+            return Ok(());
+        };
+        let (mut f, joined) = self.flush(false);
+        if joined {
+            f = self.flush(false).0;
+        }
+        if let Some(e) = f.error {
+            return Err(e);
+        }
+        let first = self
+            .sessions
+            .ledger()
+            .outbox_pending(1)
+            .map_err(|e| e.to_string())?;
+        match first.first() {
+            Some(e) if e.seq <= last => Err("o hub não confirmou todas as mudanças".into()),
+            _ => Ok(()),
+        }
+    }
+
     /// Sob demanda (`hub.sync.now`): puxa a configuração, dispara a
     /// aplicação das atribuições em segundo plano (o envio não espera clone)
     /// e envia o outbox, ignorando o backoff e reaproveitando o envio em
@@ -449,9 +482,10 @@ impl HubSender {
             }
             return (r.clone().unwrap_or_default(), true);
         }
-        let guard = FlightGuard {
+        let mut guard = FlightGuard {
             sender: self,
             flight,
+            result: None,
         };
         let now = ct_core::now_ms();
         let mut f = self.push_all();
@@ -473,11 +507,7 @@ impl HubSender {
                 }
             }
         }
-        *guard
-            .flight
-            .result
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(f.clone());
+        guard.result = Some(f.clone());
         drop(guard);
         (f, false)
     }
@@ -1480,6 +1510,56 @@ mod tests {
         assert!(!first.joined && second.joined);
         assert_eq!(first.sent, second.sent);
         assert!(!sa.status().syncing);
+    }
+
+    /// #422: o envio em andamento já leu o outbox; o que foi gravado depois
+    /// vai num segundo envio, e o `push_written` só volta com ele confirmado.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn push_written_nao_se_contenta_com_o_envio_em_andamento() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (h, rel) = (Arc::clone(&hits), Arc::clone(&release));
+        let app = axum::Router::new().route(
+            "/sync/push",
+            axum::routing::post(move |body: Bytes| {
+                let (h, rel) = (Arc::clone(&h), Arc::clone(&rel));
+                async move {
+                    // Só o primeiro fica preso até o teste soltar.
+                    if h.fetch_add(1, Ordering::SeqCst) == 0 {
+                        rel.notified().await;
+                    }
+                    let req: PushRequest = serde_json::from_slice(&body).unwrap();
+                    let last_seq = req.entries.iter().map(|e| e.seq).max().unwrap_or(0);
+                    axum::Json(PushResponse { last_seq })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let a = env_with_changes();
+        let sa = sender(&a, remote(&url, "t"));
+        let s1 = Arc::clone(&sa);
+        let first = tokio::task::spawn_blocking(move || s1.push_pending());
+        while hits.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        a.env
+            .sessions
+            .ledger()
+            .ensure_work_item(a.env.project_id, 11, WorkItemKind::Issue)
+            .unwrap();
+        let s2 = Arc::clone(&sa);
+        let second = tokio::task::spawn_blocking(move || s2.push_written());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!second.is_finished());
+        release.notify_one();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(sa.status().pending, 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]
