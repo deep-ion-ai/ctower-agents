@@ -45,6 +45,13 @@ pub const METHODS: &[MethodSpec] = &[
         result: "HubProject",
         scopes: UI,
     },
+    // O repositório já renomeado ou transferido no GitHub (#423).
+    MethodSpec {
+        name: "hub.projects.rename",
+        params: "{ owner: string; repo: string; new_owner: string; new_repo: string }",
+        result: "ProjectRenamed",
+        scopes: UI,
+    },
     // Sem `confirm`, recusa e lista o impacto; a exclusão é só no desktop.
     MethodSpec {
         name: "hub.projects.delete",

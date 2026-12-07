@@ -25,7 +25,9 @@ pub const AGENT_TOKEN_REQUEST_HEADER: &str = "x-ctower-agent-token-request";
 
 /// Versão do contrato de sync (`protocol`): sobe quando o que o hub e o
 /// ambiente trocam em `/sync/channel`, `/sync/push` e `/sync/config` muda.
-pub const SYNC_PROTOCOL_VERSION: &str = "1.0";
+/// 1.1 (#423): `previous` nos projetos de `/sync/config`. Um ambiente que não
+/// o entende criaria outro projeto ao receber o repositório trocado.
+pub const SYNC_PROTOCOL_VERSION: &str = "1.1";
 
 /// Cabeçalhos com a versão de quem chama (#227): `protocol` e `version` vão
 /// ao abrir `/sync/channel` e em cada `/sync/push` e `/sync/config`. Hub e

@@ -217,7 +217,7 @@ impl Hub {
         )?)
     }
 
-    fn project_by_key(&self, key: &str) -> Result<HubProject> {
+    pub(super) fn project_by_key(&self, key: &str) -> Result<HubProject> {
         Ok(self.conn.query_row(
             &format!("SELECT {PROJECT_COLS} FROM project WHERE key = ?1"),
             [key],
@@ -286,6 +286,8 @@ impl Hub {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        // O nome anterior de outro projeto (#423) volta a ficar livre.
+        self.release_alias(&key)?;
         let rev = self.bump_config_rev()?;
         let now = now_ms();
         let restored = match existing {
@@ -383,7 +385,7 @@ impl Hub {
 
     /// Reaplica a quarentena de `key` pela ingestão normal, na ordem
     /// (`env_id`, `seq`), e apaga as linhas reaplicadas.
-    fn reapply_quarantine(&self, key: &str) -> Result<usize> {
+    pub(super) fn reapply_quarantine(&self, key: &str) -> Result<usize> {
         let rows: Vec<(i64, String, String)> = {
             let mut stmt = self.conn.prepare(
                 "SELECT id, env_id, payload FROM push_quarantine

@@ -20,9 +20,30 @@ use ct_proc::resolver::{Ask, CredentialResolver};
 use ct_proc::CREDENTIAL_DEADLINE;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast;
+
+/// `id`, `owner` e `repo` que o GitHub dá hoje a `slug` (`owner/repo`),
+/// seguindo o redirecionamento de um nome antigo (#423).
+fn repo_identity(client: &GhClient, slug: &str) -> Result<(i64, String, String), String> {
+    let v = client
+        .get_json(&format!("/repos/{slug}"))
+        .map_err(|e| format!("não foi possível ler {slug} no GitHub: {e}"))?
+        .ok_or_else(|| {
+            format!("repositório {slug} não encontrado ou inacessível com o token do projeto")
+        })?;
+    let text = |p: &str| v.pointer(p).and_then(Value::as_str).map(str::to_string);
+    match (
+        v.get("id").and_then(Value::as_i64),
+        text("/owner/login"),
+        text("/name"),
+    ) {
+        (Some(id), Some(owner), Some(repo)) => Ok((id, owner, repo)),
+        _ => Err(format!("resposta inesperada do GitHub para {slug}")),
+    }
+}
 
 /// Teto do backoff entre ciclos com falha.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
@@ -56,6 +77,9 @@ pub struct HubGithub {
     /// Identidade do hub nos eventos gerados aqui.
     hub_id: String,
     events: broadcast::Sender<Value>,
+    /// Projetos cujo repositório mudou de nome ou de dono no GitHub (#423):
+    /// `project_id` → (`owner`, `repo`) de hoje, visto no último sync.
+    moved: Mutex<HashMap<i64, (String, String)>>,
     /// Uma sincronização por vez.
     running: Mutex<()>,
 }
@@ -74,6 +98,7 @@ impl HubGithub {
             secrets: None,
             hub_id: hub_id.to_string(),
             events,
+            moved: Mutex::new(HashMap::new()),
             running: Mutex::new(()),
         }
     }
@@ -159,6 +184,76 @@ impl HubGithub {
             .unwrap_or(owner);
         let canon_repo = v.get("name").and_then(Value::as_str).unwrap_or(repo);
         Ok((canon_owner.to_string(), canon_repo.to_string()))
+    }
+
+    /// Confere que `new_owner/new_repo` é o repositório do projeto com outro
+    /// nome (#423): o nome do cadastro redireciona para o mesmo `id`. Devolve
+    /// o `owner` e o `repo` de hoje no GitHub. Síncrono.
+    pub fn same_repo(
+        &self,
+        project: &HubProject,
+        new_owner: &str,
+        new_repo: &str,
+    ) -> Result<(String, String), String> {
+        let client = self.client_for(project);
+        let old = format!("{}/{}", project.gh_owner, project.gh_repo);
+        let (new_id, owner, repo) = repo_identity(&client, &format!("{new_owner}/{new_repo}"))?;
+        if owner == project.gh_owner && repo == project.gh_repo {
+            return Err(format!(
+                "no GitHub, o repositório ainda se chama {old}: renomeie ou transfira lá antes"
+            ));
+        }
+        let (old_id, ..) = repo_identity(&client, &old)?;
+        if old_id != new_id {
+            return Err(format!(
+                "{owner}/{repo} não é o repositório deste projeto: {old} não redireciona para ele \
+                 no GitHub"
+            ));
+        }
+        Ok((owner, repo))
+    }
+
+    /// Nome de hoje do repositório do projeto, se o último sync viu que ele
+    /// mudou (#423).
+    pub fn moved_to(&self, project: &HubProject) -> Option<(String, String)> {
+        self.moved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&project.id)
+            .filter(|(o, r)| *o != project.gh_owner || *r != project.gh_repo)
+            .cloned()
+    }
+
+    /// Depois da busca de um projeto: anota (ou limpa) o nome de hoje do
+    /// repositório. Sem conseguir lê-lo, fica o que já se sabia.
+    fn note_moved(&self, client: &GhClient, project: &HubProject, fetched: bool) {
+        let (o, r) = (&project.gh_owner, &project.gh_repo);
+        let found = if client.take_moved(o, r) {
+            let now = repo_identity(client, &format!("{o}/{r}"));
+            client.take_moved(o, r);
+            match now {
+                Ok((_, owner, repo)) => Some((owner, repo)),
+                Err(e) => {
+                    tracing::warn!("github: {o}/{r} mudou de nome ou de dono, mas {e}");
+                    return;
+                }
+            }
+        } else if fetched {
+            None
+        } else {
+            return;
+        };
+        let mut moved = self.moved.lock().unwrap_or_else(|e| e.into_inner());
+        match found {
+            Some(now) => {
+                if moved.insert(project.id, now.clone()).as_ref() != Some(&now) {
+                    tracing::warn!("github: {o}/{r} agora é {}/{}", now.0, now.1);
+                }
+            }
+            None => {
+                moved.remove(&project.id);
+            }
+        }
     }
 
     /// Valida que a branch existe em `owner/repo`. Síncrono.
@@ -257,6 +352,7 @@ impl HubGithub {
             s.me = client.login().ok();
             s
         });
+        self.note_moved(&client, &project, fetched.is_ok());
         let h = self.hub.lock();
         if h.live_project_rev(project_id)? != Some(rev) {
             tracing::info!(

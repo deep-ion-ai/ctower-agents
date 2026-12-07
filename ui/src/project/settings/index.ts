@@ -5,6 +5,7 @@ export { DangerZone } from "./DangerZone";
 export { DocsForm } from "./DocsForm";
 export { GeneralForm } from "./GeneralForm";
 export { ProjectSecretsCard } from "./ProjectSecretsCard";
+export { RenameCard } from "./RenameCard";
 export { RepositoryCard, projectEditForm } from "./RepositoryCard";
 export { SyncEnvCard } from "./SyncEnvCard";
 export { GitlabFields, JiraFields } from "./TrackerForm";

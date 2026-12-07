@@ -157,6 +157,7 @@ export const HUB_WARNING_TITLE: Record<string, string> = {
   docs_backup_stale: "Backup dos docs atrasado",
   docs_backup_too_large: "Docs acima do limite do backup",
   push_quarantine: "Linhas em quarentena no hub",
+  repo_moved: "Repositório mudou de nome ou de dono no GitHub",
   recovery_not_configured: "Chave de recuperação não configurada",
   recovery_reverify_due: "Verificar a chave de recuperação",
   secrets_snapshot_stale: "Snapshot dos secrets desatualizado",
