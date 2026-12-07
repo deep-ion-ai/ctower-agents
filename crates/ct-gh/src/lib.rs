@@ -1,6 +1,6 @@
-//! Cliente do GitHub (spec §7.5): leitura com ETag e paginação, e uma única
-//! escrita, a remoção de branch da limpeza de issues concluídas ([`refs`],
-//! #286). Token: o de um [`TokenProvider`] (no hub e no ambiente, o
+//! Cliente do GitHub (spec §7.5): leitura com ETag e paginação, e poucas
+//! escritas, como a remoção de branch da limpeza de issues concluídas
+//! ([`refs`], #286) e a decisão das ideias ([`ideas`], #128). Token: o de um [`TokenProvider`] (no hub e no ambiente, o
 //! resolvedor de credencial a partir da conexão `github` do projeto, #275),
 //! um token fixo ou, sem nenhum dos dois, o do `gh auth token`, obtido sob
 //! demanda.
@@ -8,6 +8,7 @@
 
 pub mod deliveries;
 pub mod files;
+pub mod ideas;
 pub mod refs;
 pub mod release;
 pub mod reviews;
@@ -155,6 +156,8 @@ struct Page {
     body: Value,
     etag: Option<String>,
     next: Option<String>,
+    /// `X-OAuth-Scopes`: só vem com token clássico ou OAuth.
+    scopes: Option<String>,
 }
 
 impl GhClient {
@@ -283,6 +286,15 @@ impl GhClient {
         }
     }
 
+    /// GET de um recurso com os escopos do token (`X-OAuth-Scopes`), que o
+    /// GitHub só informa para token clássico ou OAuth.
+    pub fn get_with_scopes(&self, path: &str) -> Result<(Value, Option<String>), GhError> {
+        let page = self
+            .get(&format!("{}{}", self.cfg.api_url, path), None)?
+            .ok_or_else(|| GhError::Parse("304 sem If-None-Match".into()))?;
+        Ok((page.body, page.scopes))
+    }
+
     /// DELETE de um recurso (`path` relativo à API). `Ok(true)` = apagado
     /// (`2xx`); `Ok(false)` = já não existia (`404`, ou o `422` "Reference
     /// does not exist" das referências). Um `401` descarta o token e tenta
@@ -356,8 +368,8 @@ impl GhClient {
     }
 
     /// Consulta GraphQL; devolve o `data`. Resposta com `errors` vira erro:
-    /// `RATE_LIMITED` em [`GhError::RateLimited`], `NOT_FOUND` num `404` e o
-    /// resto num [`GhError::Parse`] com as mensagens.
+    /// `RATE_LIMITED` em [`GhError::RateLimited`], `NOT_FOUND` num `404`,
+    /// `FORBIDDEN` e `INSUFFICIENT_SCOPES` num `403` e o resto num [`GhError::Parse`] com as mensagens.
     pub fn graphql(&self, query: &str, variables: &Value) -> Result<Value, GhError> {
         let v = self.post_url(
             &self.graphql_url(),
@@ -386,6 +398,11 @@ impl GhClient {
                 GhError::Http {
                     status: 404,
                     message,
+                }
+            } else if kind("FORBIDDEN") || kind("INSUFFICIENT_SCOPES") {
+                GhError::Http {
+                    status: 403,
+                    message: truncate(&message, 300),
                 }
             } else {
                 GhError::Parse(format!("GraphQL: {}", truncate(&message, 300)))
@@ -507,10 +524,16 @@ impl GhClient {
                 Ok(r) => {
                     let etag = r.header("etag").map(String::from);
                     let next = r.header("link").and_then(next_link);
+                    let scopes = r.header("x-oauth-scopes").map(String::from);
                     let body = r
                         .into_json::<Value>()
                         .map_err(|e| GhError::Parse(e.to_string()))?;
-                    Ok(Some(Page { body, etag, next }))
+                    Ok(Some(Page {
+                        body,
+                        etag,
+                        next,
+                        scopes,
+                    }))
                 }
                 Err(e) if !renewed && e.unauthorized() => {
                     self.discard_token();

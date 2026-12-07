@@ -58,7 +58,7 @@ export const HUB_SECTION_LABEL: Record<HubSection, string> = {
 /** Outros nomes pelos quais a paleta acha a seção. */
 const KEYWORDS: Record<HubSection, string> = {
   overview: "avisos resumo início",
-  proposals: "gestor aprovar rejeitar prioridade status",
+  proposals: "gestor aprovar rejeitar prioridade status ideias discussions",
   health: "sinais riscos parado bloqueado",
   quarantine: "push não cadastrado descartar",
   projects: "cadastro atribuições repositórios projetos índice",
@@ -199,7 +199,7 @@ export interface SectionCount {
 export interface HubCountsInput {
   warnings: Warning[];
   quarantine: QuarantineGroup[];
-  /** Propostas pendentes. */
+  /** Propostas pendentes e ideias a decidir. */
   pending: number;
   health: HubHealth | null;
   envs: number;
@@ -213,7 +213,7 @@ export const actionableSignals = (h: HubHealth | null) => (h?.signals ?? []).fil
 
 /**
  * Contadores do painel lateral: Visão geral = avisos de `hub.status`,
- * Propostas = pendentes, Saúde = sinais de aviso e críticos, Quarentena =
+ * Propostas = pendentes (com as ideias a decidir), Saúde = sinais de aviso e críticos, Quarentena =
  * projetos com linhas; Ambientes = quantos há. As seções de
  * Segurança mostram "!" quando algum aviso é delas (os de backup contam só
  * na Visão geral: a seção fica em Manutenção).

@@ -672,6 +672,8 @@ impl Hub {
             "DELETE FROM sync_state WHERE project_id = ?1".to_string(),
             "DELETE FROM tracker_status WHERE project_id = ?1".to_string(),
             "DELETE FROM proposal WHERE project_id = ?1".to_string(),
+            "DELETE FROM idea WHERE project_id = ?1".to_string(),
+            "DELETE FROM idea_source WHERE project_id = ?1".to_string(),
             "DELETE FROM agent_rules WHERE project_id = ?1".to_string(),
             "DELETE FROM agent_rules_proposal WHERE project_id = ?1".to_string(),
             // Execuções de épico (#296): o resto sai em cascata.

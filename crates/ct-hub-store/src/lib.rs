@@ -36,6 +36,7 @@ mod env_keys;
 mod epic_run;
 mod github_sync;
 mod health;
+mod ideas;
 mod legacy;
 mod legacy_connections;
 mod model;
@@ -101,6 +102,7 @@ pub use epic_run::{
 pub use health::{
     HealthCounts, HealthFilter, HealthKind, HealthSignal, HealthThresholds, HubHealth, Severity,
 };
+pub use ideas::{HubIdea, HubIdeas, IdeaSource};
 pub use legacy::LegacyAdoption;
 pub use model::IssueAgent;
 pub use priority::{
@@ -1177,6 +1179,42 @@ CREATE TRIGGER pr_files_cleanup AFTER DELETE ON pr_cache
 BEGIN
   DELETE FROM pr_files WHERE project_id = OLD.project_id AND pr_number = OLD.number;
 END;
+"#,
+    // 57: ideias das Discussions (#128). `idea` tem as abertas (`pendente`)
+    // e as que o usuário decidiu no hub. `done = 0` numa decidida = falta o
+    // segundo passo no GitHub: o comentário da aprovada ou o fechamento da
+    // rejeitada. `idea_source` é a última leitura de cada projeto: `blocked`
+    // vem do que o GitHub informa, e `denied`, de uma escrita recusada.
+    r#"
+CREATE TABLE idea (
+  id            INTEGER PRIMARY KEY,
+  project_id    INTEGER NOT NULL REFERENCES project(id),
+  number        INTEGER NOT NULL,
+  title         TEXT NOT NULL,
+  url           TEXT NOT NULL,
+  author        TEXT,
+  excerpt       TEXT NOT NULL,
+  votes         INTEGER NOT NULL,
+  comments      INTEGER NOT NULL,
+  created_at    INTEGER NOT NULL,
+  state         TEXT NOT NULL DEFAULT 'pendente'
+                CHECK (state IN ('pendente', 'aprovada', 'rejeitada')),
+  issue_number  INTEGER,
+  issue_url     TEXT,
+  decision_note TEXT,
+  decided_at    INTEGER,
+  done          INTEGER NOT NULL DEFAULT 0,
+  error         TEXT,
+  UNIQUE (project_id, number)
+);
+CREATE TABLE idea_source (
+  project_id INTEGER PRIMARY KEY REFERENCES project(id),
+  read_at    INTEGER NOT NULL,
+  blocked    TEXT,
+  error      TEXT,
+  denied     TEXT,
+  denied_at  INTEGER
+);
 "#,
 ];
 
@@ -5861,7 +5899,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, HUB_MIGRATIONS.len() as i64);
-        assert_eq!(v, 56);
+        assert_eq!(v, 57);
         let k = hub.env_pubkey("env-nb").unwrap().unwrap();
         assert_eq!(k.pubkey, "age1chave");
         assert_eq!(k.delivered.as_deref(), Some("age1chave"));
