@@ -25,6 +25,7 @@ pub mod config;
 pub mod docs_backup;
 pub mod epic_run;
 pub mod github;
+pub mod ideas;
 pub mod methods;
 pub mod migrate;
 pub mod push;
@@ -151,7 +152,9 @@ use tokio::sync::broadcast;
 /// 1.37 (#127): `sensitive_paths` em `HubProject` e em
 /// `hub.projects.update`, e `hub.prs.sensitive` (PRs que alteram caminhos
 /// sensíveis, também na web).
-pub const PROTOCOL_VERSION: &str = "1.37";
+/// 1.38 (#128): `hub.ideas.list|get|decide` (ideias das Discussions, também
+/// na web), relidas no push `hub.proposals.changed`.
+pub const PROTOCOL_VERSION: &str = "1.38";
 
 /// Push `hub.control_room.changed` (#354): os PRs/MRs abertos, os checks
 /// ou uma execução de épico mudaram; a UI relê `hub.control_room.projects`.

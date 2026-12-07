@@ -139,6 +139,19 @@
   color: var(--muted);
 }
 
+/* Ideias das Discussions (#128): o formulário abre embaixo da linha. */
+.hub-card-list > li.idea {
+  flex-wrap: wrap;
+}
+
+.idea-form {
+  flex-basis: 100%;
+}
+
+.idea-form textarea {
+  width: 100%;
+}
+
 /* Tabelas de propostas (issue #241): a de prioridade na ordem resultante. */
 .proposals-table {
   margin: 8px 0 12px;

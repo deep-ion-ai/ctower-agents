@@ -16,6 +16,7 @@ import { HubEnvs } from "./HubEnvs";
 import { HubResources } from "./HubResources";
 import { HubConnections } from "./ConnectionsPanel";
 import { HealthPanel, useHubHealth } from "./HubHealth";
+import { IdeasPanel, useHubIdeas, type IdeasData } from "./HubIdeas";
 import { ProposalsPanel, useHubProposals } from "./HubProposals";
 import { HubSecrets } from "./HubSecrets";
 import { HubRecovery } from "./HubRecovery";
@@ -66,13 +67,14 @@ export function HubScreen({ screen }: { screen: Extract<Screen, { name: "hub" }>
   const hidden = web && !hubSectionOnWeb(section);
   const { health, error: healthError } = useHubHealth();
   const proposals = useHubProposals();
+  const ideas = useHubIdeas();
   const open = useCallback((s: HubSection) => nav.openTab(hubTab(s)), [nav]);
 
   const counts = hub.connected
     ? hubCounts({
         warnings: hub.health?.warnings ?? [],
         quarantine: hub.health?.quarantine ?? [],
-        pending: proposals.pending.length,
+        pending: proposals.pending.length + ideas.todo.length,
         health,
         envs: hub.envs.length,
       })
@@ -123,6 +125,7 @@ export function HubScreen({ screen }: { screen: Extract<Screen, { name: "hub" }>
         now={now}
         open={open}
         proposals={proposals}
+        ideas={ideas}
         health={health}
         healthError={healthError}
         onRegister={(key) =>
@@ -176,6 +179,7 @@ function Section({
   now,
   open,
   proposals,
+  ideas,
   health,
   healthError,
   onRegister,
@@ -186,6 +190,7 @@ function Section({
   now: number;
   open(s: HubSection): void;
   proposals: ReturnType<typeof useHubProposals>;
+  ideas: IdeasData;
   health: ReturnType<typeof useHubHealth>["health"];
   healthError: string | null;
   onRegister(key: string): void;
@@ -194,7 +199,12 @@ function Section({
     case "overview":
       return <HubOverview now={now} proposals={proposals} health={health} healthError={healthError} open={open} />;
     case "proposals":
-      return <ProposalsPanel now={now} data={proposals} />;
+      return (
+        <>
+          <ProposalsPanel now={now} data={proposals} />
+          <IdeasPanel now={now} data={ideas} />
+        </>
+      );
     case "health":
       return <HealthPanel health={health} error={healthError} />;
     case "resources":

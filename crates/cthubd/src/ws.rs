@@ -1065,6 +1065,13 @@ async fn call(st: &HubState, method: &str, p: Value, web_session: Option<&str>) 
         }
         "hub.tracker.add_issue" => tracker_add_issue(st, p).await,
         "hub.projects.sync" => project_sync(st, p).await,
+        // Fora de `hub_call`: vão ao GitHub.
+        "hub.ideas.get" | "hub.ideas.decide" => {
+            let (st, method) = (st.clone(), method.to_string());
+            tokio::task::spawn_blocking(move || idea_call(&st, &method, &p))
+                .await
+                .map_err(|e| (-32603, e.to_string()))?
+        }
         m if m.starts_with("hub.update.") => update_call(st, method, &p).await,
         "hub.projects.add" | "hub.projects.update" => {
             let (st, method) = (st.clone(), method.to_string());
@@ -1154,6 +1161,41 @@ async fn call(st: &HubState, method: &str, p: Value, web_session: Option<&str>) 
         }
         _ => Err((-32601, format!("método desconhecido: {method}"))),
     }
+}
+
+/// `hub.ideas.get|decide` (#128). A issue criada entra no espelho pelo sync
+/// do projeto, disparado aqui sem esperar por ele.
+fn idea_call(st: &HubState, method: &str, p: &Value) -> RpcResult {
+    use crate::ideas::Decision;
+    let gh = st
+        .github
+        .clone()
+        .ok_or_else(|| (-32000, "sync com o GitHub indisponível neste hub".into()))?;
+    let id = i64_param(p, "id")?;
+    if method == "hub.ideas.get" {
+        return gh.idea_text(id).map(|t| json!(t)).map_err(|m| (-32000, m));
+    }
+    let approve = bool_param(p, "approve")?.ok_or_else(|| invalid("approve é obrigatório"))?;
+    let text = |k: &str| opt_str(p, k).unwrap_or_default().to_string();
+    let decision = if approve {
+        Decision::Approve {
+            title: text("title"),
+            body: text("body"),
+        }
+    } else {
+        Decision::Reject { note: text("note") }
+    };
+    let r = gh.decide_idea(id, decision);
+    // Na falha também: a ideia pode ter saído, ou o projeto ficou bloqueado.
+    st.proposals_changed();
+    let idea = r.map_err(|m| (-32000, m))?;
+    if approve {
+        let project = st.hub.lock().find_project(&idea.owner, &idea.repo);
+        if let Ok(Some(project)) = project {
+            std::thread::spawn(move || gh.sync_projects([project.id]));
+        }
+    }
+    Ok(json!(idea))
 }
 
 /// `hub.health.get`, com a máquina do hub já lida (`machine`).
@@ -1586,6 +1628,7 @@ fn hub_call_locked(st: &HubState, method: &str, p: &Value) -> RpcResult {
             let f = RankingFilter { project, priority };
             Ok(json!(h.ranking(&f, limit).map_err(e)?))
         }
+        "hub.ideas.list" => Ok(json!(h.ideas(ct_core::now_ms()).map_err(e)?)),
         "hub.proposals.list" => {
             let state = crate::agent::proposal_state(p.get("state").and_then(Value::as_str))
                 .map_err(invalid)?;
@@ -2597,6 +2640,8 @@ mod export {
         HubPrFeedback::export_all_to(&dir).unwrap();
         HubCheckLog::export_all_to(&dir).unwrap();
         ct_hub_store::SensitivePr::export_all_to(&dir).unwrap();
+        ct_hub_store::HubIdeas::export_all_to(&dir).unwrap();
+        crate::ideas::HubIdeaText::export_all_to(&dir).unwrap();
         crate::release::HubReleaseStatus::export_all_to(&dir).unwrap();
         crate::push::PushVapidKey::export_all_to(&dir).unwrap();
         crate::channel::EnvPush::export_all_to(&dir).unwrap();

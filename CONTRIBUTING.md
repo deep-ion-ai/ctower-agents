@@ -17,7 +17,7 @@ O repositório é público: não publique tokens, dados pessoais nem dados de ou
 ## Da ideia à issue
 
 - **Análise:** um mantenedor avalia o problema, o encaixe no desenho do projeto, o custo de manter e o risco. Os votos ajudam a priorizar, mas não aprovam sozinhos, e não há prazo garantido. Pode haver perguntas na discussion, e uma ideia pode ser recusada.
-- **Issue:** só ideia analisada e aceita vira issue, aberta por um colaborador com um dos templates (feature, bug ou épico) e o link da discussion.
+- **Issue:** só ideia analisada e aceita vira issue, aberta por um colaborador com um dos templates (feature, bug ou épico) e o link da discussion, ou criada ao aprovar a ideia em Hub › Propostas do gestor, já com o rótulo.
 - **Aprovação:** a issue pronta para implementar recebe o rótulo de aprovação do projeto (padrão `aprovada`). O Control Tower pode exigir esse rótulo para iniciar a sessão de um agente ([`docs/hub.md`](docs/hub.md)). Cada sub-issue de um épico precisa do seu.
 
 ## Implementar (colaboradores)

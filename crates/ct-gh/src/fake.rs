@@ -41,6 +41,8 @@ struct State {
     raw: HashMap<String, String>,
     /// Respostas do `POST /graphql`: (variáveis esperadas, resposta).
     graphql: Vec<(Value, Value)>,
+    /// `X-OAuth-Scopes` das leituras, se o token é clássico.
+    scopes: Option<String>,
 }
 
 /// Servidor GitHub falso. As rotas são casadas pelo caminho completo com a
@@ -209,6 +211,11 @@ impl FakeGitHub {
             .collect()
     }
 
+    /// Escopos que as leituras informam (`X-OAuth-Scopes`).
+    pub fn set_scopes(&self, scopes: &str) {
+        self.state.lock().unwrap().scopes = Some(scopes.to_string());
+    }
+
     /// Atraso antes de cada resposta.
     pub fn set_delay(&self, d: Duration) {
         self.state.lock().unwrap().delay = d;
@@ -358,6 +365,9 @@ fn handle(stream: TcpStream, st: &Mutex<State>) -> std::io::Result<()> {
             let mut h = vec![("ETag".to_string(), r.etag.clone())];
             if let Some(l) = &r.link {
                 h.push(("Link".into(), format!("<{l}>; rel=\"next\"")));
+            }
+            if let Some(x) = &s.scopes {
+                h.push(("X-OAuth-Scopes".into(), x.clone()));
             }
             if if_none_match.as_deref() == Some(r.etag.as_str()) {
                 (304, h, String::new())

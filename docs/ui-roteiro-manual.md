@@ -489,3 +489,12 @@ Pré-requisito: hub 1.37 com a integração do GitHub ligada e um projeto GitHub
 1. Em **Configurações do projeto › Geral › Caminhos sensíveis**, salve `.github/workflows/`. Abra um PR de uma issue que altere `.github/workflows/ci.yml` e rode **Sincronizar agora**. **Esperado:** "Este PR altera: .github/workflows/ci.yml" na tela da issue, no cartão **Revisões** e na **Revisão**.
 2. **Esperado:** "Marcar como revisada" desabilitado até abrir a lista do aviso. Faça um push novo no PR e sincronize: a lista precisa ser aberta de novo.
 3. Salve a lista vazia. **Esperado:** o aviso some.
+
+## 35. Ideias das Discussions (#128)
+
+Pré-requisito: hub 1.38 e um repositório GitHub de teste com Discussions, duas discussions na categoria Ideas e um token com escrita. Os passos publicam comentários e uma issue nele.
+
+1. Rode **Sincronizar este projeto** e abra **Hub › Propostas do gestor**. **Esperado:** as duas ideias em **Ideias das Discussions**, com os votos, e o contador da seção.
+2. **Aprovar…** numa delas, mude o título e crie. **Esperado:** issue com o rótulo de aprovação e o link da discussion, e a discussion com o comentário.
+3. **Rejeitar…** na outra, com o motivo. **Esperado:** motivo comentado e discussion fechada.
+4. Troque a conexão por um token de uma conta sem escrita e sincronize. **Esperado:** aprovar e rejeitar desabilitados, com o motivo.

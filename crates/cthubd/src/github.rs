@@ -88,6 +88,8 @@ pub struct HubGithub {
     /// Projetos que falharam no ciclo periódico (#422): cada um espera o
     /// próprio backoff.
     backoff: Mutex<HashMap<i64, Backoff>>,
+    /// Uma decisão de ideia por vez (#128).
+    deciding: Mutex<()>,
 }
 
 /// Falhas seguidas de um projeto no ciclo periódico.
@@ -114,6 +116,7 @@ impl HubGithub {
             moved: Mutex::new(HashMap::new()),
             running: Mutex::default(),
             backoff: Mutex::default(),
+            deciding: Mutex::default(),
         }
     }
 
@@ -132,6 +135,15 @@ impl HubGithub {
     pub fn with_secret_lookup(mut self, lookup: HubSecretLookup) -> Self {
         self.secrets = Some(lookup);
         self
+    }
+
+    pub(crate) fn hub(&self) -> &SharedHub {
+        &self.hub
+    }
+
+    /// Segura a vez de decidir uma ideia (#128).
+    pub(crate) fn deciding(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.deciding.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Cliente base do GitHub (a API e o `gh` configurados). O token de um
@@ -425,6 +437,7 @@ impl HubGithub {
             self.sync_reviews(&client, project_id, rev, &input)?;
             self.sync_files(&client, &project, rev)?;
             self.sync_deliveries(&client, project_id, rev)?;
+            self.sync_ideas(&client, &project, rev)?;
         }
         Ok(result)
     }
@@ -483,6 +496,9 @@ impl HubGithub {
     /// busca de novo. A falha vem em `ok` e `error`. Síncrono: chame fora do
     /// runtime.
     pub fn sync_now(&self, project_id: i64) -> ProjectSync {
+        if let Err(e) = self.hub.lock().refresh_ideas(project_id) {
+            tracing::warn!("github: projeto {project_id}: ideias: {e}");
+        }
         for _ in 0..3 {
             if let Some(r) = self.sync_locked(project_id) {
                 return r;
@@ -496,7 +512,7 @@ impl HubGithub {
     }
 
     /// O sync completo de cada projeto.
-    fn sync_projects(
+    pub(crate) fn sync_projects(
         &self,
         ids: impl IntoIterator<Item = i64>,
     ) -> ct_ledger::Result<Vec<ProjectSync>> {
@@ -572,6 +588,32 @@ impl HubGithub {
             Err(e) => {
                 tracing::warn!("github: projeto {project_id}: release e entregas não lidas: {e}");
             }
+        }
+        Ok(())
+    }
+
+    /// Ideias das Discussions (#128), a cada 10 minutos por projeto, sem o
+    /// lock durante a rede. A falha não derruba o sync: aparece em Hub ›
+    /// Propostas.
+    fn sync_ideas(
+        &self,
+        client: &GhClient,
+        project: &HubProject,
+        rev: i64,
+    ) -> ct_ledger::Result<()> {
+        if !self.hub.lock().ideas_due(project, now_ms())? {
+            return Ok(());
+        }
+        let read = ct_gh::ideas::fetch(client, &project.gh_owner, &project.gh_repo)
+            .map_err(|e| e.to_string());
+        let h = self.hub.lock();
+        if h.live_project_rev(project.id)? == Some(rev)
+            && h.apply_ideas(project.id, &read, now_ms())?
+        {
+            drop(h);
+            let _ = self
+                .events
+                .send(json!({ "event": "hub.proposals.changed", "data": {} }));
         }
         Ok(())
     }
@@ -852,6 +894,10 @@ mod tests {
                 .with_token_timeout(ct_gh::fake::FAKE_GH_TOKEN_TIMEOUT),
         );
         let (o, r) = ("central", "so-no-hub");
+        gh.set(
+            "/repos/central/so-no-hub",
+            json!({ "has_discussions": false }),
+        );
         gh.set(&issues_path(o, r, "open", None), json!([]));
         gh.set(
             &issues_path(o, r, "closed", Some(&closed_since(now_ms()))),

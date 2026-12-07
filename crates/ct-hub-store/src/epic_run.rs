@@ -2670,6 +2670,8 @@ mod tests {
                      DROP TRIGGER pr_files_cleanup;
                      DROP TABLE pr_files;
                      DROP TABLE project_alias;
+                     DROP TABLE idea;
+                     DROP TABLE idea_source;
                      PRAGMA user_version = 48;",
                     e.id
                 ))
