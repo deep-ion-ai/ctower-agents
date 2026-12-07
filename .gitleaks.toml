@@ -82,8 +82,9 @@ regexes = [
   '''(?i)^noreply@anthropic\.com$''',
   # `icone@2x.png`: nome de arquivo de imagem, não e-mail.
   '''(?i)\.(?:png|jpe?g|gif|webp|svg|avif)$''',
-  # Exceção de fixture: domínio fictício de teste.
+  # Exceções de fixture: domínio fictício e usuário fictício numa URL do git.
   '''(?i)^user@outro\.com$''',
+  '''^fulano@github\.com$''',
 ]
 
 # ---------------------------------------------------------------------------
@@ -131,5 +132,6 @@ regexes = [
   '''(?i)^https?://(?:hub|mac-mini|outro)\.(?:ts\.net|tailnet|jira|minha-tailnet\.ts\.net)$''',
   '''(?i)^https?://(?:evil|ignorado|github|docs)\.(?:com|example)$''',
   '''(?i)^https?://[a-z0-9.-]+\.(?:evil\.io|helper)$''',
+  '''^https://mirror-github\.com$''',
   '''(?i)^https?://s3\.$''',
 ]
