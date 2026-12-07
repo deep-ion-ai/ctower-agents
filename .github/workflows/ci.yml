@@ -58,6 +58,41 @@ jobs:
       - uses: actions/checkout@v4
       - run: bash scripts/lint-processos.sh
 
+  # Varredura de segredos e de dados de outros projetos no diff do PR e do push
+  # (scripts/segredos.sh, regras em .gitleaks.toml, docs/ci.md, issue #123).
+  # Roda em todo PR e push: um segredo vale em qualquer escopo, inclusive no PR
+  # de release. Não usa segredos nem escreve nada: contents: read e o token do
+  # checkout não fica no clone. O gitleaks é o do release oficial, com versão e
+  # sha256 fixos no script.
+  segredos:
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_LINUX || '"ubuntu-22.04"') }}
+    permissions:
+      contents: read
+    steps:
+      # Histórico inteiro: a faixa base..head precisa dos dois lados.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # O evento só entra por env (nunca interpolado no script).
+      - name: Varredura (faixa do PR ou do push; histórico todo no disparo manual)
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          case "$EVENT" in
+            pull_request) bash scripts/segredos.sh "$BASE_SHA..$HEAD_SHA" ;;
+            push) bash scripts/segredos.sh "$BEFORE_SHA..$AFTER_SHA" ;;
+            *) bash scripts/segredos.sh ;;
+          esac
+      # As regras valem de verdade: token, customfield_, e-mail e host de
+      # terceiros falham, valores de exemplo passam.
+      - name: Teste das regras
+        run: bash scripts/test-segredos.sh
+
   rust:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
