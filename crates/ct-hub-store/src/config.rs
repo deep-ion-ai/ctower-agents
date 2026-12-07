@@ -128,6 +128,9 @@ pub struct HubProjectPatch {
     /// Configuração de release (#204): o objeto inteiro substitui o
     /// anterior. Só projetos GitHub + GitHub.
     pub release: Option<ct_core::ReleaseConfig>,
+    /// Caminhos sensíveis (#127): a lista inteira substitui a anterior;
+    /// vazia = desliga. Só projetos GitHub + GitHub.
+    pub sensitive_paths: Option<Vec<String>>,
 }
 
 impl HubProjectPatch {
@@ -146,6 +149,7 @@ impl HubProjectPatch {
             && self.wip_limits.is_none()
             && self.approval.is_none()
             && self.release.is_none()
+            && self.sensitive_paths.is_none()
     }
 }
 
@@ -447,6 +451,11 @@ impl Hub {
             Some(r) => super::release::checked_release(&cur, r)?,
             None => cur.release.clone(),
         };
+        let sensitive = patch
+            .sensitive_paths
+            .as_deref()
+            .map(|s| super::sensitive::checked_sensitive(&cur, s))
+            .transpose()?;
         let sync_env = match patch.sync_env.as_deref() {
             Some(e) => Some((self.resolve_env(e)?, e.trim().to_string())),
             None => None,
@@ -493,6 +502,9 @@ impl Hub {
         }
         if let Some(w) = &patch.wip_limits {
             self.set_wip_limits_in_tx(&key, w)?;
+        }
+        if let Some(s) = &sensitive {
+            self.set_sensitive_paths_in_tx(&key, s)?;
         }
         let p = self.project_by_key(&key)?;
         tx.commit()?;
@@ -660,6 +672,8 @@ impl Hub {
             "DELETE FROM sync_state WHERE project_id = ?1".to_string(),
             "DELETE FROM tracker_status WHERE project_id = ?1".to_string(),
             "DELETE FROM proposal WHERE project_id = ?1".to_string(),
+            "DELETE FROM idea WHERE project_id = ?1".to_string(),
+            "DELETE FROM idea_source WHERE project_id = ?1".to_string(),
             "DELETE FROM agent_rules WHERE project_id = ?1".to_string(),
             "DELETE FROM agent_rules_proposal WHERE project_id = ?1".to_string(),
             // Execuções de épico (#296): o resto sai em cascata.

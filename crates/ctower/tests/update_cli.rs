@@ -68,7 +68,10 @@ impl Env {
         std::fs::create_dir_all(tmp.path().join("config")).unwrap();
         std::fs::write(
             tmp.path().join("config/config.toml"),
-            format!("update_repo = \"{}\"\n", origin.display()),
+            format!(
+                "update_repo = \"{}\"\nupdate_ref = \"main\"\n",
+                origin.display()
+            ),
         )
         .unwrap();
         Env { tmp, origin }
@@ -380,4 +383,142 @@ fn update_recusa_com_sessao_viva_sem_force() {
         .failure()
         .stderr(contains("Falhou e voltou à versão anterior"));
     assert!(u.read("bin/ctowerd").contains("old"));
+}
+
+/// API do GitHub falsa: `releases/latest` responde a tag que está em
+/// `file`; a listagem tem um rascunho mais novo, que ninguém deve ler.
+fn fake_api(file: std::path::PathBuf) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let (code, body) = if buf[..n].starts_with(b"GET /repos/acme/web/releases/latest ") {
+                let tag = std::fs::read_to_string(&file).unwrap_or_default();
+                (200, format!(r#"{{"tag_name":"{tag}"}}"#))
+            } else if buf[..n].starts_with(b"GET /repos/acme/web/releases ") {
+                (200, r#"[{"tag_name":"v9.0.0","draft":true}]"#.into())
+            } else {
+                (404, "{}".into())
+            };
+            let _ = write!(
+                s,
+                "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+/// A URL do GitHub que o git resolve para o repositório local `origin`.
+fn github_env(repo: &str, origin: &Path) -> [(&'static str, String); 3] {
+    [
+        ("GIT_CONFIG_COUNT", "1".into()),
+        (
+            "GIT_CONFIG_KEY_0",
+            format!("url.{}.insteadOf", origin.display()),
+        ),
+        (
+            "GIT_CONFIG_VALUE_0",
+            format!("https://github.com/{repo}.git"),
+        ),
+    ]
+}
+
+/// #125: sem `update_ref`, o canal é a última release publicada. Um merge na
+/// `main` e a tag de um rascunho não mudam a versão oferecida; publicar muda.
+#[test]
+fn canal_padrao_segue_so_a_release_publicada() {
+    let u = Upd::new();
+    let origin = &u.env.origin;
+    std::fs::write(
+        u.path("config/config.toml"),
+        "update_repo = \"https://github.com/acme/web.git\"\n",
+    )
+    .unwrap();
+    git(origin, &["tag", "v0.1.0", &u.c1]);
+    let latest = u.path("latest");
+    std::fs::write(&latest, "v0.1.0").unwrap();
+    let api = fake_api(latest.clone());
+    let update = |args: &[&str]| {
+        u.env
+            .ctower(u.port)
+            .arg("update")
+            .args(args)
+            .env("CTOWER_UPDATE_API", &api)
+            .envs(github_env("acme/web", origin))
+            .env("CTOWER_BIN_DIR", u.path("bin"))
+            .env("CTOWER_CARGO", u.path("fake-cargo"))
+            .env("CTOWER_SYSTEMCTL", u.path("fake-systemctl"))
+            .env("T", u.env.tmp.path())
+            .assert()
+            .success()
+    };
+
+    // `main` já está no c2 (merge sem release).
+    update(&["--check"])
+        .stdout(contains("disponível: 0.1.0"))
+        .stdout(contains("em release (a última publicada)"))
+        .stdout(contains("Em dia."));
+    // Rascunho: a tag existe, mas a release ainda não foi publicada.
+    git(origin, &["tag", "v0.2.0", &u.c2]);
+    update(&["--check"]).stdout(contains("Em dia."));
+    update(&["--run"]);
+    assert_eq!(u.state()["message"], "já está em dia");
+
+    std::fs::write(&latest, "v0.2.0").unwrap();
+    update(&["--check"])
+        .stdout(contains("disponível: 0.2.0"))
+        .stdout(contains("1 commit(s) novo(s)"));
+
+    // Instalado à frente da última release (veio da `main`): não volta.
+    std::fs::write(&latest, "v0.1.0").unwrap();
+    std::fs::write(u.path("health.json"), health(&u.c2)).unwrap();
+    update(&["--check"]).stdout(contains("à frente de release"));
+    update(&["--run"]);
+    let st = u.state();
+    assert_eq!(st["phase"], "done", "{st}");
+    assert_eq!(
+        st["message"],
+        "o instalado está à frente da última release (0.1.0)"
+    );
+    assert!(u.read("bin/ctowerd").contains("old"));
+    assert_eq!(u.read("systemctl.log"), "");
+}
+
+/// #125: no repositório que exige login (404 sem token), a última release
+/// vem do `gh` autenticado.
+#[test]
+fn release_de_repositorio_privado_vem_do_gh() {
+    let env = Env::new();
+    let c1 = commit(&env.origin, "0.1.0", "primeiro");
+    let p = env.tmp.path();
+    git(&env.origin, &["tag", "v0.1.0"]);
+    std::fs::write(
+        p.join("config/config.toml"),
+        "update_repo = \"https://github.com/acme/privado.git\"\n",
+    )
+    .unwrap();
+    // A API falsa só conhece o acme/web: aqui responde 404.
+    let api = fake_api(p.join("latest"));
+    std::fs::create_dir_all(p.join("path")).unwrap();
+    let port = env.daemon(&c1);
+    let check = |gh: &str| {
+        script(&p.join("path/gh"), gh);
+        let path = std::env::var("PATH").unwrap();
+        env.ctower(port)
+            .args(["update", "--check"])
+            .env("CTOWER_UPDATE_API", &api)
+            .envs(github_env("acme/privado", &env.origin))
+            .env("PATH", format!("{}:{path}", p.join("path").display()))
+            .assert()
+    };
+    check(r#"[ "$*" = "api repos/acme/privado/releases/latest" ] && echo '{"tag_name":"v0.1.0"}'"#)
+        .success()
+        .stdout(contains("Em dia."));
+    check("echo 'HTTP 404: Not Found' >&2; exit 1")
+        .failure()
+        .stderr(contains("gh api falhou (saída 1): HTTP 404: Not Found"));
 }

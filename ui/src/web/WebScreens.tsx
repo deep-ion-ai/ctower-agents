@@ -2,6 +2,8 @@
 // visão do hub; as ações vão ao ambiente pelo canal reverso (fase 2, #343) e
 // só aparecem com ele online: retomar (com o Remote Control) e marcar as
 // decisões autônomas como revisadas.
+import { SensitiveNotice } from "../review/SensitiveNotice";
+import { mustOpen, sensitiveOfIssue, useSensitivePrs } from "../review/sensitive";
 import "./web.css";
 import { useState } from "react";
 import { useNow } from "../App";
@@ -126,6 +128,7 @@ export function WebRecovery() {
 export function WebReview() {
   const { envs, dashboards, status, api, refreshHub } = useTower();
   const nav = useNav();
+  const sensitive = useSensitivePrs();
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<{
     key: string;
@@ -145,7 +148,9 @@ export function WebReview() {
     setBusy(key);
     setMsg(null);
     try {
-      const r = await markReviewedOnEnvs(api, onlineFor(owner, repo), owner, repo, gh);
+      const r = await markReviewedOnEnvs(api, onlineFor(owner, repo), owner, repo, gh, (pr) =>
+        sensitive.check(owner, repo, pr),
+      );
       const text =
         r.noPr.length > 0
           ? `Sem PR em ${r.noPr.join(", ")}: marque pelo app desktop.`
@@ -192,6 +197,8 @@ export function WebReview() {
         <ul className="web-list">
           {rows.map(({ project, wi, env }) => {
             const key = `${project.id}:${wi.id}`;
+            const warn = sensitiveOfIssue(sensitive.list, project.gh_owner, project.gh_repo, wi.gh_number);
+            const locked = warn.some(mustOpen);
             const canMark = wi.pending_decisions > 0 && onlineFor(project.gh_owner, project.gh_repo).length > 0;
             return (
               <li key={key} className="web-row">
@@ -232,11 +239,13 @@ export function WebReview() {
                     Ver diff
                   </button>
                 )}
+                <SensitiveNotice prs={warn} />
                 {canMark && (
                   <button
                     type="button"
                     className="btn btn-sm btn-primary"
-                    disabled={busy !== null}
+                    disabled={busy !== null || locked}
+                    title={locked ? "Abra a lista de caminhos sensíveis do PR antes de marcar" : undefined}
                     aria-label={`Marcar decisões de ${itemLabel(project, wi)} como revisadas`}
                     onClick={() => void mark(key, project.gh_owner, project.gh_repo, wi.gh_number)}
                   >

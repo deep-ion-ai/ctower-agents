@@ -112,6 +112,7 @@ const HUB_PROJECT: HubProject = {
   autonomy: { enabled: false, env_id: null, branch: "", base_branch: "", strategy: "merge" },
   autonomy_report: null,
   wip_limits: { max_sessions: null, max_prs: null },
+  sensitive_paths: [],
   approval: { label: "aprovada", required: false },
   release: DEFAULT_RELEASE_CONFIG,
 };
@@ -911,6 +912,27 @@ test("Trabalho em andamento (#126): N de M no Geral e o limite salvo inteiro, va
     owner: "deep-ion-ai",
     repo: "ctower-agents",
     wip_limits: { max_sessions: null, max_prs: 4 },
+  });
+});
+
+test("Caminhos sensíveis (#127): mostra a lista no Geral e salva uma por linha", async () => {
+  const p = { ...HUB_PROJECT, sensitive_paths: [".github/workflows/"] };
+  const api = setupTabs().onHub("hub.projects.update", null).onHub("hub.projects.list", [fx.hubProjectView(p)]);
+  render(
+    <App api={api} initial={{ name: "project", owner: "deep-ion-ai", repo: "ctower-agents", view: "settings", section: "general" }} />,
+  );
+  const user = userEvent.setup();
+  const geral = await screen.findByRole("group", { name: "Geral" });
+  const card = await within(geral).findByRole("region", { name: "Caminhos sensíveis" });
+  expect(card).toHaveTextContent(".github/workflows/");
+  await user.click(within(card).getByRole("button", { name: "Alterar caminhos" }));
+  await user.type(within(card).getByLabelText("Um caminho por linha"), "\n\n scripts/ ");
+  await user.click(within(card).getByRole("button", { name: "Salvar caminhos" }));
+  await waitFor(() => expect(api.hubCallsTo("hub.projects.update")).toHaveLength(1));
+  expect(api.hubCallsTo("hub.projects.update")[0].params).toEqual({
+    owner: "deep-ion-ai",
+    repo: "ctower-agents",
+    sensitive_paths: [".github/workflows/", "scripts/"],
   });
 });
 
@@ -1818,6 +1840,67 @@ describe("Visão geral (#101): Revisões", () => {
     }
     expect(api.callsTo("review.mark_reviewed")).toHaveLength(0);
     expect(api.callsTo("review.get")).toHaveLength(0);
+  });
+
+  // #127: o PR 40 altera o CI; o #15 não tem aviso.
+  const SENSITIVE = {
+    owner: "acme",
+    repo: "acme-web",
+    issue: 12,
+    pr_number: 40,
+    open: true,
+    head_sha: "sha-1",
+    files: [".github/workflows/ci.yml"],
+    truncated: false,
+    pending: false,
+  };
+
+  it("Caminhos sensíveis (#127): o aviso na linha, e marcar só depois de abrir a lista (de novo a cada push)", async () => {
+    let list = [SENSITIVE];
+    const api = envSide(hubSide(setup(true)))
+      .onHub("hub.info", { ...HUB_INFO, protocol: "1.37" })
+      .onHub("hub.prs.sensitive", () => list);
+    render(<App api={api} initial={acmeAt} />);
+    const user = userEvent.setup();
+    const c = await card("Revisões · 2");
+    const r12 = within(c).getByRole("listitem", { name: "Revisão de #12 Login no Safari" });
+    const aviso = await within(r12).findByText(/Este PR altera:/);
+    expect(aviso).toHaveTextContent("Este PR altera: .github/workflows/ci.yml");
+    const b = within(r12).getByRole("button", { name: "Marcar #12 Login no Safari como revisada" });
+    expect(b).toBeDisabled();
+    expect(within(c).getByRole("button", { name: "Marcar #15 Cadastro trava como revisada" })).toBeEnabled();
+    await user.click(aviso);
+    await waitFor(() => expect(b).toBeEnabled());
+
+    // Push novo ainda não mostrado aqui: a conferência do clique recusa.
+    list = [{ ...SENSITIVE, head_sha: "sha-2", files: [".github/workflows/ci.yml", "scripts/x.sh"] }];
+    await user.click(b);
+    expect(await within(c).findByRole("alert")).toHaveTextContent("O PR #40 altera caminhos sensíveis");
+    expect(api.callsTo("review.mark_reviewed")).toHaveLength(0);
+    await waitFor(() => expect(b).toBeDisabled());
+    await user.click(await within(r12).findByText(/e mais 1/));
+    await waitFor(() => expect(b).toBeEnabled());
+    await user.click(b);
+    await waitFor(() => expect(api.callsTo("review.mark_reviewed")).toHaveLength(1));
+  });
+
+  it("Caminhos sensíveis (#127): na tela de Revisão também, e o só pendente avisa sem travar", async () => {
+    let list = [SENSITIVE];
+    const api = envSide(hubSide(setup(true)))
+      .onHub("hub.info", { ...HUB_INFO, protocol: "1.37" })
+      .onHub("hub.prs.sensitive", () => list);
+    render(<App api={api} initial={{ name: "review", env: "wsl", workItemId: 312 }} />);
+    const user = userEvent.setup();
+    const b = await screen.findByRole("button", { name: "Marcar as 2 como revisadas" });
+    const aviso = await screen.findByText(/Este PR altera:/);
+    expect(b).toBeDisabled();
+    for (const x of screen.getAllByRole("button", { name: "Revisada" })) expect(x).toBeDisabled();
+    await user.click(aviso);
+    await waitFor(() => expect(b).toBeEnabled());
+    list = [{ ...SENSITIVE, head_sha: "sha-2", files: [], pending: true }];
+    act(() => api.hubPush("hub.control_room.changed", { project_id: 30 }));
+    expect(await screen.findByText(/o sync ainda não leu os arquivos/)).toBeInTheDocument();
+    expect(b).toBeEnabled();
   });
 
   // #131: checks e threads do PR do item, do espelho do hub, recolhidos na linha.

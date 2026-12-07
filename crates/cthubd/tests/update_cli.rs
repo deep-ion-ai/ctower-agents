@@ -147,7 +147,10 @@ impl Upd {
         std::fs::create_dir_all(p.join("config")).unwrap();
         std::fs::write(
             p.join("config/config.toml"),
-            format!("update_repo = \"{}\"\n", origin.display()),
+            format!(
+                "update_repo = \"{}\"\nupdate_ref = \"main\"\n",
+                origin.display()
+            ),
         )
         .unwrap();
         std::fs::write(p.join("config/ui.token"), UI_TOKEN).unwrap();
@@ -236,6 +239,62 @@ fn check_mostra_a_versao_disponivel() {
         .stdout(contains("instalado:  0.1.0"))
         .stdout(contains("disponível: 0.2.0"))
         .stdout(contains("1 commit(s) novo(s)"));
+}
+
+/// A URL do GitHub que o git resolve para o repositório local `origin`.
+fn github_env(repo: &str, origin: &Path) -> [(&'static str, String); 3] {
+    [
+        ("GIT_CONFIG_COUNT", "1".into()),
+        (
+            "GIT_CONFIG_KEY_0",
+            format!("url.{}.insteadOf", origin.display()),
+        ),
+        (
+            "GIT_CONFIG_VALUE_0",
+            format!("https://github.com/{repo}.git"),
+        ),
+    ]
+}
+
+/// #125: sem `update_ref`, o hub instala a última release publicada, e não a
+/// ponta da `main`.
+#[test]
+fn canal_padrao_instala_a_ultima_release() {
+    let u = Upd::new();
+    let origin = u.path("origin");
+    std::fs::write(
+        u.path("config/config.toml"),
+        "update_repo = \"https://github.com/acme/web.git\"\n",
+    )
+    .unwrap();
+    git(&origin, &["tag", "v0.2.0", &u.c2]);
+    commit(&origin, "0.2.0", "merge sem release");
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut s in l.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            assert!(buf[..n].starts_with(b"GET /repos/acme/web/releases/latest "));
+            let body = r#"{"tag_name":"v0.2.0"}"#;
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    std::fs::write(u.path("after-restart.json"), health(&u.c2)).unwrap();
+    u.cmd(&[])
+        .env("CTOWER_UPDATE_API", &api)
+        .envs(github_env("acme/web", &origin))
+        .assert()
+        .success()
+        .stdout(contains("Concluído: cthubd 0.2.0"));
+    let st = u.state();
+    assert_eq!(st["ref"], "release", "{st}");
+    assert_eq!(st["to"]["commit"], u.c2.as_str(), "{st}");
 }
 
 #[test]

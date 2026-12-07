@@ -7,6 +7,7 @@ import type { HubUpdateStatus } from "../protocol/hub-gen";
 import { errText } from "../hub/calls";
 import { useTower } from "../state/tower";
 import { useNow } from "../App";
+import { branchWarning } from "../util/channel";
 import { ago } from "../util/time";
 import { versionNewer } from "../util/version";
 
@@ -231,6 +232,7 @@ export function EnvUpdates({
             const commits = a && a.commits.length > 0;
             const log = row?.log && row.log.length > 0;
             const checkError = u?.check_error && on;
+            const branch = on && u ? branchWarning(u.ref, a) : null;
             // Uma linha por ambiente; o estado, os commits e o log vão na linha de baixo.
             return (
               <tbody key={e.id} aria-label={`Atualização de ${e.name}`}>
@@ -270,7 +272,7 @@ export function EnvUpdates({
                     </div>
                   </td>
                 </tr>
-                {(row || checkError || commits || log) && (
+                {(row || checkError || branch || commits || log) && (
                   <tr className="update-detail">
                     <td colSpan={5}>
                       {row && (
@@ -279,6 +281,12 @@ export function EnvUpdates({
                         </div>
                       )}
                       {checkError && <div className="update-state muted">erro na verificação: {u?.check_error}</div>}
+                      {branch && (
+                        <div className="update-state muted">
+                          {branch}
+                          {a?.ref_kind && " Para seguir só as releases publicadas, troque o canal para release nos ajustes."}
+                        </div>
+                      )}
                       {commits && (
                         <details>
                           <summary>Commits novos em {u?.ref}</summary>
@@ -401,6 +409,7 @@ export function HubUpdate({ onHubSettings }: { onHubSettings?: () => void }) {
   const row = rowState(live, hub.connected, track, now, "hub");
   const busy = row?.tone === "busy";
   const a = u?.available ?? null;
+  const branch = hub.connected && u ? branchWarning(u.ref, a) : null;
   const canUpdate = !web && hub.connected && !!a?.update_available && !busy;
   const canRollback = !web && hub.connected && !!u?.previous && !busy;
   // Ambientes (conectados) com versão à frente do hub: o hub vai primeiro.
@@ -511,6 +520,13 @@ export function HubUpdate({ onHubSettings }: { onHubSettings?: () => void }) {
           {u?.check_error && hub.connected && (
             <div className="update-state wide muted">erro na verificação: {u.check_error}</div>
           )}
+          {branch && (
+            <div className="update-state wide muted">
+              {branch}
+              {a?.ref_kind &&
+                ' Para seguir só as releases publicadas, use update_ref = "release" no config.toml do hub e reinicie o cthubd.'}
+            </div>
+          )}
           {a && a.commits.length > 0 && (
             <details className="wide">
               <summary>Commits novos em {u?.ref}</summary>
@@ -606,7 +622,7 @@ export function HubUpdate({ onHubSettings }: { onHubSettings?: () => void }) {
       <p className="muted hint">
         {web
           ? "Na web, só o estado: atualize o hub pelo app desktop."
-          : "Canal: update_ref no config.toml do hub (padrão main); o hub verifica sozinho a cada update_check_interval_hours (6 h). No terminal da máquina do hub também há cthubd update e cthubd update --rollback."}
+          : "Canal: update_ref no config.toml do hub (padrão release, a última release publicada); o hub verifica sozinho a cada update_check_interval_hours (6 h). No terminal da máquina do hub também há cthubd update e cthubd update --rollback."}
       </p>
     </section>
   );

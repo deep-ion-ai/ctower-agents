@@ -88,6 +88,8 @@ pub struct HubGithub {
     /// Projetos que falharam no ciclo periódico (#422): cada um espera o
     /// próprio backoff.
     backoff: Mutex<HashMap<i64, Backoff>>,
+    /// Uma decisão de ideia por vez (#128).
+    deciding: Mutex<()>,
 }
 
 /// Falhas seguidas de um projeto no ciclo periódico.
@@ -114,6 +116,7 @@ impl HubGithub {
             moved: Mutex::new(HashMap::new()),
             running: Mutex::default(),
             backoff: Mutex::default(),
+            deciding: Mutex::default(),
         }
     }
 
@@ -132,6 +135,15 @@ impl HubGithub {
     pub fn with_secret_lookup(mut self, lookup: HubSecretLookup) -> Self {
         self.secrets = Some(lookup);
         self
+    }
+
+    pub(crate) fn hub(&self) -> &SharedHub {
+        &self.hub
+    }
+
+    /// Segura a vez de decidir uma ideia (#128).
+    pub(crate) fn deciding(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.deciding.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Cliente base do GitHub (a API e o `gh` configurados). O token de um
@@ -423,7 +435,9 @@ impl HubGithub {
         drop(h);
         if result.ok {
             self.sync_reviews(&client, project_id, rev, &input)?;
+            self.sync_files(&client, &project, rev)?;
             self.sync_deliveries(&client, project_id, rev)?;
+            self.sync_ideas(&client, &project, rev)?;
         }
         Ok(result)
     }
@@ -482,6 +496,9 @@ impl HubGithub {
     /// busca de novo. A falha vem em `ok` e `error`. Síncrono: chame fora do
     /// runtime.
     pub fn sync_now(&self, project_id: i64) -> ProjectSync {
+        if let Err(e) = self.hub.lock().refresh_ideas(project_id) {
+            tracing::warn!("github: projeto {project_id}: ideias: {e}");
+        }
         for _ in 0..3 {
             if let Some(r) = self.sync_locked(project_id) {
                 return r;
@@ -495,7 +512,7 @@ impl HubGithub {
     }
 
     /// O sync completo de cada projeto.
-    fn sync_projects(
+    pub(crate) fn sync_projects(
         &self,
         ids: impl IntoIterator<Item = i64>,
     ) -> ct_ledger::Result<Vec<ProjectSync>> {
@@ -571,6 +588,67 @@ impl HubGithub {
             Err(e) => {
                 tracing::warn!("github: projeto {project_id}: release e entregas não lidas: {e}");
             }
+        }
+        Ok(())
+    }
+
+    /// Ideias das Discussions (#128), a cada 10 minutos por projeto, sem o
+    /// lock durante a rede. A falha não derruba o sync: aparece em Hub ›
+    /// Propostas.
+    fn sync_ideas(
+        &self,
+        client: &GhClient,
+        project: &HubProject,
+        rev: i64,
+    ) -> ct_ledger::Result<()> {
+        if !self.hub.lock().ideas_due(project, now_ms())? {
+            return Ok(());
+        }
+        let read = ct_gh::ideas::fetch(client, &project.gh_owner, &project.gh_repo)
+            .map_err(|e| e.to_string());
+        let h = self.hub.lock();
+        if h.live_project_rev(project.id)? == Some(rev)
+            && h.apply_ideas(project.id, &read, now_ms())?
+        {
+            drop(h);
+            let _ = self
+                .events
+                .send(json!({ "event": "hub.proposals.changed", "data": {} }));
+        }
+        Ok(())
+    }
+
+    /// Arquivos dos PRs dos work items (#127), para o aviso de caminhos
+    /// sensíveis, com as mesmas regras das reviews: só os PRs que mudaram,
+    /// sem o lock durante a rede, e a falha fica no log. Projeto sem lista
+    /// não faz chamada nenhuma.
+    fn sync_files(
+        &self,
+        client: &GhClient,
+        project: &HubProject,
+        rev: i64,
+    ) -> ct_ledger::Result<()> {
+        let targets = self.hub.lock().pr_files_targets(project, now_ms())?;
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let (got, err) =
+            ct_gh::files::fetch_files(client, &project.gh_owner, &project.gh_repo, &targets);
+        if let Some(e) = err {
+            tracing::warn!(
+                "github: projeto {}: arquivos dos PRs não lidos: {e}",
+                project.id
+            );
+        }
+        if got.is_empty() {
+            return Ok(());
+        }
+        let h = self.hub.lock();
+        if h.live_project_rev(project.id)? == Some(rev) {
+            h.apply_pr_files(project.id, &got)?;
+            drop(h);
+            // A UI relê o `hub.prs.sensitive` neste push.
+            let _ = self.events.send(crate::control_room_push(Some(project.id)));
         }
         Ok(())
     }
@@ -816,6 +894,10 @@ mod tests {
                 .with_token_timeout(ct_gh::fake::FAKE_GH_TOKEN_TIMEOUT),
         );
         let (o, r) = ("central", "so-no-hub");
+        gh.set(
+            "/repos/central/so-no-hub",
+            json!({ "has_discussions": false }),
+        );
         gh.set(&issues_path(o, r, "open", None), json!([]));
         gh.set(
             &issues_path(o, r, "closed", Some(&closed_since(now_ms()))),
@@ -1236,6 +1318,111 @@ mod tests {
         assert!(sync.sync_all().unwrap()[0].ok);
         assert_eq!(gh.graphql_calls().len(), 2);
         assert!(feedback(&hub)[0].threads.is_empty());
+    }
+
+    /// #127: o PR que altera `.github/workflows/ci.yml` aparece com o aviso;
+    /// sem lista, nenhuma chamada aos arquivos do PR.
+    #[test]
+    fn aviso_de_caminhos_sensiveis() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = FakeGitHub::start("tok");
+        let bin = fake_gh(tmp.path(), "tok");
+        let client = GhClient::new(
+            GhConfig::new(&gh.url(), bin.to_str().unwrap())
+                .with_token_timeout(ct_gh::fake::FAKE_GH_TOKEN_TIMEOUT),
+        );
+        let (o, r) = ("acme", "acme-web");
+        let arquivos = ct_gh::files::pr_files_path(o, r, 40);
+        gh.set(&issues_path(o, r, "open", None), json!([]));
+        gh.set(
+            &issues_path(o, r, "closed", Some(&closed_since(now_ms()))),
+            json!([]),
+        );
+        gh.set(&pulls_path(o, r, "feat/5-x"), json!([pr(40, "feat/5-x")]));
+        gh.set(&pull_path(o, r, 40), pr(40, "feat/5-x"));
+        gh.set(
+            &arquivos,
+            json!([{ "filename": ".github/workflows/ci.yml" }, { "filename": "src/a.rs" }]),
+        );
+        let outro = Ledger::open_in_memory().unwrap();
+        let p = outro
+            .add_project(&NewProject {
+                name: r.into(),
+                gh_owner: o.into(),
+                gh_repo: r.into(),
+                repo_path: "/longe".into(),
+                base_branch: "develop".into(),
+                protected_branches: vec![],
+            })
+            .unwrap();
+        let wi = outro
+            .ensure_work_item(p.id, 5, WorkItemKind::Issue)
+            .unwrap();
+        outro
+            .set_work_item_branch(wi.id, "feat/5-x", "/longe/wt")
+            .unwrap();
+        let hub = hub_com(o, r);
+        hub.lock()
+            .ingest(
+                outro.env_id(),
+                "outro",
+                &outro.outbox_pending(1000).unwrap(),
+            )
+            .unwrap();
+        let (events, _) = broadcast::channel(16);
+        let sync = HubGithub::new(hub.clone(), client, "hub-id", events);
+        let leituras = || {
+            gh.requests()
+                .into_iter()
+                .filter(|(p, _)| *p == arquivos)
+                .map(|(_, etag)| etag.is_some())
+                .collect::<Vec<_>>()
+        };
+        let configurar = |l: &[&str]| {
+            hub.lock().update_project(
+                o,
+                r,
+                &ct_hub_store::HubProjectPatch {
+                    sensitive_paths: Some(l.iter().map(|s| s.to_string()).collect()),
+                    ..Default::default()
+                },
+            )
+        };
+        let avisos = || hub.lock().sensitive_prs(now_ms()).unwrap();
+
+        // Sem lista: nenhuma chamada extra.
+        assert!(sync.sync_all().unwrap()[0].ok);
+        assert!(leituras().is_empty());
+        assert!(avisos().is_empty());
+
+        // Lista ligada: até o sync ler, o PR fica pendente.
+        assert!(configurar(&["a/*.yml"]).is_err());
+        configurar(&[".github/workflows/"]).unwrap();
+        assert!(avisos()[0].pending && avisos()[0].files.is_empty());
+        assert!(sync.sync_all().unwrap()[0].ok);
+        let a = avisos();
+        assert_eq!(a.len(), 1);
+        assert_eq!((a[0].issue, a[0].pr_number, a[0].open), (5, 40, true));
+        assert_eq!(a[0].files, [".github/workflows/ci.yml"]);
+        assert!(!a[0].pending && !a[0].truncated);
+
+        // PR sem mudança: não relê. Mudou: relê com o ETag, e o 304 mantém.
+        assert!(sync.sync_all().unwrap()[0].ok);
+        assert_eq!(leituras(), [false]);
+        let mut novo = pr(40, "feat/5-x");
+        novo["updated_at"] = json!("2026-10-15T12:00:00Z");
+        gh.set(&pulls_path(o, r, "feat/5-x"), json!([novo.clone()]));
+        gh.set(&pull_path(o, r, 40), novo);
+        assert!(sync.sync_all().unwrap()[0].ok);
+        assert_eq!(leituras(), [false, true]);
+        assert_eq!(avisos(), a);
+
+        // A lista nova vale na hora; vazia desliga.
+        configurar(&["docs/"]).unwrap();
+        assert!(avisos().is_empty());
+        configurar(&[]).unwrap();
+        assert!(avisos().is_empty());
+        assert_eq!(leituras().len(), 2);
     }
 
     /// #149: o login do token do hub vai ao `sync_state.me` do projeto, e

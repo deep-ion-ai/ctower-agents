@@ -10,6 +10,8 @@ import { Icon } from "../shell/icons";
 import { SideContent, SideGroup, SidePanel, SideRow } from "../shell/SidePanel";
 import { prUrl } from "../terminal/TerminalScreen";
 import { diffBlocked, diffTab } from "../diff/diff";
+import { SensitiveNotice } from "./SensitiveNotice";
+import { mustOpen, sensitiveOfPr, useSensitivePrs } from "./sensitive";
 import { reviewKey, useReviewUi, useReviews, type ReviewFilter } from "./ui-store";
 import { entryName, markPr, markReviewed, openPr, projectEntries, useReviewEntries, type ReviewEntry } from "./entries";
 
@@ -128,6 +130,7 @@ function ReviewDetail({ env, workItemId }: { env: string; workItemId: number }) 
   const [busy, setBusy] = useState(false);
   const [ui, setUi] = useReviewUi(reviewKey(env, workItemId));
   const [, putReview] = useReviews();
+  const sensitive = useSensitivePrs();
 
   const dproject = dashboards[env]?.projects.find((p) => p.work_items.some((w) => w.id === workItemId));
   const project = dproject?.project;
@@ -171,6 +174,9 @@ function ReviewDetail({ env, workItemId }: { env: string; workItemId: number }) 
   }, [loadHistory]);
 
   const pr = markPr(review ?? undefined);
+  // Caminhos sensíveis (#127): sem abrir a lista, o PR não é marcado.
+  const warn = pr && project ? sensitiveOfPr(sensitive.list, project.gh_owner, project.gh_repo, pr.number) : [];
+  const locked = warn.some(mustOpen);
   const diffOff = diffBlocked(dwi, infos[env], status[env]?.connected !== false, envs.find((e) => e.id === env)?.name ?? env);
   const pending = review?.decisions ?? [];
   const n = pending.length;
@@ -193,6 +199,7 @@ function ReviewDetail({ env, workItemId }: { env: string; workItemId: number }) 
     if (!pr && !gestor) return;
     setBusy(true);
     try {
+      if (pr && project) await sensitive.check(project.gh_owner, project.gh_repo, pr.number);
       await markReviewed(api, env, workItemId, { pr: pr && !gestor ? pr.number : undefined, ids });
       await load();
       await loadHistory();
@@ -266,7 +273,7 @@ function ReviewDetail({ env, workItemId }: { env: string; workItemId: number }) 
             {pr ? `Abrir ${changeRef(project, pr.number)}` : `Abrir ${change} no ${forge}`}
           </button>
         )}
-        <button type="button" className="btn btn-primary" onClick={() => void mark()} disabled={(!pr && !gestor) || n === 0 || busy}>
+        <button type="button" className="btn btn-primary" onClick={() => void mark()} disabled={(!pr && !gestor) || n === 0 || busy || locked} title={locked ? "Abra a lista de caminhos sensíveis do PR antes de marcar" : undefined}>
           {n === 0 ? "Marcar como revisadas" : n === 1 ? "Marcar 1 como revisada" : `Marcar as ${n} como revisadas`}
         </button>
       </div>
@@ -286,6 +293,7 @@ function ReviewDetail({ env, workItemId }: { env: string; workItemId: number }) 
           `Sem ${change} no espelho do ${forge} (sincronize depois de abrir o ${change}).`
         )}
       </p>
+      <SensitiveNotice prs={warn} />
       <div className="review-filters" role="group" aria-label="Filtrar decisões">
         {FILTERS.map((f) => {
           const count = f.id === "autonomas" ? n : history ? lists[f.id].length : null;
@@ -337,7 +345,7 @@ function ReviewDetail({ env, workItemId }: { env: string; workItemId: number }) 
           onReviewed={
             filter === "autonomas" ? () => void mark([d.id]) : undefined
           }
-          canReview={(!!pr || gestor) && !busy}
+          canReview={(!!pr || gestor) && !busy && !locked}
           onComment={pr && !gestor && project ? comment : undefined}
           change={change}
           forge={forge}

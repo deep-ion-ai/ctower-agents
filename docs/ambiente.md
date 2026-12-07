@@ -36,7 +36,7 @@ glab_bin = "glab"                   # GitLab dos projetos Jira (MRs, branch remo
 
 # Atualização do ctowerd/ctower (build local; veja "Atualizar" abaixo)
 update_repo = "https://github.com/deep-ion-ai/ctower-agents.git"
-update_ref = "main"                 # canal: branch (ex.: "develop") ou tag
+update_ref = "release"              # canal: a última release publicada (padrão), uma branch (ex.: "develop") ou uma tag
 update_check_interval_hours = 6     # 0 desliga a verificação periódica
 
 # Hub (cthubd): origem dos projetos atribuídos a este ambiente (docs/hub.md).
@@ -231,6 +231,14 @@ ctower update              # compila, instala e reinicia (recusa com sessões vi
 ctower update --force      # idem, encerrando as sessões vivas (voltam como interrompidas)
 ctower update --rollback   # volta para a versão anterior (pela UI: env.rollback)
 ```
+
+**Canal (`update_ref`, #125):**
+
+- `release` (padrão): a tag da última release publicada no GitHub, lida da API sem token (num repositório privado, pelo `gh` autenticado). Rascunho e pre-release não contam, e um merge sem release não muda a versão oferecida. Precisa de um `update_repo` do GitHub; com outro, aponte para uma branch ou tag. Se a API não responder, a verificação falha e nada muda. Um build instalado à frente da última release espera a próxima: o `ctower update` não volta de versão.
+- Uma branch (`develop`, `main`): cada merge vira atualização, e a UI avisa. Uma branch chamada `release` se escreve `refs/heads/release`.
+- Uma tag (`v1.2.0`): fica nela, mesmo que seja mais antiga que a instalada.
+
+Um `config.toml` com `update_ref = "main"` escrito continua na `main`; a UI sugere trocar para `release`. Sem a chave, vale o padrão novo.
 
 Se o commit seguido é o da tag `vX.Y.Z` e a release tem o asset `ctower-env-vX.Y.Z-<arch>-<os>.tar.gz` (conferido pelo `.sha256`), o `ctower update` instala dele, sem Rust (precisa do `gh`). Sem asset, ou em outro commit, o build é local: um clone dedicado em `~/.local/share/ctower/update/src` (o clone de desenvolvimento não é tocado) segue o `update_ref`, e o `cargo install --locked` compila em `update/target`, com builds incrementais. A atualização roda numa unidade transitória do systemd (`ctower-update`), fora do serviço do daemon. Assim, o restart não a interrompe. Acompanhe com `journalctl --user -u ctower-update`. O andamento fica em `update/state.json` e o log em `update/update.log`.
 

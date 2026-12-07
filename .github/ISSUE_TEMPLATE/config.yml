@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Propor uma ideia
+    url: https://github.com/deep-ion-ai/ctower-agents/discussions/new?category=ideas
+    about: Ideias e relatos de quem não é colaborador começam em Discussions.
+  - name: Fazer uma pergunta
+    url: https://github.com/deep-ion-ai/ctower-agents/discussions/new?category=q-a
+    about: Dúvidas sobre instalação e uso.

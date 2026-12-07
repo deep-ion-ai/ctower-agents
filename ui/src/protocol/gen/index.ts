@@ -97,6 +97,7 @@ export type { ProviderKind } from "./ProviderKind";
 export type { PruneStatus } from "./PruneStatus";
 export type { Readiness } from "./Readiness";
 export type { RecoveryItem } from "./RecoveryItem";
+export type { RefKind } from "./RefKind";
 export type { Relation } from "./Relation";
 export type { ReleaseConfig } from "./ReleaseConfig";
 export type { ReleaseFlow } from "./ReleaseFlow";

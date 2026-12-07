@@ -2666,7 +2666,12 @@ mod tests {
                      DROP TABLE epic_run_log;
                      ALTER TABLE epic_run DROP COLUMN integration_pr_floor;
                      ALTER TABLE issue_cache DROP COLUMN body_hash;
+                     ALTER TABLE project DROP COLUMN sensitive_paths;
+                     DROP TRIGGER pr_files_cleanup;
+                     DROP TABLE pr_files;
                      DROP TABLE project_alias;
+                     DROP TABLE idea;
+                     DROP TABLE idea_source;
                      PRAGMA user_version = 48;",
                     e.id
                 ))

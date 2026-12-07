@@ -6,8 +6,8 @@
 //! `cthubd update` (cthubd).
 
 use crate::{
-    download, git, log_file, tail, workspace_version, write_state, Build, Phase, Source,
-    UpdateState,
+    download, git, github_repo, log_file, relation, tail, workspace_version, write_state, Build,
+    Phase, Relation, Source, UpdateState, RELEASE,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -425,6 +425,19 @@ impl Runner {
             self.phase(Phase::Done);
             return 0;
         }
+        // No canal `release`, um build à frente da última release (ex.: de
+        // quando o padrão era a `main`) espera a próxima: não volta de versão
+        // sem pedir. Uma tag explícita mais antiga ainda volta.
+        if self.source.git_ref == RELEASE
+            && relation(&src, &self.state.from.commit, &to.commit) == Ok(Relation::Ahead)
+        {
+            self.state.message = Some(format!(
+                "o instalado está à frente da última release ({})",
+                to.version
+            ));
+            self.phase(Phase::Done);
+            return 0;
+        }
 
         // build (falha aqui não toca em nada)
         self.phase(Phase::Build);
@@ -524,12 +537,10 @@ impl Runner {
             "linux"
         };
         let name = format!("{prefix}-{tag}-{arch}-{os}");
-        let repo = self.source.repo.trim_end_matches(".git");
-        let repo = repo
-            .split_once("github.com")
-            .map(|(_, r)| r.trim_start_matches([':', '/']))
-            .unwrap_or(repo)
-            .to_string();
+        let Some(repo) = github_repo(&self.source.repo) else {
+            self.note("update_repo fora do GitHub; compilando do fonte");
+            return false;
+        };
         let tmp = self.dir().join("release");
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::create_dir_all(&tmp);

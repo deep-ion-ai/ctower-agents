@@ -15,6 +15,7 @@ export { projectSecretsOf, useSecrets, type ProjectSecrets } from "./useSecrets"
 export { projectState, syncText } from "./sync";
 export { DocsCard } from "./DocsCard";
 export { SessionTemplatesCard } from "./SessionTemplatesCard";
+export { SensitivePathsCard } from "./SensitivePathsCard";
 export { WipCard } from "./WipCard";
 export { ApprovalCard } from "./ApprovalCard";
 export { ReleaseCard } from "./ReleaseCard";

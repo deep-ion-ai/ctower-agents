@@ -1,9 +1,18 @@
-# Valores falsos de fixtures de teste (mascaramento de PTY, chave age de exemplo,
-# token de exemplo da UI). Nenhum é um segredo real.
+# Varredura de segredos do CI (job `segredos` do ci.yml, scripts/segredos.sh,
+# docs/ci.md). O repositório é público: além dos segredos que o gitleaks já
+# conhece, três regras do projeto barram dado de outro projeto num diff.
+#
+# Falso positivo vai para uma exceção versionada, nunca para um `[skip ci]`:
+#   - valor fictício em fixture: uma linha em `regexes` da regra, ou do
+#     allowlist global (segredos conhecidos);
+#   - achado de um commit antigo: o fingerprint em `.gitleaksignore`.
+# Toda exceção é revisada no PR, como qualquer outra linha.
 [extend]
 useDefault = true
 
-[allowlist]
+# Valores falsos de fixtures de teste (mascaramento de PTY, chave age de exemplo,
+# token de exemplo da UI). Nenhum é um segredo real.
+[[allowlists]]
 description = "fixtures de teste"
 paths = [
   '''crates/ct-pty/src/mask\.rs''',
@@ -11,4 +20,118 @@ paths = [
   '''crates/cthubd/src/ws\.rs''',
   '''ui/src/hub/HubRecovery\.test\.tsx''',
   '''ui/src/settings/SettingsScreen\.test\.tsx''',
+]
+
+# Arquivos que não são texto do projeto: o que o gerenciador de pacotes grava
+# (URLs de registry) e a própria configuração, que lista os padrões abaixo.
+[[allowlists]]
+description = "lockfiles e esta configuração"
+paths = [
+  '''Cargo\.lock''',
+  '''(^|/)package-lock\.json$''',
+  '''(^|/)\.gitleaks\.toml$''',
+  '''(^|/)\.gitleaksignore$''',
+]
+
+# Valores fictícios dos testes de mascaramento de log (crates/ct-http/src/logs.rs
+# e ui/src/logs/logic.test.ts) e do mascaramento de sessão (ct-sessions).
+[[allowlists]]
+description = "tokens fictícios dos testes de mascaramento"
+regexes = [
+  '''glpat-abcdefghijklmnopqrst''',
+  '''sk-ant-api03-abcdefghijklmnop''',
+  '''tok-acme-123456''',
+]
+
+# ---------------------------------------------------------------------------
+# Regra 1: customfield_NNNNN só da lista de exemplos fictícios.
+# ID de campo personalizado de uma instância real do Jira identifica o projeto
+# de onde veio. Use um ID da lista (ou acrescente o novo ID fictício aqui).
+# ---------------------------------------------------------------------------
+[[rules]]
+id = "ctower-customfield-fora-da-lista"
+description = "customfield_ fora da lista de IDs de exemplo fictícios"
+regex = '''customfield_[0-9]+'''
+keywords = ["customfield_"]
+
+[[rules.allowlists]]
+regexTarget = "match"
+regexes = [
+  '''^customfield_(?:1|2|3|9|777|999|99999|10000|10001|10002|10010|10097|10098|10099|10500|10600|10601|10604|10700|10999|11000|11001)$''',
+]
+
+# ---------------------------------------------------------------------------
+# Regra 2: e-mail só de domínio de exemplo.
+# Vale `example.com`, `exemplo.com` (e subdomínios), TLDs reservados (`.test`,
+# `.local`, `.invalid`, `.example`), o remetente do Git sobre SSH, o noreply do
+# GitHub e o co-autor `noreply@anthropic.com`.
+# ---------------------------------------------------------------------------
+[[rules]]
+id = "ctower-email-fora-de-exemplo"
+description = "e-mail fora de example.com e dos domínios de exemplo"
+regex = '''[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}'''
+keywords = ["@"]
+
+[[rules.allowlists]]
+regexTarget = "match"
+regexes = [
+  '''(?i)@(?:[a-z0-9-]+\.)*(?:example|exemplo)\.(?:com|org|net)$''',
+  '''(?i)@(?:[a-z0-9-]+\.)*[a-z0-9-]+\.(?:test|local|invalid|example|localhost)$''',
+  '''(?i)^git@github\.com$''',
+  '''(?i)@users\.noreply\.github\.com$''',
+  '''(?i)^noreply@anthropic\.com$''',
+  # `icone@2x.png`: nome de arquivo de imagem, não e-mail.
+  '''(?i)\.(?:png|jpe?g|gif|webp|svg|avif)$''',
+  # Exceções de fixture: domínio fictício e usuário fictício numa URL do git.
+  '''(?i)^user@outro\.com$''',
+  '''^fulano@github\.com$''',
+]
+
+# ---------------------------------------------------------------------------
+# Regra 3: host (URL com nome com ponto, ou IPv4) só da lista de permitidos.
+# Nome de servidor ou instância de terceiros não entra no repositório. Nomes
+# de um rótulo só (`http://hub:8080`, `https://x`) não são varridos.
+# ---------------------------------------------------------------------------
+[[rules]]
+id = "ctower-host-fora-da-lista"
+description = "host fora da lista de permitidos"
+regex = '''(?i)https?://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9][a-z0-9-]*|https?://[0-9]{1,3}(?:\.[0-9]{1,3}){3}'''
+keywords = ["http://", "https://"]
+
+[[rules.allowlists]]
+regexTarget = "match"
+regexes = [
+  # Domínios e TLDs reservados para exemplo (RFC 2606 / RFC 6761) e os
+  # equivalentes em português usados nos testes.
+  '''(?i)^https?://(?:[a-z0-9-]+\.)*(?:example|exemplo)\.(?:com|org|net|test|ts\.net)$''',
+  '''(?i)^https?://(?:[a-z0-9-]+\.)*[a-z0-9-]+\.(?:test|local|invalid|example|localhost)$''',
+  # Máquina local e faixas de documentação/teste (RFC 5737).
+  '''^https?://127\.0\.0\.1$''',
+  '''^https?://192\.0\.2\.[0-9]{1,3}$''',
+  '''^https?://10\.0\.0\.[0-9]{1,3}$''',
+  # Serviços públicos que o produto chama ou documenta.
+  '''(?i)^https?://(?:www\.|api\.|cli\.)?github\.com$''',
+  '''(?i)^https?://(?:raw|objects)\.githubusercontent\.com$''',
+  '''(?i)^https?://(?:www\.)?gitlab\.com$''',
+  '''(?i)^https?://(?:www\.)?claude\.ai$''',
+  '''(?i)^https?://api\.anthropic\.com$''',
+  '''(?i)^https?://(?:fcm|www|oauth2|fonts)\.googleapis\.com$''',
+  '''(?i)^https?://(?:web\.push|www)\.apple\.com$''',
+  '''(?i)^https?://www\.(?:w3|apache)\.org$''',
+  '''(?i)^https?://www\.(?:conventionalcommits|contributor-covenant)\.org$''',
+  '''(?i)^https?://(?:v2|schema)\.tauri\.app$''',
+  '''(?i)^https?://(?:sh\.)?rustup\.rs$''',
+  '''(?i)^https?://deb\.nodesource\.com$''',
+  '''(?i)^https?://cloud-images\.ubuntu\.com$''',
+  '''(?i)^https?://age-encryption\.org$''',
+  '''(?i)^https?://host\.docker\.internal$''',
+  # Fixtures de teste com host inventado (inclui os de "domínio parecido",
+  # que o teste usa para provar que o host é comparado inteiro).
+  '''(?i)^https?://(?:[a-z0-9-]+\.)*(?:cloudflareaccess\.com|backblazeb2\.com)$''',
+  '''(?i)^https?://(?:[a-z0-9]{1,2}|jira|gl)\.(?:io|x|com)$''',
+  '''(?i)^https?://(?:hub|mac-mini|outro)\.(?:ts\.net|tailnet|jira|minha-tailnet\.ts\.net)$''',
+  '''(?i)^https?://(?:evil|ignorado|github|docs)\.(?:com|example)$''',
+  '''(?i)^https?://[a-z0-9.-]+\.(?:evil\.io|helper)$''',
+  '''^https://mirror-github\.com$''',
+  '''(?i)^https?://s3\.$''',
 ]

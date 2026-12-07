@@ -128,6 +128,14 @@ pub const METHODS: &[MethodSpec] = &[
         result: "HubPrFeedback",
         scopes: UI_WEB,
     },
+    // PRs que alteram caminhos sensíveis (#127), de todos os projetos com
+    // lista; relido no push `hub.control_room.changed`.
+    MethodSpec {
+        name: "hub.prs.sensitive",
+        params: "null",
+        result: "SensitivePr[]",
+        scopes: UI_WEB,
+    },
     // Fim do log de um job do Actions de um check do item (#131), lido na
     // hora com o token do hub e não gravado.
     MethodSpec {
@@ -184,6 +192,27 @@ pub const METHODS: &[MethodSpec] = &[
         name: "hub.proposals.decide",
         params: "{ id?: number | null; ids?: number[] | null; approve: boolean; note?: string | null; value?: unknown }",
         result: "HubProposal | ProposalDecided[]",
+        scopes: UI_WEB,
+    },
+    // Ideias das Discussions (#128). Aprovar leva `title` e `body` da issue;
+    // rejeitar, o motivo em `note`. Para completar uma decisão `incomplete`,
+    // bastam `id` e `approve`.
+    MethodSpec {
+        name: "hub.ideas.list",
+        params: "null",
+        result: "HubIdeas",
+        scopes: UI_WEB,
+    },
+    MethodSpec {
+        name: "hub.ideas.get",
+        params: "{ id: number }",
+        result: "HubIdeaText",
+        scopes: UI_WEB,
+    },
+    MethodSpec {
+        name: "hub.ideas.decide",
+        params: "{ id: number; approve: boolean; title?: string | null; body?: string | null; note?: string | null }",
+        result: "HubIdea",
         scopes: UI_WEB,
     },
     // Regras do agente (épico #353): a web só lê; editar, importar e decidir ficam no desktop.

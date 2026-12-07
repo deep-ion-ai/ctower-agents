@@ -196,3 +196,20 @@ jobs:
               platforms: {"darwin-aarch64": {signature: $sig, url: $url}}}' > latest.json
           gh release upload "$TAG" latest.json --clobber
           gh release edit "$TAG" --draft=false --latest
+
+  # Check único do ui para o ruleset da develop (docs/ci.md, issue #424), como o
+  # ci-ok do ci.yml. Fica pulado na publicação (input tag, inclusive a chamada do
+  # release.yml): não há PR para bloquear. Job novo entra no needs.
+  ui-ok:
+    needs: [changes, web, macos, release]
+    if: always() && inputs.tag == ''
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_LINUX || '"ubuntu-22.04"') }}
+    permissions: {}
+    steps:
+      - env:
+          RESULTADOS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Resultados: $RESULTADOS"
+          for r in $RESULTADOS; do
+            case "$r" in success | skipped) ;; *) exit 1 ;; esac
+          done

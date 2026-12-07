@@ -24,6 +24,9 @@ import type { HubDashboard } from "./HubDashboard";
 import type { HubEnv } from "./HubEnv";
 import type { HubHealth } from "./HubHealth";
 import type { HubHistory } from "./HubHistory";
+import type { HubIdea } from "./HubIdea";
+import type { HubIdeaText } from "./HubIdeaText";
+import type { HubIdeas } from "./HubIdeas";
 import type { HubInfo } from "./HubInfo";
 import type { HubPlanAccounts } from "./HubPlanAccounts";
 import type { HubPrFeedback } from "./HubPrFeedback";
@@ -62,6 +65,7 @@ import type { RecoveryGenerated } from "./RecoveryGenerated";
 import type { RecoveryStatus } from "./RecoveryStatus";
 import type { SecretChanged } from "./SecretChanged";
 import type { SecretsList } from "./SecretsList";
+import type { SensitivePr } from "./SensitivePr";
 import type { TrackerIssueAdded } from "./TrackerIssueAdded";
 import type { WebSessionsRevoked } from "./WebSessionsRevoked";
 
@@ -98,6 +102,7 @@ export const HUB_METHOD_SCOPES = {
     "hub.workitem.history",
     "hub.workitem.body",
     "hub.workitem.pr_feedback",
+    "hub.prs.sensitive",
     "hub.workitem.check_log",
     "hub.workitem.set_status",
     "hub.workitem.set_priority",
@@ -107,6 +112,9 @@ export const HUB_METHOD_SCOPES = {
     "hub.health.get",
     "hub.proposals.list",
     "hub.proposals.decide",
+    "hub.ideas.list",
+    "hub.ideas.get",
+    "hub.ideas.decide",
     "hub.rules.get",
     "hub.rules.set",
     "hub.rules.import",
@@ -186,6 +194,7 @@ export const HUB_METHOD_SCOPES = {
     "hub.workitem.history",
     "hub.workitem.body",
     "hub.workitem.pr_feedback",
+    "hub.prs.sensitive",
     "hub.workitem.check_log",
     "hub.workitem.set_status",
     "hub.workitem.set_priority",
@@ -194,6 +203,9 @@ export const HUB_METHOD_SCOPES = {
     "hub.health.get",
     "hub.proposals.list",
     "hub.proposals.decide",
+    "hub.ideas.list",
+    "hub.ideas.get",
+    "hub.ideas.decide",
     "hub.rules.get",
     "hub.rules.history",
     "hub.rules.proposals.list",
@@ -270,6 +282,7 @@ export interface HubMethods {
   "hub.workitem.history": { params: { owner: string; repo: string; number: number; limit?: number | null; before_hlc?: number | null; include_sub_issues?: boolean | null }; result: HubHistory };
   "hub.workitem.body": { params: { owner: string; repo: string; number: number }; result: HubWorkItemBody };
   "hub.workitem.pr_feedback": { params: { owner: string; repo: string; number: number }; result: HubPrFeedback };
+  "hub.prs.sensitive": { params: null; result: SensitivePr[] };
   "hub.workitem.check_log": { params: { owner: string; repo: string; number: number; job_id: number }; result: HubCheckLog };
   "hub.workitem.set_status": { params: { owner: string; repo: string; number: number; status: string; reason?: string | null }; result: HubWorkItem };
   "hub.workitem.set_priority": { params: { owner: string; repo: string; number: number; priority: "P0" | "P1" | "P2" | "P3" | null; reason?: string | null }; result: HubWorkItem };
@@ -279,6 +292,9 @@ export interface HubMethods {
   "hub.health.get": { params: { owner?: string | null; repo?: string | null; min_severity?: string | null } | null; result: HubHealth };
   "hub.proposals.list": { params: { state?: string | null; owner?: string | null; repo?: string | null; number?: number | null; limit?: number | null } | null; result: HubProposals };
   "hub.proposals.decide": { params: { id?: number | null; ids?: number[] | null; approve: boolean; note?: string | null; value?: unknown }; result: HubProposal | ProposalDecided[] };
+  "hub.ideas.list": { params: null; result: HubIdeas };
+  "hub.ideas.get": { params: { id: number }; result: HubIdeaText };
+  "hub.ideas.decide": { params: { id: number; approve: boolean; title?: string | null; body?: string | null; note?: string | null }; result: HubIdea };
   "hub.rules.get": { params: { owner: string; repo: string; epic_number?: number | null }; result: HubRules };
   "hub.rules.set": { params: { owner: string; repo: string; epic_number?: number | null; content: string; base_version?: number | null; note?: string | null }; result: HubRuleVersion };
   "hub.rules.import": { params: { owner: string; repo: string; epic_number?: number | null; content: string; base_version?: number | null; note?: string | null }; result: HubRuleVersion };

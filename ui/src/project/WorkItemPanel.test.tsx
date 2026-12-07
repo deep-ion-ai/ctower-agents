@@ -62,6 +62,7 @@ const HUB_PROJECT: HubProject = {
   autonomy: { enabled: false, env_id: null, branch: "", base_branch: "", strategy: "merge" },
   autonomy_report: null,
   wip_limits: { max_sessions: null, max_prs: null },
+  sensitive_paths: [],
   approval: { label: "aprovada", required: false },
   release: DEFAULT_RELEASE_CONFIG,
 };
@@ -1000,4 +1001,26 @@ test("Enviar ao agente (#132): sem sessão, a modal de início vem com o pedido 
   const params = api.callsTo("session.start")[0].params;
   expect(params.prompt).toContain("Corrija e responda nas threads.");
   expect(params.feedback).toEqual({ prs: [121], checks: [{ pr: 121, name: "lint", log: false }], threads: [], edited: false });
+});
+
+test("Caminhos sensíveis (#127): a tela da issue mostra o que o PR aberto altera", async () => {
+  const pr = {
+    owner: "deep-ion-ai",
+    repo: "ctower-agents",
+    issue: 50,
+    pr_number: 120,
+    open: true,
+    head_sha: "sha-1",
+    files: [".github/workflows/ci.yml"],
+    truncated: false,
+    pending: false,
+  };
+  // O PR já encerrado da mesma issue não entra.
+  const api = build(true)
+    .onHub("hub.info", hubInfo({ protocol: "1.37" }))
+    .onHub("hub.prs.sensitive", [pr, { ...pr, pr_number: 90, open: false, files: ["scripts/x.sh"] }]);
+  render(<App api={api} initial={{ name: "project", owner: "deep-ion-ai", repo: "ctower-agents" }} />);
+  const panel = await openPanel(userEvent.setup(), "ui: painel de detalhe");
+  expect(await within(panel).findByText(/Este PR altera:/)).toHaveTextContent(".github/workflows/ci.yml");
+  expect(panel).not.toHaveTextContent("scripts/x.sh");
 });

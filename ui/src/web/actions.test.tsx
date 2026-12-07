@@ -10,7 +10,7 @@ import type { FakeDaemonApi } from "../api/fake";
 import type { Dashboard, Review, Session } from "../protocol/gen";
 import type { HubSession } from "../protocol/hub-gen";
 import type { Screen } from "../state/nav";
-import { hubEnv } from "../test/fixtures";
+import { hubEnv, hubInfo } from "../test/fixtures";
 import { setViewport } from "../test/viewport";
 import { ENV, envCalls, hubItem, hubSession, now, webApi } from "../test/web";
 import { resetRcRequests } from "./envActions";
@@ -338,8 +338,27 @@ describe("Revisão: marcar decisões como revisadas", () => {
         pending = 0;
         return { marked: 2 };
       });
+    // #127: o PR 310 altera o CI; só marca depois de aberta a lista.
+    api.onHub("hub.info", hubInfo({ protocol: "1.37" })).onHub("hub.prs.sensitive", [
+      {
+        owner: "deep-ion-ai",
+        repo: "ctower-agents",
+        issue: 201,
+        pr_number: 310,
+        open: true,
+        head_sha: "sha-1",
+        files: [".github/workflows/ci.yml"],
+        truncated: false,
+        pending: false,
+      },
+    ]);
     const user = renderApp(api, { name: "review" });
-    await user.click(await screen.findByRole("button", { name: /^Marcar decisões de .*#201/ }));
+    const aviso = await screen.findByText(/Este PR altera:/);
+    const marcar = await screen.findByRole("button", { name: /^Marcar decisões de .*#201/ });
+    expect(marcar).toBeDisabled();
+    await user.click(aviso);
+    await waitFor(() => expect(marcar).toBeEnabled());
+    await user.click(marcar);
     expect(await screen.findByText("2 decisões marcadas como revisadas.")).toBeInTheDocument();
     expect(api.callsTo("review.get")[0].params).toEqual({ work_item_id: 77 });
     expect(api.callsTo("review.mark_reviewed")).toEqual([

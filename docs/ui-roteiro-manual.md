@@ -191,14 +191,14 @@ Rode no Windows (WSL) e no macOS com o Mac mini remoto.
 
 ## 11. Atualizações
 
-Pré-requisito: um commit novo no `update_ref` do ambiente (padrão `main`). Para testar sem mexer em `main`, use `update_ref = "develop"` no `~/.config/ctower/config.toml` da distro e rode `ctower restart`.
+Pré-requisito: uma versão nova no `update_ref` do ambiente (padrão `release`, a última release publicada). Para testar sem publicar uma release, use `update_ref = "develop"` no `~/.config/ctower/config.toml` da distro e rode `ctower restart`.
 
 1. Em **Configurações → Atualizações**, clique **Verificar agora**. **Esperado:** cada ambiente mostra a versão e o commit instalados e "X · N commit(s) novo(s)". O detalhe **Commits novos** lista os commits.
 2. Sem sessões vivas, clique **Atualizar** no ambiente e confirme. **Esperado:** a linha passa por "buscando o código…", "compilando…" e assim por diante. A primeira vez leva alguns minutos, porque é um build completo. Depois aparece "reconectando…" e, sem você fazer nada, "atualizado para X · <commit>". Na distro, `ctower status` mostra a versão nova.
 3. Com uma sessão viva, clique **Atualizar**. **Esperado:** a confirmação avisa que "1 sessão(ões) viva(s) serão encerradas" e o botão vira **Atualizar e encerrar sessões**. Cancele. No terminal da distro, `ctower update` recusa e diz quantas sessões há.
 4. Falha: na distro, troque `update_ref` para um ref que não compila (ou que não existe) e atualize. **Esperado:** a linha mostra "falhou: …" com o **Fim do log**, e o daemon segue na versão anterior, conectado.
 5. Rollback: em **Configurações → Ambiente**, **Reverter** e confirme. **Esperado:** volta à versão anterior e a UI reconecta. Com sessão viva, a confirmação avisa e o botão vira **Reverter e encerrar sessões**.
-5a. Em **Configurações → Ambiente**, troque o **Canal** (`update_ref`) para `develop` e o **Intervalo de sincronização** para 60. **Esperado:** aplica sem restart (o `config.toml` da distro mostra os valores). Intervalo 10 é recusado na hora; **Restaurar padrão** volta a `main`.
+5a. Em **Configurações → Ambiente**, troque o **Canal** (`update_ref`) para `develop` e o **Intervalo de sincronização** para 60. **Esperado:** aplica sem restart (o `config.toml` da distro mostra os valores). Intervalo 10 é recusado na hora. Com `develop`, o item avisa "Seguindo a branch develop: cada merge vira atualização"; **Trocar para release** (ou **Restaurar padrão**) volta a `release` e o aviso some.
 6. App: com uma release mais nova que a instalada, abra o app. **Esperado:** "App X disponível" no cabeçalho. Em **Atualizações → Atualizar o app → Atualizar e reiniciar**, o download mostra a porcentagem, o instalador roda sem perguntas e o app reabre na versão nova.
 7. Incompatível: com um daemon de protocolo major diferente, **Esperado:** o aviso no topo oferece **Atualizar <ambiente>** (daemon defasado) ou **Atualizar o app** (app defasado).
 
@@ -481,3 +481,20 @@ Pré-requisito: o hub na versão com o `hub.resources.get` (hub 1.32), um ambien
 5. **Hub › Recursos** (grupo Operação, ou `recursos hub` na paleta) mostra os cartões Sistema, CPU, Memória e Discos da máquina do `cthubd`, com o papel **dados** no volume do `hub.db`, e se atualiza a cada 5 s enquanto está na tela.
 6. Desligue o hub (ou abra o app sem hub). **Esperado:** a tabela da Manutenção mostra só os ambientes conectados direto, lidos agora pelo `env.resources`, sem a linha do Hub e com "Sem hub conectado: …".
 7. Na PWA, **Hub › Recursos** fica habilitada e mostra o mesmo; o atalho para a atualização do hub vira "A atualização fica no app desktop".
+
+## 34. Caminhos sensíveis no PR (#127)
+
+Pré-requisito: hub 1.37 com a integração do GitHub ligada e um projeto GitHub de teste (por exemplo `acme/acme-web`).
+
+1. Em **Configurações do projeto › Geral › Caminhos sensíveis**, salve `.github/workflows/`. Abra um PR de uma issue que altere `.github/workflows/ci.yml` e rode **Sincronizar agora**. **Esperado:** "Este PR altera: .github/workflows/ci.yml" na tela da issue, no cartão **Revisões** e na **Revisão**.
+2. **Esperado:** "Marcar como revisada" desabilitado até abrir a lista do aviso. Faça um push novo no PR e sincronize: a lista precisa ser aberta de novo.
+3. Salve a lista vazia. **Esperado:** o aviso some.
+
+## 35. Ideias das Discussions (#128)
+
+Pré-requisito: hub 1.38 e um repositório GitHub de teste com Discussions, duas discussions na categoria Ideas e um token com escrita. Os passos publicam comentários e uma issue nele.
+
+1. Rode **Sincronizar este projeto** e abra **Hub › Propostas do gestor**. **Esperado:** as duas ideias em **Ideias das Discussions**, com os votos, e o contador da seção.
+2. **Aprovar…** numa delas, mude o título e crie. **Esperado:** issue com o rótulo de aprovação e o link da discussion, e a discussion com o comentário.
+3. **Rejeitar…** na outra, com o motivo. **Esperado:** motivo comentado e discussion fechada.
+4. Troque a conexão por um token de uma conta sem escrita e sincronize. **Esperado:** aprovar e rejeitar desabilitados, com o motivo.
