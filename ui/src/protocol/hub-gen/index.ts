@@ -187,6 +187,7 @@ export type { SecretKind } from "./SecretKind";
 export type { SecretScope } from "./SecretScope";
 export type { SecretsList } from "./SecretsList";
 export type { SecretsStatus } from "./SecretsStatus";
+export type { SensitivePr } from "./SensitivePr";
 export type { SessionMode } from "./SessionMode";
 export type { SessionState } from "./SessionState";
 export type { SessionTemplates } from "./SessionTemplates";

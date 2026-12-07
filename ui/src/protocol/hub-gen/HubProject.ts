@@ -77,6 +77,12 @@ approval: ApprovalConfig,
  */
 release: ReleaseConfig, 
 /**
+ * Caminhos sensíveis (#127): o PR que altera algum ganha o aviso na
+ * revisão. Vazio = desligado. Sem configuração, vale a lista padrão do
+ * repositório. Ausente num hub anterior: vazio.
+ */
+sensitive_paths: Array<string>, 
+/**
  * Endereços e prefixos das conexões do projeto (#277), derivados pelo
  * hub nas respostas à UI (`Hub::with_endpoints`). Não é cadastro:
  * `None` no que sai do banco.

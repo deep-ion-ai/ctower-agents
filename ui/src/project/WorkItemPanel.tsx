@@ -46,6 +46,7 @@ import { DesktopOnly } from "../web/DesktopOnly";
 import { diffBlocked, diffTab } from "../diff/diff";
 import { DISCARD_LABEL, useDiscard } from "../recovery/discard";
 import { PrFeedbackView } from "../review/PrFeedbackView";
+import { IssueSensitiveNotice } from "../review/SensitiveNotice";
 
 export const PR_TEXT: Record<PrState, string> = { open: "aberto", merged: "mesclado", closed: "fechado" };
 export const ORIGIN_TEXT = { autonoma: "autônoma", orientada: "orientada", manual: "manual" } as const;
@@ -847,6 +848,8 @@ export function WorkItemPanel({
               </table>
             </section>
           )}
+          {/* Caminhos sensíveis que o PR aberto altera (#127). */}
+          {hasWi && hubUp && <IssueSensitiveNotice owner={owner} repo={repo} number={n} />}
           {/* Checks e review do PR (#131): só com PR aberto no espelho do hub. */}
           {hasWi && hubUp && (
             <PrFeedbackView

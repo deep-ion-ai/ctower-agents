@@ -481,3 +481,11 @@ Pré-requisito: o hub na versão com o `hub.resources.get` (hub 1.32), um ambien
 5. **Hub › Recursos** (grupo Operação, ou `recursos hub` na paleta) mostra os cartões Sistema, CPU, Memória e Discos da máquina do `cthubd`, com o papel **dados** no volume do `hub.db`, e se atualiza a cada 5 s enquanto está na tela.
 6. Desligue o hub (ou abra o app sem hub). **Esperado:** a tabela da Manutenção mostra só os ambientes conectados direto, lidos agora pelo `env.resources`, sem a linha do Hub e com "Sem hub conectado: …".
 7. Na PWA, **Hub › Recursos** fica habilitada e mostra o mesmo; o atalho para a atualização do hub vira "A atualização fica no app desktop".
+
+## 34. Caminhos sensíveis no PR (#127)
+
+Pré-requisito: hub 1.37 com a integração do GitHub ligada e um projeto GitHub de teste (por exemplo `acme/acme-web`).
+
+1. Em **Configurações do projeto › Geral › Caminhos sensíveis**, salve `.github/workflows/`. Abra um PR de uma issue que altere `.github/workflows/ci.yml` e rode **Sincronizar agora**. **Esperado:** "Este PR altera: .github/workflows/ci.yml" na tela da issue, no cartão **Revisões** e na **Revisão**.
+2. **Esperado:** "Marcar como revisada" desabilitado até abrir a lista do aviso. Faça um push novo no PR e sincronize: a lista precisa ser aberta de novo.
+3. Salve a lista vazia. **Esperado:** o aviso some.

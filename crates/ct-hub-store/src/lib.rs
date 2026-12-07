@@ -47,6 +47,7 @@ mod release;
 mod releases;
 mod rename;
 mod rules;
+mod sensitive;
 mod tracker;
 mod views;
 mod web_sessions;
@@ -114,6 +115,7 @@ pub use rules::{
     HubRuleVersion, HubRules, HubRulesHistory, HubRulesProposal, HubRulesProposals,
     RulesProposalFilter,
 };
+pub use sensitive::SensitivePr;
 pub use tracker::HubTrackerStatus;
 
 pub use push::{
@@ -1155,6 +1157,27 @@ CREATE TABLE project_alias (
 );
 CREATE INDEX project_alias_project_idx ON project_alias(project_id);
 "#,
+    // 56: caminhos sensíveis do projeto (#127): a lista no cadastro
+    // (JSON; nulo = a padrão do repositório, `[]` = desligada) e os arquivos
+    // de cada PR, lidos do GitHub só nos projetos com lista. `pr_updated_at`
+    // é o `updated_at` do PR na última leitura. O gatilho leva a linha junto
+    // quando o PR sai do `pr_cache`.
+    r#"
+ALTER TABLE project ADD COLUMN sensitive_paths TEXT;
+CREATE TABLE pr_files (
+  project_id    INTEGER NOT NULL,
+  pr_number     INTEGER NOT NULL,
+  pr_updated_at INTEGER NOT NULL,
+  files         TEXT NOT NULL,
+  truncated     INTEGER NOT NULL DEFAULT 0,
+  etag          TEXT,
+  PRIMARY KEY (project_id, pr_number)
+);
+CREATE TRIGGER pr_files_cleanup AFTER DELETE ON pr_cache
+BEGIN
+  DELETE FROM pr_files WHERE project_id = OLD.project_id AND pr_number = OLD.number;
+END;
+"#,
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1383,6 +1406,11 @@ pub struct HubProject {
     /// Configuração de release (#204). Ausente num hub anterior: desligada.
     #[serde(default)]
     pub release: ct_core::ReleaseConfig,
+    /// Caminhos sensíveis (#127): o PR que altera algum ganha o aviso na
+    /// revisão. Vazio = desligado. Sem configuração, vale a lista padrão do
+    /// repositório. Ausente num hub anterior: vazio.
+    #[serde(default)]
+    pub sensitive_paths: Vec<String>,
     /// Endereços e prefixos das conexões do projeto (#277), derivados pelo
     /// hub nas respostas à UI (`Hub::with_endpoints`). Não é cadastro:
     /// `None` no que sai do banco.
@@ -1555,7 +1583,7 @@ const PROJECT_COLS: &str =
      sync_env_id, docs_config, session_templates, autonomy_config, \
      (SELECT l.autonomy FROM project_location l WHERE l.project_id = project.id \
         AND l.env_id = json_extract(project.autonomy_config, '$.env_id')), \
-     wip_limits, approval_config, release_config";
+     wip_limits, approval_config, release_config, sensitive_paths";
 const WORK_ITEM_COLS: &str = "id, project_id, gh_number, kind, status, branch, created_at, \
                               closed_at, priority, rank, model, effort";
 const SESSION_COLS: &str = "id, env_id, work_item_id, tool, tool_session_id, cwd, state, \
@@ -1567,10 +1595,15 @@ const EVENT_COLS: &str =
     "id, uid, env_id, hlc, ts, project_id, work_item_id, session_id, type, payload";
 
 fn row_to_project(r: &Row) -> rusqlite::Result<HubProject> {
+    let (owner, repo): (String, String) = (r.get(1)?, r.get(2)?);
+    let sensitive_paths = match r.get::<_, Option<String>>(22)? {
+        Some(_) => json_col(r, 22)?,
+        None => ct_core::default_sensitive_paths(&owner, &repo),
+    };
     Ok(HubProject {
         id: r.get(0)?,
-        gh_owner: r.get(1)?,
-        gh_repo: r.get(2)?,
+        gh_owner: owner,
+        gh_repo: repo,
         name: r.get(3)?,
         base_branch: r.get(4)?,
         protected_branches: json_col(r, 5)?,
@@ -1590,6 +1623,7 @@ fn row_to_project(r: &Row) -> rusqlite::Result<HubProject> {
         wip_limits: json_col(r, 19)?,
         approval: json_col(r, 20)?,
         release: json_col(r, 21)?,
+        sensitive_paths,
         endpoints: None,
     })
 }
@@ -5827,7 +5861,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, HUB_MIGRATIONS.len() as i64);
-        assert_eq!(v, 55);
+        assert_eq!(v, 56);
         let k = hub.env_pubkey("env-nb").unwrap().unwrap();
         assert_eq!(k.pubkey, "age1chave");
         assert_eq!(k.delivered.as_deref(), Some("age1chave"));

@@ -128,6 +128,14 @@ pub const METHODS: &[MethodSpec] = &[
         result: "HubPrFeedback",
         scopes: UI_WEB,
     },
+    // PRs que alteram caminhos sensíveis (#127), de todos os projetos com
+    // lista; relido no push `hub.control_room.changed`.
+    MethodSpec {
+        name: "hub.prs.sensitive",
+        params: "null",
+        result: "SensitivePr[]",
+        scopes: UI_WEB,
+    },
     // Fim do log de um job do Actions de um check do item (#131), lido na
     // hora com o token do hub e não gravado.
     MethodSpec {

@@ -1496,6 +1496,7 @@ fn hub_call_locked(st: &HubState, method: &str, p: &Value) -> RpcResult {
                 checks: h.pr_checks_for_work_item(wi.id).map_err(e)?,
             }))
         }
+        "hub.prs.sensitive" => Ok(json!(h.sensitive_prs(ct_core::now_ms()).map_err(e)?)),
         "hub.workitem.set_status" => {
             let (owner, repo) = (str_param(p, "owner")?, str_param(p, "repo")?);
             let number = i64_param(p, "number")?;
@@ -1898,6 +1899,17 @@ fn wip_param(p: &Value) -> Result<Option<ct_core::WipLimits>, (i64, String)> {
     }
 }
 
+/// `sensitive_paths` de `hub.projects.update` (#127): a lista inteira;
+/// vazia = desliga.
+fn sensitive_param(p: &Value) -> Result<Option<Vec<String>>, (i64, String)> {
+    match p.get("sensitive_paths") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone())
+            .map(Some)
+            .map_err(|_| invalid("sensitive_paths deve ser uma lista de caminhos")),
+    }
+}
+
 /// `approval` (#124): `{ label, required }`, campos ausentes = padrão
 /// (rótulo `aprovada`, sem exigir); o objeto inteiro substitui o anterior.
 /// Rótulo vazio desliga.
@@ -2126,12 +2138,13 @@ fn project_write(st: &HubState, method: &str, p: &Value) -> RpcResult {
         wip_limits: wip_param(p)?,
         approval: approval_param(p)?,
         release: release_param(p)?,
+        sensitive_paths: sensitive_param(p)?,
     };
     if patch.is_empty() {
         return Err(invalid(
             "nada a mudar: informe name, base_branch, protected_branches, tracker, forge, \
              branch_pattern, attribution, sync_env, docs, session_templates, autonomy, wip_limits, \
-             approval ou release",
+             approval, release ou sensitive_paths",
         ));
     }
     let cur = st
@@ -2583,6 +2596,7 @@ mod export {
         HubWorkItemBody::export_all_to(&dir).unwrap();
         HubPrFeedback::export_all_to(&dir).unwrap();
         HubCheckLog::export_all_to(&dir).unwrap();
+        ct_hub_store::SensitivePr::export_all_to(&dir).unwrap();
         crate::release::HubReleaseStatus::export_all_to(&dir).unwrap();
         crate::push::PushVapidKey::export_all_to(&dir).unwrap();
         crate::channel::EnvPush::export_all_to(&dir).unwrap();

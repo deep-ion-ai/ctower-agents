@@ -1,0 +1,6 @@
+/* Aviso de caminhos sensíveis no PR (#127): cartão Revisões, telas da issue e de Revisão, web. */
+.sensitive { flex-basis: 100%; min-width: 0; box-sizing: border-box; padding: 8px 10px; font-size: 13px; border: 1px solid var(--attention-border); border-radius: 6px; background: var(--attention-card); }
+.sensitive > summary { cursor: pointer; color: var(--attention); overflow-wrap: anywhere; }
+.sensitive ul { margin: 8px 0 0; padding-left: 20px; max-height: 240px; overflow: auto; font-size: 12px; overflow-wrap: anywhere; user-select: text; }
+.sensitive-pending { flex-basis: 100%; min-width: 0; }
+.sensitive-note { margin: 6px 0 0; font-size: 12px; }
