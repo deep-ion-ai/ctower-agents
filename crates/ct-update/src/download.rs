@@ -5,9 +5,10 @@
 //! exige login (ver [`needs_token`]). O agente nunca repassa `Authorization`
 //! em redirect: o ajuste é explícito aqui, não o padrão do ureq.
 
+use ct_proc::process::{cite, describe_status, exec, Job};
 use serde_json::Value;
+use std::ffi::OsStr;
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 use ureq::RedirectAuthHeaders;
 
@@ -26,6 +27,7 @@ pub fn api() -> String {
 
 const UA: &str = "ct-update";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const GH_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 fn agent(timeout: Duration) -> ureq::Agent {
@@ -75,9 +77,24 @@ pub fn latest_release(api: &str, repo: &str) -> Result<String, String> {
         Ok(r) => r.into_json().map_err(|e| format!("{what}: {e}"))?,
         // 404 é "sem release" no público e "sem acesso" no privado.
         Err(ureq::Error::Status(401 | 404, _)) if needs_token(api, repo) => {
-            let out = crate::run(Command::new("gh").args(["api", &path]))
-                .map_err(|e| format!("{what}: {e}"))?;
-            serde_json::from_str(&out).map_err(|e| format!("{what}: {e}"))?
+            let out = exec(
+                OsStr::new("gh"),
+                &["api".into(), path.into()],
+                Job {
+                    envs: vec![("GH_PROMPT_DISABLED".into(), "1".into())],
+                    ..Default::default()
+                },
+                GH_TIMEOUT,
+            )
+            .map_err(|e| format!("{what}: gh: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "{what}: gh api falhou ({}): {}",
+                    describe_status(&out.status),
+                    cite(&String::from_utf8_lossy(&out.stderr), None)
+                ));
+            }
+            serde_json::from_slice(&out.stdout).map_err(|e| format!("{what}: {e}"))?
         }
         Err(ureq::Error::Status(404, _)) => {
             return Err(format!("{repo} não tem release publicada"))

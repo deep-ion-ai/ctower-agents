@@ -826,6 +826,7 @@ version = "1.13.1"
 dependencies = [
  "ct-core",
  "ct-ledger",
+ "ct-proc",
  "libc",
  "rusqlite",
  "serde",

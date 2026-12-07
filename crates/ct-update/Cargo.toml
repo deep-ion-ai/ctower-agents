@@ -11,6 +11,7 @@ license.workspace = true
 [dependencies]
 ct-core.workspace = true
 ct-ledger.workspace = true
+ct-proc.workspace = true
 libc.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
