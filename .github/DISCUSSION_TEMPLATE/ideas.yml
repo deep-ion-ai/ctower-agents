@@ -1,0 +1,31 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Antes de abrir, procure uma ideia parecida e vote nela. O repositório é público: não inclua tokens, dados pessoais nem dados de outros projetos (use exemplos fictícios). Vulnerabilidade não vai aqui: siga o [SECURITY.md](https://github.com/deep-ion-ai/ctower-agents/security/policy).
+  - type: textarea
+    id: problema
+    attributes:
+      label: Problema
+      description: O que não funciona ou falta hoje, e em que situação.
+    validations:
+      required: true
+  - type: textarea
+    id: proposta
+    attributes:
+      label: Proposta
+      description: O que você gostaria que acontecesse.
+    validations:
+      required: true
+  - type: textarea
+    id: alternativas
+    attributes:
+      label: Alternativas
+      description: O que você já tentou ou considerou, inclusive como contorna o problema hoje.
+  - type: textarea
+    id: impacto
+    attributes:
+      label: Impacto
+      description: Quem é afetado, com que frequência e o que muda se a ideia for feita.
+    validations:
+      required: true

@@ -55,12 +55,15 @@ pub fn check() -> i32 {
         "disponível: {} ({}) em {} de {}",
         a.build.version,
         short(&a.build.commit),
-        a.git_ref,
+        ct_update::ref_label(&a.git_ref),
         source.repo
     );
     match a.relation {
         Relation::Same => println!("Em dia."),
-        Relation::Ahead => println!("O instalado está à frente de {}.", a.git_ref),
+        Relation::Ahead => println!(
+            "O instalado está à frente de {}.",
+            ct_update::ref_label(&a.git_ref)
+        ),
         Relation::Behind => {
             println!(
                 "Atualização disponível: {} commit(s) novo(s).",
@@ -72,7 +75,7 @@ pub fn check() -> i32 {
         }
         Relation::Diverged => println!(
             "Atualização disponível (o instalado não veio de {}).",
-            a.git_ref
+            ct_update::ref_label(&a.git_ref)
         ),
         Relation::Unknown => println!("Atualização disponível (commit instalado desconhecido)."),
     }

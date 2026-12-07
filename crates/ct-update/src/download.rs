@@ -1,22 +1,33 @@
-//! Download dos assets de release sem token (#232).
+//! Última release publicada (#125) e download dos assets sem token (#232).
 //!
 //! Um repositório público se baixa sem nenhum cabeçalho de autenticação. O
 //! `gh` autenticado só entra quando o próprio GitHub mostra que o repositório
 //! exige login (ver [`needs_token`]). O agente nunca repassa `Authorization`
 //! em redirect: o ajuste é explícito aqui, não o padrão do ureq.
 
+use ct_proc::process::{cite, describe_status, exec, Job};
 use serde_json::Value;
+use std::ffi::OsStr;
 use std::path::Path;
 use std::time::Duration;
 use ureq::RedirectAuthHeaders;
 
 /// Site do GitHub: `<WEB>/<owner>/<repo>/releases/download/<tag>/<arquivo>`.
 pub const WEB: &str = "https://github.com";
-/// API do GitHub, usada só para descobrir se o repositório exige login.
+/// API do GitHub: a última release e se o repositório exige login.
 pub const API: &str = "https://api.github.com";
+
+/// [`API`], ou `CTOWER_UPDATE_API` (testes).
+pub fn api() -> String {
+    std::env::var("CTOWER_UPDATE_API")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| API.into())
+}
 
 const UA: &str = "ct-update";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const GH_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 fn agent(timeout: Duration) -> ureq::Agent {
@@ -48,6 +59,58 @@ pub fn needs_token(api: &str, repo: &str) -> bool {
         Err(ureq::Error::Status(code, _)) => matches!(code, 401 | 404),
         Err(_) => false,
     }
+}
+
+/// Tag da última release publicada de `repo` (`owner/repo`). O
+/// `releases/latest` do GitHub ignora rascunhos e pre-releases. Sem token,
+/// como o download; o `gh` autenticado só entra no repositório que exige
+/// login ([`needs_token`]).
+pub fn latest_release(api: &str, repo: &str) -> Result<String, String> {
+    let path = format!("repos/{repo}/releases/latest");
+    let what = format!("última release de {repo}");
+    let r = agent(PROBE_TIMEOUT)
+        .get(&format!("{api}/{path}"))
+        .set("Accept", "application/vnd.github+json")
+        .set("User-Agent", UA)
+        .call();
+    let body: Value = match r {
+        Ok(r) => r.into_json().map_err(|e| format!("{what}: {e}"))?,
+        // 404 é "sem release" no público e "sem acesso" no privado.
+        Err(ureq::Error::Status(401 | 404, _)) if needs_token(api, repo) => {
+            let out = exec(
+                OsStr::new("gh"),
+                &["api".into(), path.into()],
+                Job {
+                    envs: vec![("GH_PROMPT_DISABLED".into(), "1".into())],
+                    ..Default::default()
+                },
+                GH_TIMEOUT,
+            )
+            .map_err(|e| format!("{what}: gh: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "{what}: gh api falhou ({}): {}",
+                    describe_status(&out.status),
+                    cite(&String::from_utf8_lossy(&out.stderr), None)
+                ));
+            }
+            serde_json::from_slice(&out.stdout).map_err(|e| format!("{what}: {e}"))?
+        }
+        Err(ureq::Error::Status(404, _)) => {
+            return Err(format!("{repo} não tem release publicada"))
+        }
+        Err(ureq::Error::Status(403 | 429, _)) => {
+            return Err(format!(
+                "{what}: limite de requisições da API do GitHub; tente mais tarde"
+            ))
+        }
+        Err(e) => return Err(format!("{what}: {e}")),
+    };
+    body["tag_name"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .map(String::from)
+        .ok_or_else(|| format!("{what}: resposta sem tag_name"))
 }
 
 /// Baixa `url` para `dest`. Sem `token` não sai nenhum `Authorization`. Com
@@ -142,6 +205,25 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
         assert!(seen.iter().all(|(_, auth)| !auth), "{seen:?}");
+    }
+
+    #[test]
+    fn ultima_release_sem_token_e_erros_claros() {
+        let (l, p) = local();
+        let seen = serve(l, 5, |path| match path {
+            "/repos/o/r/releases/latest" => (200, String::new(), r#"{"tag_name":"v1.2.0"}"#.into()),
+            "/repos/o/vazio" => (200, String::new(), r#"{"private":false}"#.into()),
+            "/repos/o/limite/releases/latest" => (403, String::new(), "{}".into()),
+            "/repos/o/estranho/releases/latest" => (200, String::new(), "{}".into()),
+            _ => (404, String::new(), "{}".into()),
+        });
+        let api = format!("http://127.0.0.1:{p}");
+        assert_eq!(latest_release(&api, "o/r").unwrap(), "v1.2.0");
+        let err = |r: &str| latest_release(&api, r).unwrap_err();
+        assert_eq!(err("o/vazio"), "o/vazio não tem release publicada");
+        assert!(err("o/limite").contains("limite de requisições"));
+        assert!(err("o/estranho").contains("sem tag_name"));
+        assert!(seen.lock().unwrap().iter().all(|(_, auth)| !auth));
     }
 
     #[test]

@@ -33,6 +33,7 @@ import {
 } from "./PlanSettings";
 import { usePlanPrefs } from "../plan/usePlan";
 import { DEFAULT_PLAN_PREFS, DEFAULT_STALE_MINUTES, sameThresholds } from "../plan/thresholds";
+import { RELEASE } from "../util/channel";
 import { ProjectsSettings } from "./ProjectsSettings";
 import {
   SCOPE_SECTIONS,
@@ -744,7 +745,7 @@ function useEnvItems(env: string | undefined): Item[] {
   if (!env) return [];
   const info = infos[env];
   const on = !!status[env]?.connected;
-  // Canal seguido pelo daemon (`update_ref`, padrão `main`); `null` = sem dado.
+  // Canal seguido pelo daemon (`update_ref`); `null` = sem dado.
   const ref = info?.update?.ref ?? null;
   // Editáveis pelo `env.config.*`; sem ele (daemon antigo), só leitura com a chave do config.toml.
   const refItem = cfg.items?.update_ref;
@@ -815,12 +816,12 @@ function useEnvItems(env: string | undefined): Item[] {
       name: "Canal",
       shownKey: "update_ref",
       keys: ["update_ref", "update_repo"],
-      keywords: "branch tag main develop",
-      description: `Branch ou tag de onde o ctowerd é recompilado (padrão ${refItem?.default ?? "main"}). Vale na hora: a próxima verificação já segue o canal novo.${readOnlyHint}`,
+      keywords: "branch tag main develop release",
+      description: `${refItem?.default === RELEASE ? "release (a última release publicada) ou a branch ou tag" : "Branch ou tag"} de onde o ctowerd é atualizado (padrão ${refItem?.default ?? "main"}). Vale na hora: a próxima verificação já segue o canal novo.${readOnlyHint}`,
       modified: refItem ? configChanged(refItem) : ref !== null && ref !== "main",
       restore: refItem && (() => void cfg.set("update_ref", refItem.default)),
       control: refItem ? (
-        <UpdateRefControl cfg={cfg} />
+        <UpdateRefControl cfg={cfg} available={info?.update?.available} />
       ) : (
         <span className="mono" aria-label="Canal de atualização">
           {ref ?? (on ? "daemon sem suporte a atualização" : "sem conexão")}

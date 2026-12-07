@@ -165,7 +165,8 @@ pub struct HubConfig {
     pub docs_backup_max_mb: u64,
     /// Repositório de onde o `cthubd update` compila a versão nova.
     pub update_repo: String,
-    /// Canal do `cthubd update`: branch (ex.: `develop`) ou tag.
+    /// Canal das atualizações: `release` (a última release publicada, o
+    /// padrão, #125), uma branch (ex.: `develop`) ou uma tag.
     pub update_ref: String,
     /// Intervalo da verificação de atualização do hub (só confere, nunca
     /// instala, #421); `0` desliga (o `hub.update.check` continua).
@@ -309,7 +310,7 @@ impl Default for HubConfig {
             docs_backup_keep: crate::backup::DEFAULT_DOCS_KEEP,
             docs_backup_max_mb: crate::backup::DEFAULT_DOCS_MAX_MB,
             update_repo: "https://github.com/deep-ion-ai/ctower-agents.git".into(),
-            update_ref: "main".into(),
+            update_ref: "release".into(),
             update_check_interval_hours: 6,
             health: ct_hub_store::HealthThresholds::default(),
             recovery_reverify_days: crate::secrets::DEFAULT_REVERIFY_DAYS,
@@ -474,7 +475,7 @@ mod tests {
         );
         assert_eq!((c.backup_interval_hours, c.backup_keep), (0, 3));
         assert_eq!(c.gh_sync_interval_secs, 60);
-        assert_eq!(c.update_ref, "main");
+        assert_eq!(c.update_ref, "release");
         assert_eq!(c.update_check_interval_hours, 6);
         assert_eq!(c.health.stale_days, 5);
         assert_eq!(c.health.blocked_days, 2);

@@ -19,6 +19,7 @@ import {
   RepositoryCard,
   SessionTemplatesCard,
   SyncEnvCard,
+  SensitivePathsCard,
   WipCard,
   keyOf,
   projectSecretsOf,
@@ -120,6 +121,7 @@ export function ProjectSettings({
         <>
           {body}
           <WipCard project={p} settings={settings} readOnly={web} />
+          {!isJira(pr) && <SensitivePathsCard project={p} settings={settings} readOnly={web} />}
           <RenameCard
             project={p}
             settings={settings}
