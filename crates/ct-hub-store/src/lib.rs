@@ -33,6 +33,7 @@ mod connection;
 mod control_room;
 mod digest;
 mod env_keys;
+mod epic_external;
 mod epic_run;
 mod github_sync;
 mod health;
@@ -93,6 +94,7 @@ pub use digest::{
     digest_push_body, AutonomyWip, DigestIssue, DigestProject, DigestUsage, MorningDigest,
 };
 pub use env_keys::{EnvAssignmentRev, EnvPubkey, EnvSecretsInput};
+pub use epic_external::{external_cited, external_pending, external_stop, EpicExternalBlocker};
 pub use epic_run::{
     EpicApproval, EpicDecision, EpicNode, EpicNodePatch, EpicPlan, EpicPlanDraft, EpicPlanEdge,
     EpicPlanNode, EpicPlanNodeInput, EpicPlanSessionInput, EpicPlanSessionNode, EpicProposal,

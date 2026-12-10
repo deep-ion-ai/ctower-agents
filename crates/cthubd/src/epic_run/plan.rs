@@ -14,6 +14,10 @@
 //!   bloqueante fora do épico conta quando está mesclado na base ou
 //!   concluído ([`Snapshot::external`]). Pronta que deixa de estar volta a
 //!   `pendente`.
+//! - **Espera externa (#441):** o nó pendente cujos bloqueantes do épico já
+//!   estão mesclados e que espera só por bloqueante fora dele grava o evento
+//!   `external_wait`; quando deixa de esperar, `external_ready`. Um por
+//!   transição ([`Snapshot::external_waiting`]), não a cada ciclo.
 //! - **Início:** só com a execução em `executando`, o ambiente online, a
 //!   conta sem janela esgotada, vaga em `max_parallel` (nós vivos:
 //!   [`EpicNodeState::is_live`]) e nenhuma área sobreposta à de outro nó
@@ -244,6 +248,9 @@ pub struct Snapshot {
     /// Bloqueantes fora do épico: `true` = mesclado na base ou concluído.
     /// Ausente = desconhecido, bloqueia.
     pub external: BTreeMap<i64, bool>,
+    /// Nós cujo último evento da espera externa é `external_wait` (#441):
+    /// o motor grava a transição uma vez, não a cada ciclo.
+    pub external_waiting: BTreeSet<i64>,
     /// Sessões dos nós, por id.
     pub sessions: BTreeMap<String, SessionSnap>,
     pub env_online: bool,
@@ -363,6 +370,15 @@ pub enum Action {
     MigrateFingerprint {
         number: i64,
         fingerprint: String,
+        message: String,
+    },
+    /// O nó passou a esperar só por bloqueante fora do épico (`waiting`,
+    /// com os bloqueantes) ou deixou de esperar (#441). O runner grava o
+    /// evento `external_wait` ou `external_ready`.
+    ExternalWait {
+        number: i64,
+        waiting: bool,
+        blockers: Vec<i64>,
         message: String,
     },
     /// Pedido de decisão ao desenvolvedor; com `block`, o nó fica
@@ -818,6 +834,66 @@ pub fn decide(s: &Snapshot) -> Outcome {
                 }
             }
         }
+    }
+
+    // 2b. Espera por issue fora do épico (#441): um evento por transição.
+    let ext_ready = |b: i64| s.external.get(&b).copied().unwrap_or(false);
+    let waits: BTreeMap<i64, Vec<i64>> = plan
+        .nodes
+        .iter()
+        .map(|n| n.number)
+        .filter(|n| {
+            nodes.get(n).is_some_and(|x| {
+                matches!(x.state, EpicNodeState::Pendente | EpicNodeState::Pronta)
+                    && !merged_now.contains(n)
+            })
+        })
+        .map(|n| {
+            (
+                n,
+                ct_hub_store::external_pending(plan, n, merged, ext_ready),
+            )
+        })
+        .filter(|(_, b)| !b.is_empty())
+        .collect();
+    for (n, b) in &waits {
+        if !s.external_waiting.contains(n) {
+            let which = b.iter().map(|x| slug(*x)).collect::<Vec<_>>().join(", ");
+            out.actions.push(Action::ExternalWait {
+                number: *n,
+                waiting: true,
+                blockers: b.clone(),
+                message: format!(
+                    "{}: as sub-issues do épico que ela espera estão mescladas; falta {which}, \
+                     fora do épico",
+                    slug(*n)
+                ),
+            });
+        }
+    }
+    for n in s.external_waiting.iter().filter(|n| !waits.contains_key(n)) {
+        let cited: Vec<i64> = plan
+            .edges
+            .iter()
+            .filter(|e| e.number == *n && !in_plan.contains(&e.blocker))
+            .map(|e| e.blocker)
+            .collect();
+        let message = if !cited.is_empty() && cited.iter().all(|b| ext_ready(*b)) {
+            let which = cited
+                .iter()
+                .map(|x| slug(*x))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{}: {which}, fora do épico, ficou pronta", slug(*n))
+        } else {
+            format!("{}: não espera mais por issue fora do épico", slug(*n))
+        };
+        out.actions.push(Action::ExternalWait {
+            number: *n,
+            waiting: false,
+            blockers: cited,
+            message,
+        });
     }
 
     // 3. Início.

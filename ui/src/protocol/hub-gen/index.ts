@@ -58,6 +58,7 @@ export type { EnvOnline } from "./EnvOnline";
 export type { EnvPush } from "./EnvPush";
 export type { EpicDecision } from "./EpicDecision";
 export type { EpicDecisionOrigin } from "./EpicDecisionOrigin";
+export type { EpicExternalBlocker } from "./EpicExternalBlocker";
 export type { EpicNode } from "./EpicNode";
 export type { EpicNodeState } from "./EpicNodeState";
 export type { EpicPlan } from "./EpicPlan";

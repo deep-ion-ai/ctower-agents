@@ -4,6 +4,7 @@
 // decisão. Testadas em epicRun.test.ts.
 import type {
   EpicDecisionOrigin,
+  EpicExternalBlocker,
   EpicNode,
   EpicNodeState,
   EpicPlan,
@@ -377,4 +378,47 @@ export function projectNameOf(
 ): string {
   const p = projects.find((x) => x.project.gh_owner === run.owner && x.project.gh_repo === run.repo)?.project;
   return p?.name || `${run.owner}/${run.repo}`;
+}
+
+/** O estado de um bloqueante fora do épico (#441), para a pessoa. */
+export const EXTERNAL_STATE_TEXT: Record<EpicExternalBlocker["state"], string> = {
+  ready: "pronta",
+  pending: "aberta",
+  unknown: "fora do espelho do hub",
+};
+
+/**
+ * O que um nó do plano ainda espera (#441): os bloqueantes do épico que
+ * faltam mesclar (`internal`) e os de fora dele que ainda não estão prontos
+ * (`external`). Bloqueante de fora sem a descrição do hub (hub anterior à
+ * #441) fica em `internal`, como antes: só o número.
+ */
+export function nodeWaits(
+  plan: EpicPlan,
+  nodes: readonly EpicNode[],
+  external: readonly EpicExternalBlocker[],
+  number: number,
+): { internal: number[]; external: EpicExternalBlocker[] } {
+  const inPlan = new Set(plan.nodes.map((n) => n.number));
+  const merged = new Set(nodes.filter((n) => n.state === "mesclada").map((n) => n.number));
+  const info = new Map(external.map((b) => [b.number, b]));
+  const deps = blockersOf(plan).get(number) ?? [];
+  const internal: number[] = [];
+  const out: EpicExternalBlocker[] = [];
+  for (const d of deps) {
+    if (inPlan.has(d)) {
+      if (!merged.has(d)) internal.push(d);
+      continue;
+    }
+    const b = info.get(d);
+    if (!b) internal.push(d);
+    else if (b.state !== "ready") out.push(b);
+  }
+  return { internal, external: out };
+}
+
+/** "#4 (épico #20), aberta": o bloqueante fora do épico numa linha. */
+export function externalText(b: EpicExternalBlocker): string {
+  const epic = b.parent !== null ? ` (épico #${b.parent})` : "";
+  return `#${b.number}${epic}, ${EXTERNAL_STATE_TEXT[b.state]}`;
 }
