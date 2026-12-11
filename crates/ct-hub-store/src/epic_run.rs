@@ -127,17 +127,213 @@ pub struct EpicPlanEdge {
     pub source: String,
 }
 
-/// Proposta da sessão de plano: sub-issue nova (`nova`) ou divisão de uma
-/// existente (`dividir`, com `from`). Só é criada depois da aprovação.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Um bloqueante de proposta (#444): uma issue que já existe (do épico ou
+/// de fora) ou outra proposta do mesmo plano, pelo índice em `proposals`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct EpicProposalBlocker {
+    #[serde(default)]
+    pub number: Option<i64>,
+    /// Índice da outra proposta (0 = a primeira).
+    #[serde(default)]
+    pub proposal: Option<u32>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Proposta da sessão de plano: sub-issue nova (`nova`) ou parte de uma
+/// existente dividida (`dividir`, com `from`). Só é criada depois da
+/// aprovação. Traz os campos de um nó (#444): na aprovação vira um nó do
+/// plano com número provisório ([`proposal_slot`]), trocado pelo número da
+/// issue quando ela é criada.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct EpicProposal {
     pub kind: String,
     pub title: String,
     #[serde(default)]
     pub body: String,
+    /// `dividir`: a sub-issue dividida (precisa estar no plano).
     #[serde(default)]
     pub from: Option<i64>,
+    /// `dividir`: a original fica no plano, bloqueada pelas partes (o que
+    /// sobrar dela roda depois). Sem isso, ela sai do plano.
+    #[serde(default)]
+    pub keep_original: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Caminhos ou globs normalizados, como os do nó.
+    #[serde(default)]
+    pub areas: Vec<String>,
+    /// O que precisa estar mesclado antes dela.
+    #[serde(default)]
+    pub blocked_by: Vec<EpicProposalBlocker>,
+    /// Sub-issues do plano que esperam por ela.
+    #[serde(default)]
+    pub blocks: Vec<i64>,
+    /// Posição sugerida na ordem do plano, na escala dos nós: entra antes
+    /// do nó que está nela (0 = antes do primeiro; o total de nós = no fim).
+    #[serde(default)]
+    pub position: Option<i64>,
+    /// Justificativa curta.
+    #[serde(default)]
+    pub reason: String,
+    /// Depois da aprovação: a issue criada.
+    #[serde(default)]
+    pub issue: Option<i64>,
+    /// Depois da aprovação: por que a criação falhou (a última tentativa).
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Depois da aprovação: o desenvolvedor seguiu sem ela.
+    #[serde(default)]
+    pub ignored: bool,
+}
+
+impl EpicProposal {
+    /// Aprovada e ainda sem issue nem desistência: o plano espera por ela.
+    pub fn is_pending(&self) -> bool {
+        self.issue.is_none() && !self.ignored
+    }
+}
+
+/// Número provisório da proposta `i` (0 = a primeira) no plano aprovado,
+/// até a issue existir (#444): negativo, nunca o de uma issue.
+pub fn proposal_slot(i: usize) -> i64 {
+    -(i as i64) - 1
+}
+
+/// A proposta de um número provisório ([`proposal_slot`]); `None` = número
+/// de issue.
+pub fn proposal_of_slot(n: i64) -> Option<usize> {
+    (n < 0).then(|| (-(n + 1)) as usize)
+}
+
+/// O plano com as propostas aplicadas (#444): o que a aprovação congela e a
+/// tela de aprovação mostra.
+///
+/// - cada proposta não ignorada vira um nó (o número da issue criada ou o
+///   provisório), com as arestas de `blocked_by` (bloqueante proposta =
+///   o número dela; proposta ignorada = sem aresta) e de `blocks`;
+/// - `dividir` sem `keep_original`: a original sai, as arestas dela somem e
+///   as que apontavam para ela passam para cada parte; com `keep_original`,
+///   ela fica, bloqueada por todas as partes. Partes todas ignoradas = a
+///   original fica como estava;
+/// - a ordem junta nós e propostas por `position` (empate: a proposta
+///   antes do nó, e entre propostas a ordem delas) e renumera de 0.
+///
+/// Índice de proposta fora da lista é ignorado (o `check_draft` recusa).
+pub fn apply_epic_proposals(
+    nodes: &[EpicPlanNode],
+    edges: &[EpicPlanEdge],
+    proposals: &[EpicProposal],
+) -> (Vec<EpicPlanNode>, Vec<EpicPlanEdge>) {
+    let number_of = |i: usize| -> Option<i64> {
+        let p = proposals.get(i)?;
+        (!p.ignored).then(|| p.issue.unwrap_or_else(|| proposal_slot(i)))
+    };
+    // Original dividida -> (partes vivas, fica no plano).
+    let mut split: BTreeMap<i64, (Vec<i64>, bool)> = BTreeMap::new();
+    for (i, p) in proposals.iter().enumerate() {
+        if let (true, Some(f), Some(n)) = (p.kind == "dividir", p.from, number_of(i)) {
+            let e = split.entry(f).or_default();
+            e.0.push(n);
+            e.1 |= p.keep_original;
+        }
+    }
+    let gone = |n: i64| split.get(&n).is_some_and(|(_, keep)| !keep);
+    let mut keyed: Vec<(i64, u8, usize, EpicPlanNode)> = nodes
+        .iter()
+        .filter(|n| !gone(n.number))
+        .enumerate()
+        .map(|(i, n)| (n.position, 1, i, n.clone()))
+        .collect();
+    let mut out_edges: Vec<EpicPlanEdge> = edges.to_vec();
+    for (i, p) in proposals.iter().enumerate() {
+        let Some(n) = number_of(i) else {
+            continue;
+        };
+        keyed.push((
+            p.position.unwrap_or(i64::MAX),
+            0,
+            i,
+            EpicPlanNode {
+                number: n,
+                position: 0,
+                model: p.model.clone(),
+                effort: p.effort.clone(),
+                areas: p.areas.clone(),
+                reason: p.reason.clone(),
+                fingerprint: None,
+            },
+        ));
+        for b in &p.blocked_by {
+            let blocker = match (b.number, b.proposal) {
+                (Some(x), _) => Some(x),
+                (None, Some(j)) => number_of(j as usize),
+                (None, None) => None,
+            };
+            if let Some(blocker) = blocker {
+                out_edges.push(EpicPlanEdge {
+                    number: n,
+                    blocker,
+                    reason: b.reason.clone(),
+                    source: crate::DEP_SOURCE_ANALYSIS.into(),
+                });
+            }
+        }
+        for b in &p.blocks {
+            out_edges.push(EpicPlanEdge {
+                number: *b,
+                blocker: n,
+                reason: format!("espera a proposta \"{}\"", p.title),
+                source: crate::DEP_SOURCE_ANALYSIS.into(),
+            });
+        }
+    }
+    let mut rerouted = Vec::with_capacity(out_edges.len());
+    for e in out_edges {
+        if gone(e.number) {
+            continue;
+        }
+        match split.get(&e.blocker) {
+            Some((parts, false)) => {
+                for part in parts {
+                    rerouted.push(EpicPlanEdge {
+                        blocker: *part,
+                        ..e.clone()
+                    });
+                }
+            }
+            _ => rerouted.push(e),
+        }
+    }
+    for (from, (parts, keep)) in &split {
+        if *keep {
+            for part in parts {
+                rerouted.push(EpicPlanEdge {
+                    number: *from,
+                    blocker: *part,
+                    reason: "dividida: o que sobrar roda depois das partes".into(),
+                    source: crate::DEP_SOURCE_ANALYSIS.into(),
+                });
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    rerouted.retain(|e| e.number != e.blocker && seen.insert((e.number, e.blocker)));
+    rerouted.sort_by_key(|e| (e.number, e.blocker));
+    keyed.sort_by_key(|k| (k.0, k.1, k.2));
+    let nodes = keyed
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, _, _, n))| EpicPlanNode {
+            position: i as i64,
+            ..n
+        })
+        .collect();
+    (nodes, rerouted)
 }
 
 /// Uma versão do plano.
@@ -538,31 +734,123 @@ fn check_draft(epic: i64, d: &EpicPlanDraft) -> Result<(Vec<EpicPlanNode>, Vec<E
             "no máximo {EPIC_PLAN_MAX_PROPOSALS} propostas por plano"
         )));
     }
-    let mut proposals = Vec::with_capacity(d.proposals.len());
-    for p in &d.proposals {
+    let total = d.proposals.len();
+    let mut proposals = Vec::with_capacity(total);
+    // Original dividida -> keep_original da primeira parte vista.
+    let mut keeps: BTreeMap<i64, bool> = BTreeMap::new();
+    for (i, p) in d.proposals.iter().enumerate() {
         let title = clip(&p.title, SHORT_MAX_CHARS);
         if title.is_empty() {
-            return Err(LedgerError::Invalid("proposta sem título".into()));
+            return Err(LedgerError::Invalid(format!(
+                "proposta {} sem título",
+                i + 1
+            )));
         }
-        match (p.kind.as_str(), p.from) {
-            ("nova", _) => {}
-            ("dividir", Some(f)) if f > 0 => {}
-            ("dividir", _) => {
-                return Err(LedgerError::Invalid(format!(
-                    "proposta \"{title}\": dividir precisa de from (a sub-issue dividida)"
+        let bad = |m: String| LedgerError::Invalid(format!("proposta \"{title}\": {m}"));
+        let from = match (p.kind.as_str(), p.from) {
+            ("nova", _) => None,
+            ("dividir", Some(f)) if seen.contains(&f) => Some(f),
+            ("dividir", Some(f)) => {
+                return Err(bad(format!(
+                    "a #{f} dividida precisa estar em nodes (ela sai do plano na aprovação, ou \
+                     fica bloqueada pelas partes com keep_original)"
                 )))
             }
-            (k, _) => {
-                return Err(LedgerError::Invalid(format!(
-                    "proposta \"{title}\": tipo inválido {k} (nova ou dividir)"
-                )))
+            ("dividir", None) => {
+                return Err(bad("dividir precisa de from (a sub-issue dividida)".into()))
+            }
+            (k, _) => return Err(bad(format!("tipo inválido {k} (nova ou dividir)"))),
+        };
+        if let Some(f) = from {
+            if *keeps.entry(f).or_insert(p.keep_original) != p.keep_original {
+                return Err(bad(format!(
+                    "as partes da #{f} discordam em keep_original: a original fica ou sai do \
+                     plano para todas"
+                )));
+            }
+        }
+        let Some(model) = p.model.clone() else {
+            return Err(bad("sem modelo (model)".into()));
+        };
+        IssueAgent {
+            model: Some(model),
+            effort: p.effort.clone(),
+        }
+        .validate()
+        .map_err(bad)?;
+        let areas = normalize_areas(&p.areas).map_err(bad)?;
+        let position = match p.position {
+            Some(x) if x >= 0 => x,
+            Some(x) => return Err(bad(format!("posição inválida: {x}"))),
+            None => return Err(bad("sem posição (position)".into())),
+        };
+        let reason = clip(&p.reason, SHORT_MAX_CHARS);
+        if reason.is_empty() {
+            return Err(bad("sem justificativa (reason)".into()));
+        }
+        if p.blocked_by.len() > EPIC_PLAN_MAX_NODES || p.blocks.len() > EPIC_PLAN_MAX_NODES {
+            return Err(bad(format!(
+                "no máximo {EPIC_PLAN_MAX_NODES} bloqueantes e {EPIC_PLAN_MAX_NODES} bloqueados"
+            )));
+        }
+        let mut blocked_by = Vec::with_capacity(p.blocked_by.len());
+        for b in &p.blocked_by {
+            match (b.number, b.proposal) {
+                (Some(n), None) if n > 0 && n != epic && Some(n) != from => {}
+                (Some(n), None) if Some(n) == from => {
+                    return Err(bad(format!("uma parte não espera a #{n} que ela divide")))
+                }
+                (Some(n), None) => return Err(bad(format!("bloqueante inválido: {n}"))),
+                (None, Some(j)) if (j as usize) < total && j as usize != i => {}
+                (None, Some(j)) => {
+                    return Err(bad(format!(
+                        "bloqueante inválido: proposta {j} (índice em proposals, de 0 a {}, \
+                         sem a própria)",
+                        total.saturating_sub(1)
+                    )))
+                }
+                _ => {
+                    return Err(bad(
+                        "cada bloqueante tem number (issue) ou proposal (índice de outra \
+                         proposta), não os dois"
+                            .into(),
+                    ))
+                }
+            }
+            blocked_by.push(EpicProposalBlocker {
+                number: b.number,
+                proposal: b.proposal,
+                reason: clip(&b.reason, SHORT_MAX_CHARS),
+            });
+        }
+        let mut blocks: Vec<i64> = Vec::with_capacity(p.blocks.len());
+        for n in &p.blocks {
+            if !seen.contains(n) {
+                return Err(bad(format!(
+                    "blocks: a #{n} não está em nodes (só sub-issues do plano esperam uma \
+                     proposta)"
+                )));
+            }
+            if !blocks.contains(n) {
+                blocks.push(*n);
             }
         }
         proposals.push(EpicProposal {
             kind: p.kind.clone(),
             title,
             body: clip(&p.body, LONG_MAX_CHARS),
-            from: p.from,
+            from,
+            keep_original: from.is_some() && p.keep_original,
+            model: p.model.clone(),
+            effort: p.effort.clone(),
+            areas,
+            blocked_by,
+            blocks,
+            position: Some(position),
+            reason,
+            issue: None,
+            error: None,
+            ignored: false,
         });
     }
     Ok((nodes, proposals))
@@ -699,7 +987,7 @@ impl Hub {
              WHERE r.project_id = ?1 AND r.{ACTIVE}
              UNION
              SELECT pn.number FROM epic_plan_node pn JOIN epic_run r ON r.id = pn.run_id
-             WHERE r.project_id = ?1 AND r.{ACTIVE}
+             WHERE r.project_id = ?1 AND r.{ACTIVE} AND pn.number > 0
                AND pn.version = (SELECT max(version) FROM epic_plan WHERE run_id = r.id)
              UNION
              SELECT i.gh_number FROM issue_cache i JOIN epic_run r
@@ -949,21 +1237,7 @@ impl Hub {
             ],
         )?;
         for n in &nodes {
-            self.conn.execute(
-                "INSERT INTO epic_plan_node (run_id, version, number, position, model, effort,
-                                             areas, reason)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    run_id,
-                    version,
-                    n.number,
-                    n.position,
-                    n.model,
-                    n.effort,
-                    serde_json::to_string(&n.areas).unwrap_or_else(|_| "[]".into()),
-                    n.reason
-                ],
-            )?;
+            self.insert_plan_node(run_id, version, n)?;
         }
         if run.status != EpicRunStatus::AguardandoAprovacao {
             self.conn.execute(
@@ -987,7 +1261,9 @@ impl Hub {
     /// os nós novos (`pendente`, ou `mesclada` com o PR se a sub-issue já
     /// tem PR mesclado na `wip`, #395) e leva a execução a `executando`. Os nós
     /// fora do novo plano que ainda não começaram saem; os demais ficam. Todo
-    /// nó precisa de modelo.
+    /// nó precisa de modelo. As propostas entram como nós provisórios
+    /// ([`apply_epic_proposals`], #444): quem chama cria as issues depois e
+    /// troca cada provisório pelo número real ([`Hub::resolve_epic_proposal`]).
     pub fn approve_epic_plan(&self, run_id: i64, a: &EpicApproval, now: i64) -> Result<EpicRun> {
         check_parallel(a.max_parallel)?;
         let tx = self.tx()?;
@@ -1009,13 +1285,19 @@ impl Hub {
                 plan.version, plan.state
             )));
         }
-        if let Some(n) = plan.nodes.iter().find(|n| n.model.is_none()) {
+        // As propostas entram no plano (#444): nós provisórios até a issue
+        // existir, a original dividida sai (ou fica bloqueada pelas partes).
+        let (nodes, edges) = apply_epic_proposals(&plan.nodes, &plan.edges, &plan.proposals);
+        if let Some(n) = nodes.iter().find(|n| n.model.is_none()) {
             return Err(LedgerError::Conflict(format!(
-                "sub-issue #{} sem modelo: defina antes de aprovar",
-                n.number
+                "{} sem modelo: defina antes de aprovar",
+                match proposal_of_slot(n.number).and_then(|i| plan.proposals.get(i)) {
+                    Some(p) => format!("a proposta \"{}\"", p.title),
+                    None => format!("sub-issue #{}", n.number),
+                }
             )));
         }
-        for e in &plan.edges {
+        for e in &edges {
             self.conn.execute(
                 "INSERT INTO epic_plan_edge (run_id, version, number, blocker, reason, source)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -1028,6 +1310,13 @@ impl Hub {
                     e.source
                 ],
             )?;
+        }
+        self.conn.execute(
+            "DELETE FROM epic_plan_node WHERE run_id = ?1 AND version = ?2",
+            params![run_id, plan.version],
+        )?;
+        for n in &nodes {
+            self.insert_plan_node(run_id, plan.version, n)?;
         }
         for (n, f) in &a.fingerprints {
             self.conn.execute(
@@ -1055,7 +1344,9 @@ impl Hub {
                 a.approved_by
             ],
         )?;
-        let numbers: BTreeSet<i64> = plan.nodes.iter().map(|n| n.number).collect();
+        // Os provisórios ganham nó na execução quando a issue existir
+        // ([`Hub::resolve_epic_proposal`]).
+        let numbers: BTreeSet<i64> = nodes.iter().map(|n| n.number).filter(|n| *n > 0).collect();
         for node in self.epic_nodes(run_id)? {
             let idle = matches!(
                 node.state,
@@ -1104,6 +1395,26 @@ impl Hub {
         self.require_epic_run(run_id)
     }
 
+    fn insert_plan_node(&self, run_id: i64, version: i64, n: &EpicPlanNode) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO epic_plan_node (run_id, version, number, position, model, effort,
+                                         areas, reason, fingerprint)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                run_id,
+                version,
+                n.number,
+                n.position,
+                n.model,
+                n.effort,
+                serde_json::to_string(&n.areas).unwrap_or_else(|_| "[]".into()),
+                n.reason,
+                n.fingerprint
+            ],
+        )?;
+        Ok(())
+    }
+
     /// As sub-issues de `numbers` com PR mesclado na `wip` da execução (a
     /// branch do work item do épico), com o PR mais recente; vazio sem
     /// `wip`.
@@ -1134,6 +1445,7 @@ impl Hub {
 
     /// Muda o modelo e o esforço de uma sub-issue no rascunho do plano
     /// (a aprovação, #304). Só no rascunho: a versão aprovada não muda.
+    /// Número provisório ([`proposal_slot`]) = o da proposta (#444).
     pub fn set_epic_plan_node_agent(
         &self,
         run_id: i64,
@@ -1141,7 +1453,7 @@ impl Hub {
         agent: &IssueAgent,
     ) -> Result<EpicPlan> {
         agent.validate().map_err(LedgerError::Invalid)?;
-        let Some(plan) = self.latest_epic_plan(run_id)? else {
+        let Some(mut plan) = self.latest_epic_plan(run_id)? else {
             return Err(LedgerError::Conflict(
                 "a execução ainda não tem plano".into(),
             ));
@@ -1150,6 +1462,20 @@ impl Hub {
             return Err(LedgerError::Conflict(
                 "só o rascunho do plano muda; a versão aprovada fica como está".into(),
             ));
+        }
+        if let Some(i) = proposal_of_slot(number) {
+            let Some(p) = plan.proposals.get_mut(i) else {
+                return Err(LedgerError::NotFound(
+                    "proposta do plano",
+                    format!("{}", i + 1),
+                ));
+            };
+            p.model = agent.model.clone();
+            p.effort = agent.effort.clone();
+            self.save_epic_proposals(run_id, plan.version, &plan.proposals)?;
+            return self
+                .epic_plan(run_id, plan.version)?
+                .ok_or_else(|| LedgerError::Corrupt("plano sumiu".into()));
         }
         let n = self.conn.execute(
             "UPDATE epic_plan_node SET model = ?4, effort = ?5
@@ -1324,6 +1650,205 @@ impl Hub {
         let plan = self.save_epic_plan_draft(run_id, &draft, now)?;
         tx.commit()?;
         Ok(plan)
+    }
+
+    fn save_epic_proposals(
+        &self,
+        run_id: i64,
+        version: i64,
+        proposals: &[EpicProposal],
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE epic_plan SET proposals = ?3 WHERE run_id = ?1 AND version = ?2",
+            params![
+                run_id,
+                version,
+                serde_json::to_string(proposals).unwrap_or_else(|_| "[]".into())
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// O resultado da criação da proposta `index` da versão `version`
+    /// (#444). Criada como #n: o número provisório vira `n` nos nós e nas
+    /// arestas da versão e, na versão em vigor de uma execução ativa, a
+    /// sub-issue ganha o nó `pendente`. Falhou: grava o erro e o provisório
+    /// fica. Proposta já criada ou ignorada não muda. Devolve como ficou.
+    pub fn resolve_epic_proposal(
+        &self,
+        run_id: i64,
+        version: i64,
+        index: usize,
+        result: std::result::Result<i64, String>,
+        now: i64,
+    ) -> Result<EpicProposal> {
+        let tx = self.tx()?;
+        let run = self.require_epic_run(run_id)?;
+        let Some(mut plan) = self.epic_plan(run_id, version)? else {
+            return Err(LedgerError::NotFound(
+                "plano",
+                format!("v{version} da execução {run_id}"),
+            ));
+        };
+        let Some(p) = plan.proposals.get_mut(index) else {
+            return Err(LedgerError::NotFound(
+                "proposta do plano",
+                format!("{} da v{version}", index + 1),
+            ));
+        };
+        if !p.is_pending() {
+            return Ok(p.clone());
+        }
+        match result {
+            Ok(n) if n > 0 => {
+                let slot = proposal_slot(index);
+                p.issue = Some(n);
+                p.error = None;
+                self.conn.execute(
+                    "UPDATE epic_plan_node SET number = ?4
+                     WHERE run_id = ?1 AND version = ?2 AND number = ?3",
+                    params![run_id, version, slot, n],
+                )?;
+                self.conn.execute(
+                    "UPDATE epic_plan_edge SET number = ?4
+                     WHERE run_id = ?1 AND version = ?2 AND number = ?3",
+                    params![run_id, version, slot, n],
+                )?;
+                self.conn.execute(
+                    "UPDATE epic_plan_edge SET blocker = ?4
+                     WHERE run_id = ?1 AND version = ?2 AND blocker = ?3",
+                    params![run_id, version, slot, n],
+                )?;
+                if run.plan_version == Some(version) && !run.status.is_terminal() {
+                    self.conn.execute(
+                        "INSERT INTO epic_node (run_id, number, state, updated_at)
+                         VALUES (?1, ?2, ?3, ?4) ON CONFLICT (run_id, number) DO NOTHING",
+                        params![run_id, n, EpicNodeState::Pendente.as_str(), now],
+                    )?;
+                }
+            }
+            Ok(n) => {
+                return Err(LedgerError::Invalid(format!(
+                    "número de issue inválido: {n}"
+                )))
+            }
+            Err(m) => p.error = Some(clip(&m, LONG_MAX_CHARS)),
+        }
+        let out = p.clone();
+        self.save_epic_proposals(run_id, version, &plan.proposals)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// "Ignorar" o pedido `proposta_falhou` (#444): as propostas da versão em
+    /// vigor ainda sem issue saem do plano (o nó provisório e as arestas
+    /// dele), e a execução segue sem elas. A original dividida que ficou sem
+    /// nenhuma parte não volta sozinha: o motor a mostra como fora do plano.
+    /// Devolve os títulos das propostas ignoradas.
+    pub fn ignore_pending_epic_proposals(&self, run_id: i64) -> Result<Vec<String>> {
+        let tx = self.tx()?;
+        let run = self.require_epic_run(run_id)?;
+        let Some(v) = run.plan_version else {
+            return Ok(vec![]);
+        };
+        let Some(mut plan) = self.epic_plan(run_id, v)? else {
+            return Ok(vec![]);
+        };
+        let mut titles = Vec::new();
+        for (i, p) in plan.proposals.iter_mut().enumerate() {
+            if !p.is_pending() {
+                continue;
+            }
+            p.ignored = true;
+            titles.push(p.title.clone());
+            let slot = proposal_slot(i);
+            self.conn.execute(
+                "DELETE FROM epic_plan_node WHERE run_id = ?1 AND version = ?2 AND number = ?3",
+                params![run_id, v, slot],
+            )?;
+            self.conn.execute(
+                "DELETE FROM epic_plan_edge WHERE run_id = ?1 AND version = ?2
+                   AND (number = ?3 OR blocker = ?3)",
+                params![run_id, v, slot],
+            )?;
+        }
+        self.save_epic_proposals(run_id, v, &plan.proposals)?;
+        tx.commit()?;
+        Ok(titles)
+    }
+
+    /// As sub-issues abertas do épico no espelho que estão fora do plano em
+    /// vigor (#444): sem nó no plano nem na execução, sem resposta `ignorar`
+    /// ou `fechar` a um `issue_fora_do_plano` nesta execução e sem ser a
+    /// original dividida de uma proposta ainda viva (criada ou pendente).
+    /// Vazio sem plano aprovado.
+    pub fn epic_outside_plan(&self, run_id: i64) -> Result<BTreeSet<i64>> {
+        let run = self.require_epic_run(run_id)?;
+        let Some(v) = run.plan_version else {
+            return Ok(BTreeSet::new());
+        };
+        let Some(plan) = self.epic_plan(run_id, v)? else {
+            return Ok(BTreeSet::new());
+        };
+        let mut known: BTreeSet<i64> = plan.nodes.iter().map(|n| n.number).collect();
+        known.extend(self.epic_nodes(run_id)?.into_iter().map(|n| n.number));
+        for p in plan.proposals.iter().filter(|p| !p.ignored) {
+            known.extend(p.issue);
+            if p.kind == "dividir" {
+                known.extend(p.from);
+            }
+        }
+        known.extend(
+            self.epic_decisions(run_id, false)?
+                .into_iter()
+                .filter(|d| {
+                    d.origin == EpicDecisionOrigin::IssueForaDoPlano
+                        && matches!(d.answer.as_deref(), Some("ignorar" | "fechar"))
+                })
+                .filter_map(|d| d.number),
+        );
+        let mut stmt = self.conn.prepare(
+            "SELECT gh_number FROM issue_cache
+             WHERE project_id = ?1 AND parent_number = ?2 AND state = 'open'",
+        )?;
+        let rows = stmt.query_map(params![run.project_id, run.epic], |r| r.get::<_, i64>(0))?;
+        let open: BTreeSet<i64> = rows.collect::<rusqlite::Result<_>>()?;
+        Ok(open
+            .into_iter()
+            .filter(|n| *n != run.epic && !known.contains(n))
+            .collect())
+    }
+
+    /// Encerra pelo motor o pedido pendente `origin` de `number` (`None` = da
+    /// execução), que deixou de valer (#444): a sub-issue fora do plano foi
+    /// fechada ou entrou no plano, a proposta que falhou foi resolvida.
+    /// `None` = nenhum pendente.
+    pub fn resolve_pending_epic_decision(
+        &self,
+        run_id: i64,
+        number: Option<i64>,
+        origin: EpicDecisionOrigin,
+        now: i64,
+    ) -> Result<Option<EpicDecision>> {
+        let id: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM epic_decision
+                 WHERE run_id = ?1 AND number IS ?2 AND origin = ?3 AND answer IS NULL
+                 ORDER BY id LIMIT 1",
+                params![run_id, number, origin.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        self.conn.execute(
+            "UPDATE epic_decision SET answer = ?2, answered_at = ?3, answered_by = ?4
+             WHERE id = ?1 AND answer IS NULL",
+            params![id, DECISION_RESOLVED, now, DECISION_BY_ENGINE],
+        )?;
+        self.epic_decision(id)
     }
 
     /// Acrescenta à versão em vigor do plano a aresta manual `number`
@@ -1977,14 +2502,47 @@ mod tests {
         EpicPlanDraft {
             nodes,
             summary: "plano".into(),
-            proposals: vec![EpicProposal {
-                kind: "nova".into(),
-                title: "Faltou a migração".into(),
-                body: String::new(),
-                from: None,
-            }],
+            proposals: vec![],
             session_id: Some("s-plano".into()),
         }
+    }
+
+    /// Proposta completa (#444), sem bloqueantes.
+    fn proposal(kind: &str, title: &str, from: Option<i64>, position: i64) -> EpicProposal {
+        EpicProposal {
+            kind: kind.into(),
+            title: title.into(),
+            from,
+            model: Some("sonnet".into()),
+            areas: vec![format!("docs/{position}/")],
+            position: Some(position),
+            reason: format!("motivo de {title}"),
+            ..Default::default()
+        }
+    }
+
+    fn by_number(n: i64) -> EpicProposalBlocker {
+        EpicProposalBlocker {
+            number: Some(n),
+            reason: format!("depois da #{n}"),
+            ..Default::default()
+        }
+    }
+
+    fn by_proposal(i: u32) -> EpicProposalBlocker {
+        EpicProposalBlocker {
+            proposal: Some(i),
+            reason: format!("depois da proposta {i}"),
+            ..Default::default()
+        }
+    }
+
+    fn edges_of(plan: &EpicPlan) -> Vec<(i64, i64)> {
+        plan.edges.iter().map(|e| (e.number, e.blocker)).collect()
+    }
+
+    fn numbers_of(plan: &EpicPlan) -> Vec<i64> {
+        plan.nodes.iter().map(|n| n.number).collect()
     }
 
     fn approval(version: i64) -> EpicApproval {
@@ -2108,6 +2666,7 @@ mod tests {
             node(11, "opus", &["crates/a/**"]),
         ]);
         d.nodes[1].effort = Some("high".into());
+        d.proposals = vec![proposal("nova", "Faltou a migração", None, 2)];
         let plan = hub.save_epic_plan_draft(run.id, &d, 2).unwrap();
         assert_eq!((plan.version, plan.state), (1, EpicPlanState::Rascunho));
         assert_eq!(plan.session_id.as_deref(), Some("s-plano"));
@@ -2173,7 +2732,7 @@ mod tests {
             draft(vec![node(11, "opus", &["/etc"])]),
             {
                 let mut d = draft(vec![node(11, "opus", &[])]);
-                d.proposals[0].kind = "dividir".into();
+                d.proposals = vec![proposal("dividir", "Parte", None, 0)];
                 d
             },
         ];
@@ -2993,5 +3552,401 @@ mod tests {
         assert!(hub.epic_nodes(run.id).unwrap().is_empty());
         assert!(hub.epic_decisions(run.id, false).unwrap().is_empty());
         assert_eq!(hub.epic_plan(run.id, 1).unwrap(), None);
+    }
+
+    // --- propostas (#444) --------------------------------------------------
+
+    /// `check_draft` exige a proposta completa: modelo, posição, motivo,
+    /// áreas válidas, bloqueantes bem formados, divisão de um nó do plano com
+    /// as partes de acordo. Os campos de resolução vindos da sessão são
+    /// descartados.
+    #[test]
+    fn rascunho_exige_proposta_completa() {
+        let (hub, pid) = hub();
+        let run = hub.create_epic_run(&new_run(pid, 10, "env-a"), 1).unwrap();
+        let with = |f: &dyn Fn(&mut Vec<EpicProposal>)| {
+            let mut d = draft(vec![node(11, "opus", &[]), node(12, "opus", &[])]);
+            d.proposals = vec![
+                proposal("nova", "Migração", None, 0),
+                proposal("dividir", "Parte A", Some(12), 1),
+            ];
+            f(&mut d.proposals);
+            d
+        };
+        let bad: Vec<(&str, EpicPlanDraft)> = vec![
+            ("sem modelo", with(&|p| p[0].model = None)),
+            ("modelo", with(&|p| p[0].model = Some("gpt".into()))),
+            ("esforço", with(&|p| p[0].effort = Some("muito".into()))),
+            ("sem posição", with(&|p| p[0].position = None)),
+            ("posição negativa", with(&|p| p[0].position = Some(-1))),
+            ("sem motivo", with(&|p| p[0].reason = " ".into())),
+            ("área absoluta", with(&|p| p[0].areas = vec!["/etc".into()])),
+            ("sem título", with(&|p| p[0].title = " ".into())),
+            ("tipo", with(&|p| p[0].kind = "juntar".into())),
+            ("dividir sem from", with(&|p| p[1].from = None)),
+            ("from fora do plano", with(&|p| p[1].from = Some(13))),
+            (
+                "partes discordam",
+                with(&|p| {
+                    let mut b = proposal("dividir", "Parte B", Some(12), 2);
+                    b.keep_original = true;
+                    p.push(b);
+                }),
+            ),
+            (
+                "parte espera a original",
+                with(&|p| p[1].blocked_by = vec![by_number(12)]),
+            ),
+            (
+                "bloqueante = épico",
+                with(&|p| p[0].blocked_by = vec![by_number(10)]),
+            ),
+            (
+                "bloqueante zero",
+                with(&|p| p[0].blocked_by = vec![by_number(0)]),
+            ),
+            (
+                "proposta inexistente",
+                with(&|p| p[0].blocked_by = vec![by_proposal(2)]),
+            ),
+            (
+                "a própria",
+                with(&|p| p[0].blocked_by = vec![by_proposal(0)]),
+            ),
+            (
+                "os dois",
+                with(&|p| {
+                    p[0].blocked_by = vec![EpicProposalBlocker {
+                        number: Some(11),
+                        proposal: Some(1),
+                        reason: String::new(),
+                    }]
+                }),
+            ),
+            (
+                "nenhum",
+                with(&|p| p[0].blocked_by = vec![EpicProposalBlocker::default()]),
+            ),
+            ("blocks fora do plano", with(&|p| p[0].blocks = vec![13])),
+        ];
+        for (why, d) in &bad {
+            assert!(
+                matches!(
+                    hub.save_epic_plan_draft(run.id, d, 2),
+                    Err(LedgerError::Invalid(_))
+                ),
+                "{why}"
+            );
+        }
+        assert_eq!(hub.latest_epic_plan(run.id).unwrap(), None);
+        let ok = with(&|p| {
+            p[0].areas = vec!["./docs/migracao/".into()];
+            p[0].effort = Some("low".into());
+            p[0].blocked_by = vec![by_number(11), by_proposal(1)];
+            p[0].blocks = vec![12, 12];
+            p[0].issue = Some(99);
+            p[0].error = Some("x".into());
+            p[0].ignored = true;
+            p[0].keep_original = true;
+        });
+        let plan = hub.save_epic_plan_draft(run.id, &ok, 2).unwrap();
+        let p = &plan.proposals[0];
+        assert_eq!(p.areas, vec!["docs/migracao/".to_string()]);
+        assert_eq!(
+            (p.model.as_deref(), p.effort.as_deref()),
+            (Some("sonnet"), Some("low"))
+        );
+        assert_eq!(p.blocks, vec![12]);
+        assert_eq!(p.blocked_by.len(), 2);
+        assert_eq!(
+            (p.issue, p.error.as_deref(), p.ignored),
+            (None, None, false)
+        );
+        // keep_original só vale para dividir.
+        assert!(!p.keep_original);
+        assert!(p.is_pending());
+        assert_eq!(plan.proposals[1].from, Some(12));
+        // Rascunho: os nós continuam os da sessão; as propostas ficam à parte.
+        assert_eq!(numbers_of(&plan), vec![11, 12]);
+    }
+
+    /// A aprovação insere as propostas no plano em vigor com o número
+    /// provisório e as arestas; a criação troca pelo número real e cria o nó
+    /// da execução; a falha fica gravada e o provisório segura o plano.
+    #[test]
+    fn aprovacao_insere_as_propostas_e_a_criacao_troca_o_numero() {
+        let (hub, pid) = hub();
+        let run = hub.create_epic_run(&new_run(pid, 10, "env-a"), 1).unwrap();
+        hub.set_dependency_manual(pid, 12, 11, ManualEdit::Add, "precisa da 11", 1)
+            .unwrap();
+        let mut d = draft(vec![node(11, "opus", &[]), node(12, "haiku", &[])]);
+        let mut mig = proposal("nova", "Migração", None, 0);
+        mig.blocks = vec![12];
+        let mut docs = proposal("nova", "Docs", None, 5);
+        docs.blocked_by = vec![by_proposal(0), by_number(11)];
+        d.proposals = vec![mig, docs];
+        hub.save_epic_plan_draft(run.id, &d, 2).unwrap();
+        // O modelo da proposta muda no rascunho como o de um nó.
+        let p = hub
+            .set_epic_plan_node_agent(
+                run.id,
+                proposal_slot(1),
+                &IssueAgent {
+                    model: Some("haiku".into()),
+                    effort: Some("low".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(p.proposals[1].model.as_deref(), Some("haiku"));
+        assert!(hub
+            .set_epic_plan_node_agent(run.id, proposal_slot(7), &IssueAgent::default())
+            .is_err());
+        let r = hub.approve_epic_plan(run.id, &approval(1), 3).unwrap();
+        assert_eq!(r.status, EpicRunStatus::Executando);
+        let plan = hub.epic_plan(run.id, 1).unwrap().unwrap();
+        // Empate na posição: a proposta entra antes do nó; a ordem é
+        // renumerada.
+        assert_eq!(numbers_of(&plan), vec![-1, 11, 12, -2]);
+        assert_eq!(
+            plan.nodes.iter().map(|n| n.position).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        let docs = &plan.nodes[3];
+        assert_eq!(
+            (
+                docs.model.as_deref(),
+                docs.effort.as_deref(),
+                docs.areas.clone()
+            ),
+            (Some("haiku"), Some("low"), vec!["docs/5/".to_string()])
+        );
+        assert_eq!(docs.reason, "motivo de Docs");
+        assert_eq!(
+            edges_of(&plan),
+            vec![(-2, -1), (-2, 11), (12, -1), (12, 11)]
+        );
+        // Só as issues que existem ganham nó na execução.
+        let nodes: Vec<i64> = hub
+            .epic_nodes(run.id)
+            .unwrap()
+            .iter()
+            .map(|n| n.number)
+            .collect();
+        assert_eq!(nodes, vec![11, 12]);
+        assert_eq!(hub.epic_run_numbers(pid).unwrap(), [11, 12].into());
+
+        let p = hub.resolve_epic_proposal(run.id, 1, 0, Ok(40), 4).unwrap();
+        assert_eq!((p.issue, p.is_pending()), (Some(40), false));
+        let p = hub
+            .resolve_epic_proposal(run.id, 1, 1, Err("403 do GitHub".into()), 4)
+            .unwrap();
+        assert_eq!((p.issue, p.error.as_deref()), (None, Some("403 do GitHub")));
+        assert!(p.is_pending());
+        // Já criada: repetir não cria outra.
+        let again = hub.resolve_epic_proposal(run.id, 1, 0, Ok(41), 5).unwrap();
+        assert_eq!(again.issue, Some(40));
+        assert!(hub.resolve_epic_proposal(run.id, 1, 9, Ok(42), 5).is_err());
+        let plan = hub.epic_plan(run.id, 1).unwrap().unwrap();
+        assert_eq!(numbers_of(&plan), vec![40, 11, 12, -2]);
+        assert_eq!(
+            edges_of(&plan),
+            vec![(-2, 11), (-2, 40), (12, 11), (12, 40)]
+        );
+        let nodes: Vec<(i64, EpicNodeState)> = hub
+            .epic_nodes(run.id)
+            .unwrap()
+            .into_iter()
+            .map(|n| (n.number, n.state))
+            .collect();
+        assert_eq!(
+            nodes,
+            vec![
+                (11, EpicNodeState::Pendente),
+                (12, EpicNodeState::Pendente),
+                (40, EpicNodeState::Pendente)
+            ]
+        );
+        // Ignorar: a pendente sai do plano com as arestas.
+        assert_eq!(
+            hub.ignore_pending_epic_proposals(run.id).unwrap(),
+            vec!["Docs".to_string()]
+        );
+        let plan = hub.epic_plan(run.id, 1).unwrap().unwrap();
+        assert_eq!(numbers_of(&plan), vec![40, 11, 12]);
+        assert_eq!(edges_of(&plan), vec![(12, 11), (12, 40)]);
+        assert!(plan.proposals[1].ignored && !plan.proposals[1].is_pending());
+        assert!(hub
+            .ignore_pending_epic_proposals(run.id)
+            .unwrap()
+            .is_empty());
+        // Ignorada não é criada depois.
+        let late = hub.resolve_epic_proposal(run.id, 1, 1, Ok(43), 6).unwrap();
+        assert_eq!(late.issue, None);
+    }
+
+    /// Divisão: sem `keep_original` a original sai do plano, as arestas que
+    /// apontavam para ela passam para as partes e as dela somem; com
+    /// `keep_original` ela fica, bloqueada pelas partes.
+    #[test]
+    fn divisao_tira_a_original_e_passa_as_arestas_as_partes() {
+        let (hub, pid) = hub();
+        let run = hub.create_epic_run(&new_run(pid, 10, "env-a"), 1).unwrap();
+        hub.set_dependency_manual(pid, 12, 11, ManualEdit::Add, "", 1)
+            .unwrap();
+        hub.set_dependency_manual(pid, 13, 12, ManualEdit::Add, "", 1)
+            .unwrap();
+        let mut d = draft(vec![
+            node(11, "opus", &[]),
+            node(12, "opus", &[]),
+            node(13, "opus", &[]),
+        ]);
+        let mut a = proposal("dividir", "Parte A", Some(12), 1);
+        a.blocked_by = vec![by_number(11)];
+        let mut b = proposal("dividir", "Parte B", Some(12), 1);
+        b.blocked_by = vec![by_proposal(0)];
+        d.proposals = vec![a, b];
+        hub.save_epic_plan_draft(run.id, &d, 2).unwrap();
+        // A tela de aprovação vê o mesmo que a aprovação congela.
+        let draft_plan = hub.latest_epic_plan(run.id).unwrap().unwrap();
+        let (pn, pe) =
+            apply_epic_proposals(&draft_plan.nodes, &draft_plan.edges, &draft_plan.proposals);
+        hub.approve_epic_plan(run.id, &approval(1), 3).unwrap();
+        let plan = hub.epic_plan(run.id, 1).unwrap().unwrap();
+        let unprinted = |v: &[EpicPlanNode]| -> Vec<EpicPlanNode> {
+            v.iter()
+                .map(|n| EpicPlanNode {
+                    fingerprint: None,
+                    ..n.clone()
+                })
+                .collect()
+        };
+        assert_eq!(unprinted(&plan.nodes), unprinted(&pn));
+        assert_eq!(plan.edges, pe);
+        assert_eq!(numbers_of(&plan), vec![11, -1, -2, 13]);
+        assert_eq!(
+            edges_of(&plan),
+            vec![(-2, -1), (-1, 11), (13, -2), (13, -1)]
+        );
+        let nodes: Vec<i64> = hub
+            .epic_nodes(run.id)
+            .unwrap()
+            .iter()
+            .map(|n| n.number)
+            .collect();
+        assert_eq!(nodes, vec![11, 13]);
+
+        // keep_original: a original fica, depois das partes.
+        let mut kept = draft_plan.proposals.clone();
+        for p in &mut kept {
+            p.keep_original = true;
+        }
+        let (n2, e2) = apply_epic_proposals(&draft_plan.nodes, &draft_plan.edges, &kept);
+        assert_eq!(
+            n2.iter().map(|n| n.number).collect::<Vec<_>>(),
+            vec![11, -1, -2, 12, 13]
+        );
+        let e2: Vec<(i64, i64)> = e2.iter().map(|e| (e.number, e.blocker)).collect();
+        assert_eq!(
+            e2,
+            vec![(-2, -1), (-1, 11), (12, -2), (12, -1), (12, 11), (13, 12)]
+        );
+        // Partes todas ignoradas: a original fica como estava.
+        let mut none = draft_plan.proposals.clone();
+        for p in &mut none {
+            p.ignored = true;
+        }
+        let (n3, e3) = apply_epic_proposals(&draft_plan.nodes, &draft_plan.edges, &none);
+        assert_eq!(
+            (n3, e3),
+            (draft_plan.nodes.clone(), draft_plan.edges.clone())
+        );
+    }
+
+    /// As sub-issues abertas do épico fora do plano: sem nó, sem resposta
+    /// ignorar/fechar nesta execução, sem ser original dividida com parte
+    /// viva. O pedido que deixou de valer é encerrado pelo motor.
+    #[test]
+    fn sub_issues_abertas_fora_do_plano() {
+        use crate::{GithubSnapshot, IssueRow};
+        let (hub, pid) = hub();
+        let issue = |n: i64, state: &str| IssueRow {
+            gh_number: n,
+            title: format!("ACME-{n}"),
+            state: state.into(),
+            url: String::new(),
+            updated_at: 1,
+            parent_number: (n != 10).then_some(10),
+            ..Default::default()
+        };
+        hub.apply_github(
+            &GithubSnapshot {
+                project_id: pid,
+                issues: vec![
+                    issue(10, "open"),
+                    issue(11, "open"),
+                    issue(12, "open"),
+                    issue(13, "open"),
+                    issue(14, "closed"),
+                    issue(15, "open"),
+                    issue(16, "open"),
+                ],
+                ..Default::default()
+            },
+            "env-a",
+        )
+        .unwrap();
+        let run = hub.create_epic_run(&new_run(pid, 10, "env-a"), 1).unwrap();
+        // Sem plano aprovado: nada.
+        assert!(hub.epic_outside_plan(run.id).unwrap().is_empty());
+        let mut d = draft(vec![node(11, "opus", &[]), node(12, "opus", &[])]);
+        d.proposals = vec![proposal("dividir", "Parte", Some(12), 1)];
+        hub.save_epic_plan_draft(run.id, &d, 2).unwrap();
+        hub.approve_epic_plan(run.id, &approval(1), 3).unwrap();
+        // 12 dividida (parte pendente) conta como do plano; 14 fechada.
+        assert_eq!(hub.epic_outside_plan(run.id).unwrap(), [13, 15, 16].into());
+        let ask = |n: i64| {
+            hub.add_epic_decision(
+                run.id,
+                Some(n),
+                EpicDecisionOrigin::IssueForaDoPlano,
+                "fora",
+                4,
+            )
+            .unwrap()
+        };
+        assert_eq!(ask(13).options, vec!["incluir", "ignorar", "fechar"]);
+        let d15 = ask(15);
+        let d16 = ask(16);
+        hub.answer_epic_decision(d15.id, "ignorar", "fulano", 5)
+            .unwrap();
+        hub.answer_epic_decision(d16.id, "fechar", "fulano", 5)
+            .unwrap();
+        assert_eq!(hub.epic_outside_plan(run.id).unwrap(), [13].into());
+        // A parte ignorada: a original volta a aparecer.
+        hub.ignore_pending_epic_proposals(run.id).unwrap();
+        assert_eq!(hub.epic_outside_plan(run.id).unwrap(), [12, 13].into());
+        // O pedido que deixou de valer fecha pelo motor; sem pendente, nada.
+        let done = hub
+            .resolve_pending_epic_decision(
+                run.id,
+                Some(13),
+                EpicDecisionOrigin::IssueForaDoPlano,
+                6,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (done.answer.as_deref(), done.answered_by.as_deref()),
+            (Some(DECISION_RESOLVED), Some(DECISION_BY_ENGINE))
+        );
+        assert!(hub
+            .resolve_pending_epic_decision(
+                run.id,
+                Some(13),
+                EpicDecisionOrigin::IssueForaDoPlano,
+                7
+            )
+            .unwrap()
+            .is_none());
     }
 }

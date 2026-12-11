@@ -120,7 +120,8 @@
 .er-card[data-tone="assumed"] {
   border-color: var(--epic-border);
 }
-.er-card[data-tone="idle"] {
+.er-card[data-tone="idle"],
+.er-card[data-proposal] {
   border-style: dashed;
 }
 .er-card[data-tone="done"] .er-state {

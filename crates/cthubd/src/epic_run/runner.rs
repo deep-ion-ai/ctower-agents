@@ -292,11 +292,13 @@ pub(crate) fn snapshot(
     };
     let p = ctx.project;
     let nodes = h.epic_nodes(run.id)?;
+    // Sem os provisórios das propostas ainda sem issue (#444).
     let numbers: BTreeSet<i64> = plan
         .nodes
         .iter()
         .map(|n| n.number)
         .chain(nodes.iter().map(|n| n.number))
+        .filter(|n| *n > 0)
         .collect();
     let issues: BTreeMap<i64, ct_ledger::IssueRow> = h
         .list_issues(p.id)?
@@ -453,8 +455,17 @@ pub(crate) fn snapshot(
             }
         }
     }
-    let stall_floor = stall_floor(&h.epic_decisions(run.id, false)?);
+    let decisions = h.epic_decisions(run.id, false)?;
+    let stall_floor = stall_floor(&decisions);
+    let proposal_floor = decisions
+        .iter()
+        .filter(|d| d.origin == EpicDecisionOrigin::PropostaFalhou)
+        .filter_map(|d| d.answered_at)
+        .max()
+        .unwrap_or(0);
     Ok(Some(Snapshot {
+        outside: h.epic_outside_plan(run.id)?,
+        proposal_floor,
         stall_floor,
         revivals,
         integration,
@@ -522,6 +533,25 @@ fn integration_prompt(h: &Hub, ctx: &RunCtx, wip: &str) -> ct_ledger::Result<Str
         .iter()
         .map(|n| prompt::closes_line(&p.item_ref(*n), *n))
         .collect();
+    // A original dividida que saiu do plano (#444): as partes entregam o
+    // escopo dela, e ela fecha com o épico.
+    if let Some(plan) = match run.plan_version {
+        Some(v) => h.epic_plan(run.id, v)?,
+        None => None,
+    } {
+        let divided: BTreeSet<i64> = plan
+            .proposals
+            .iter()
+            .filter(|x| x.kind == "dividir" && !x.keep_original && x.issue.is_some())
+            .filter_map(|x| x.from)
+            .filter(|f| !merged.contains(f) && !plan.nodes.iter().any(|n| n.number == *f))
+            .collect();
+        closes.extend(
+            divided
+                .iter()
+                .map(|n| prompt::closes_line(&p.item_ref(*n), *n)),
+        );
+    }
     closes.push(prompt::closes_line(&p.item_ref(run.epic), run.epic));
     Ok(prompt::integration_prompt(&prompt::IntegrationVars {
         owner: run.owner.clone(),
@@ -1191,6 +1221,34 @@ async fn tick_run(
                     &mut out,
                 )?,
             },
+            Action::Resolve {
+                number,
+                origin,
+                message,
+            } => {
+                let d = hub
+                    .lock()
+                    .resolve_pending_epic_decision(run.id, number, origin, now)
+                    .map_err(ledger_err)?;
+                if let Some(d) = d {
+                    rec(
+                        EpicRunEvent {
+                            reason: Some(origin.as_str().into()),
+                            ..ev(
+                                run,
+                                now,
+                                "decided",
+                                number,
+                                format!(
+                                    "pedido {} ({origin}) encerrado pelo motor: {message}",
+                                    d.id
+                                ),
+                            )
+                        },
+                        &mut out,
+                    )?;
+                }
+            }
             Action::Ask {
                 number,
                 origin,
@@ -2030,7 +2088,9 @@ async fn plan_session(
                     .rev()
                     .find(|e| {
                         e.kind == "replan_requested"
-                            || (e.kind == "decided" && e.message.contains("replanejar"))
+                            || (e.kind == "decided"
+                                && (e.message.contains("replanejar")
+                                    || e.message.contains("respondido: incluir")))
                     })
                     .map(|e| e.message)
                     .unwrap_or_default();
@@ -3483,6 +3543,156 @@ mod tests {
                 .as_deref(),
             Some("s-10")
         );
+    }
+
+    /// #444, no ciclo real: a parte da 12 dividida ainda sem issue segura a
+    /// integração e, passado o prazo, vira `proposta_falhou`; criada (#40),
+    /// o pedido fecha, a parte inicia quando a 11 está mesclada; com tudo
+    /// mesclado, a sub-issue aberta #13 fora do plano vira pedido e segura a
+    /// integração até a resposta; o PR do épico fecha a original dividida.
+    #[tokio::test]
+    async fn proposta_e_sub_issue_fora_do_plano_seguram_a_integracao() {
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let pid = setup(&hub.lock());
+        let node = |n: i64| EpicPlanNodeInput {
+            number: n,
+            model: Some("sonnet".into()),
+            ..Default::default()
+        };
+        let run = {
+            let h = hub.lock();
+            let run = h.create_epic_run(&new_run(pid), T).unwrap();
+            h.save_epic_plan_draft(
+                run.id,
+                &EpicPlanDraft {
+                    nodes: vec![node(11), node(12)],
+                    proposals: vec![ct_hub_store::EpicProposal {
+                        kind: "dividir".into(),
+                        title: "Parte".into(),
+                        from: Some(12),
+                        model: Some("haiku".into()),
+                        effort: Some("low".into()),
+                        position: Some(1),
+                        reason: "a 12 é grande".into(),
+                        blocked_by: vec![ct_hub_store::EpicProposalBlocker {
+                            number: Some(11),
+                            reason: "usa a 11".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                T,
+            )
+            .unwrap();
+            h.approve_epic_plan(
+                run.id,
+                &EpicApproval {
+                    version: 1,
+                    approved_by: "fulano".into(),
+                    max_parallel: 2,
+                    code_review: false,
+                    fingerprints: Default::default(),
+                },
+                T,
+            )
+            .unwrap();
+            for to in [
+                EpicNodeState::Pronta,
+                EpicNodeState::EmExecucao,
+                EpicNodeState::Mesclada,
+            ] {
+                h.set_epic_node_state(run.id, 11, to, None, T).unwrap();
+            }
+            run
+        };
+        let pending = |hub: &SharedHub| -> Vec<(Option<i64>, EpicDecisionOrigin)> {
+            hub.lock()
+                .epic_decisions(run.id, true)
+                .unwrap()
+                .into_iter()
+                .map(|d| (d.number, d.origin))
+                .collect()
+        };
+        let port = FakePort::default();
+        tick(&hub, &port, T + 1).await.unwrap();
+        assert_eq!(status_of(&hub, &run), EpicRunStatus::Executando);
+        assert!(pending(&hub).is_empty());
+        assert!(port.call_of("session.start").is_none());
+        tick(&hub, &port, T + plan::PROPOSAL_GRACE_MS)
+            .await
+            .unwrap();
+        assert_eq!(
+            pending(&hub),
+            vec![(None, EpicDecisionOrigin::PropostaFalhou)]
+        );
+        // Criada como #40; o espelho traz a 40 e uma sub-issue nova, a 13.
+        let t = T + plan::PROPOSAL_GRACE_MS + 1;
+        {
+            let h = hub.lock();
+            h.resolve_epic_proposal(run.id, 1, 0, Ok(40), t).unwrap();
+            h.apply_github(
+                &GithubSnapshot {
+                    project_id: pid,
+                    issues: [10, 11, 12, 13, 40]
+                        .into_iter()
+                        .map(|n| issue(n, (n != 10).then_some(10)))
+                        .collect(),
+                    ..Default::default()
+                },
+                "env-a",
+            )
+            .unwrap();
+        }
+        tick(&hub, &port, t).await.unwrap();
+        // O pedido da proposta fecha (nenhuma pendente). A 12 dividida não
+        // conta como fora do plano; a 13 vira pedido.
+        assert_eq!(
+            pending(&hub),
+            vec![(Some(13), EpicDecisionOrigin::IssueForaDoPlano)]
+        );
+        tick(&hub, &port, t + 1).await.unwrap();
+        let p = port.call_of("session.start").unwrap();
+        assert_eq!(
+            (
+                p["gh_number"].as_i64(),
+                p["model"].as_str(),
+                p["effort"].as_str()
+            ),
+            (Some(40), Some("haiku"), Some("low"))
+        );
+        // Tudo mesclado: a 13 segura a integração até a resposta.
+        {
+            let h = hub.lock();
+            h.set_epic_node_state(run.id, 40, EpicNodeState::Mesclada, None, t)
+                .unwrap();
+        }
+        tick(&hub, &port, t + 2).await.unwrap();
+        assert_eq!(status_of(&hub, &run), EpicRunStatus::Executando);
+        let d = hub.lock().epic_decisions(run.id, true).unwrap().remove(0);
+        hub.lock()
+            .answer_epic_decision(d.id, "ignorar", "fulano", t + 3)
+            .unwrap();
+        tick(&hub, &port, t + 4).await.unwrap();
+        assert_eq!(status_of(&hub, &run), EpicRunStatus::Integrando);
+        tick(&hub, &port, t + 5).await.unwrap();
+        let p = port
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(m, p)| m == "session.start" && p["gh_number"] == 10)
+            .map(|(_, p)| p.clone())
+            .unwrap();
+        let prompt = p["prompt"].as_str().unwrap();
+        for l in ["Closes #11", "Closes #40", "Closes #12", "Closes #10"] {
+            assert!(prompt.contains(l), "{l}\n{prompt}");
+        }
+        assert!(!prompt.contains("Closes #13"), "{prompt}");
+        let k = kinds(&hub.lock(), run.id);
+        assert!(k.contains(&"decided".to_string()), "{k:?}");
     }
 
     /// O espelho com o PR `number` do épico (`wip/10-x` → `develop`).

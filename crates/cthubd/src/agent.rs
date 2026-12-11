@@ -571,11 +571,66 @@ pub(crate) async fn set_epic_plan(
         }) {
             graph.entry(d.number).or_default().insert(d.blocker);
         }
+        // Com as propostas aplicadas (#444): as arestas delas, e as da
+        // original dividida passadas às partes.
+        let edges: Vec<ct_hub_store::EpicPlanEdge> = graph
+            .iter()
+            .flat_map(|(n, bs)| {
+                bs.iter().map(|b| ct_hub_store::EpicPlanEdge {
+                    number: *n,
+                    blocker: *b,
+                    reason: String::new(),
+                    source: String::new(),
+                })
+            })
+            .collect();
+        let nodes: Vec<ct_hub_store::EpicPlanNode> = b
+            .input
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| ct_hub_store::EpicPlanNode {
+                number: n.node.number,
+                position: i as i64,
+                model: None,
+                effort: None,
+                areas: vec![],
+                reason: String::new(),
+                fingerprint: None,
+            })
+            .collect();
+        // O que a sessão manda em `issue` e `ignored` não vale (o hub grava
+        // vazio): a checagem usa o que vai ser gravado.
+        let proposals: Vec<ct_hub_store::EpicProposal> = b
+            .input
+            .proposals
+            .iter()
+            .map(|p| ct_hub_store::EpicProposal {
+                issue: None,
+                ignored: false,
+                ..p.clone()
+            })
+            .collect();
+        let (_, edges) = ct_hub_store::apply_epic_proposals(&nodes, &edges, &proposals);
+        let mut graph: std::collections::BTreeMap<i64, std::collections::BTreeSet<i64>> =
+            Default::default();
+        for e in &edges {
+            graph.entry(e.number).or_default().insert(e.blocker);
+        }
         let cycle = crate::autopilot::deps::cycle_members(&graph);
         if !cycle.is_empty() {
-            let list: Vec<String> = cycle.iter().map(|n| format!("#{n}")).collect();
+            let list: Vec<String> = cycle
+                .iter()
+                .map(|n| match ct_hub_store::proposal_of_slot(*n) {
+                    Some(i) => match b.input.proposals.get(i) {
+                        Some(p) => format!("a proposta {i} (\"{}\")", p.title),
+                        None => format!("a proposta {i}"),
+                    },
+                    None => format!("#{n}"),
+                })
+                .collect();
             return Err(bad(format!(
-                "o plano tem um ciclo de dependências entre {}: corrija blocked_by (as \
+                "o plano tem um ciclo de dependências entre {}: corrija blocked_by e blocks (as \
                  dependências corrigidas à mão pelo desenvolvedor também contam)",
                 list.join(", ")
             )));
@@ -1283,10 +1338,13 @@ mod tests {
                         .map(|b| json!({ "number": b, "reason": "antes" }))
                         .collect::<Vec<_>>() })
         };
+        let doc = json!({ "kind": "nova", "title": "Faltou a doc", "model": "haiku",
+                          "areas": ["docs/"], "position": 2, "reason": "sem doc",
+                          "blocked_by": [{ "number": 12, "reason": "documenta a 12" }] });
         let body = json!({ "owner": "deep-ion-ai", "repo": "demo", "epic": 10,
                            "summary": "resumo",
                            "nodes": [node(11, &[]), node(12, &[11])],
-                           "proposals": [{ "kind": "nova", "title": "Faltou a doc" }] });
+                           "proposals": [doc] });
         // Sem execução ativa.
         let (s, v) = post(&f.st, path, &f.agent, &f.env_id, body.clone()).await;
         assert_eq!(s, StatusCode::CONFLICT, "{v}");
@@ -1343,6 +1401,28 @@ mod tests {
             .lock()
             .set_dependency_manual(pid, 11, 12, ct_hub_store::ManualEdit::Reset, "", 3)
             .unwrap();
+        // #444: ciclo que passa por uma proposta (a 11 espera a doc, que
+        // espera a 12, que espera a 11).
+        let mut ciclo = body.clone();
+        ciclo["proposals"][0]["blocks"] = json!([11]);
+        let (s, v) = post(&f.st, path, &f.agent, &f.env_id, ciclo).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert!(
+            v.as_str()
+                .unwrap()
+                .contains("a proposta 0 (\"Faltou a doc\")"),
+            "{v}"
+        );
+        // Proposta incompleta: recusada com a causa.
+        let mut incompleta = body.clone();
+        incompleta["proposals"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("model");
+        let (s, v) = post(&f.st, path, &f.agent, &f.env_id, incompleta).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v.as_str().unwrap().contains("sem modelo"), "{v}");
+        assert!(f.st.hub.lock().latest_epic_plan(run).unwrap().is_none());
         let (s, v) = post(&f.st, path, &f.agent, &f.env_id, body).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         assert_eq!(
@@ -1355,6 +1435,8 @@ mod tests {
         let plan = h.latest_epic_plan(run).unwrap().unwrap();
         assert_eq!(plan.summary, "resumo");
         assert_eq!(plan.proposals[0].title, "Faltou a doc");
+        assert_eq!(plan.proposals[0].model.as_deref(), Some("haiku"));
+        assert_eq!(plan.proposals[0].blocked_by[0].number, Some(12));
         assert_eq!(plan.nodes[1].areas, vec!["crates/x/".to_string()]);
         assert_eq!(plan.nodes[1].model.as_deref(), Some("sonnet"));
         assert_eq!(

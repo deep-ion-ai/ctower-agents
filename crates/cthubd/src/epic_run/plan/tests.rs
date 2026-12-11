@@ -122,6 +122,8 @@ fn snap(status: EpicRunStatus, plan: Vec<EpicPlanNode>, edges: Vec<EpicPlanEdge>
         integration: IntegrationSnap::default(),
         revivals: BTreeMap::new(),
         stall_floor: 0,
+        outside: BTreeSet::new(),
+        proposal_floor: 0,
     }
 }
 
@@ -1348,6 +1350,181 @@ fn merge_do_epico_conclui_e_fechado_sem_merge_recomeca() {
     // PR fechado sem merge: volta a integrando.
     let mut s = integrating(EpicRunStatus::AguardandoMerge);
     integ_session(&mut s, SessionState::Running, 0);
+    assert_eq!(
+        status_to(&decide(&s)),
+        vec![(EpicRunStatus::Integrando, None)]
+    );
+}
+
+// --- Propostas e sub-issues fora do plano (#444) --------------------------
+
+fn resolves(o: &Outcome) -> Vec<(Option<i64>, EpicDecisionOrigin)> {
+    o.actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Resolve { number, origin, .. } => Some((*number, *origin)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Plano aprovado com a 11 mesclada e a proposta "Migração" ainda sem issue
+/// (nó provisório -1), que a 12 espera.
+fn with_proposal() -> Snapshot {
+    let mut prov = pnode(-1, &["db/"]);
+    prov.fingerprint = None;
+    let mut s = snap(
+        EpicRunStatus::Executando,
+        vec![pnode(11, &[]), prov, pnode(12, &[])],
+        vec![edge(12, -1)],
+    );
+    // O provisório não tem nó na execução nem item no espelho.
+    s.nodes.retain(|n| n.number > 0);
+    s.items.remove(&-1);
+    set(&mut s, 11, |x| x.state = EpicNodeState::Mesclada);
+    s.plan.as_mut().unwrap().proposals = vec![EpicProposal {
+        kind: "nova".into(),
+        title: "Migração".into(),
+        model: Some("sonnet".into()),
+        position: Some(1),
+        reason: "faltou".into(),
+        blocks: vec![12],
+        ..Default::default()
+    }];
+    s
+}
+
+/// O provisório segura quem espera por ele e a integração; criada a issue
+/// (o provisório vira o número real), o dependente fica pronto e inicia.
+#[test]
+fn proposta_sem_issue_segura_o_dependente_e_a_integracao() {
+    let mut s = with_proposal();
+    let o = decide(&s);
+    assert!(starts(&o).is_empty(), "{o:?}");
+    assert!(node_moves(&o).is_empty(), "{o:?}");
+    assert!(status_to(&o).is_empty());
+    // Mesmo com tudo o mais mesclado, nada de integração.
+    set(&mut s, 12, |x| x.state = EpicNodeState::Mesclada);
+    assert!(status_to(&decide(&s)).is_empty());
+    // Criada como #40 e mesclada: a 12 (pendente) fica pronta e inicia.
+    let mut s = with_proposal();
+    let plan = s.plan.as_mut().unwrap();
+    plan.nodes[1].number = 40;
+    plan.edges = vec![edge(12, 40)];
+    plan.proposals[0].issue = Some(40);
+    s.nodes.push(node(40, EpicNodeState::Mesclada));
+    let o = decide(&s);
+    assert_eq!(node_moves(&o), vec![(12, EpicNodeState::Pronta)]);
+    assert_eq!(starts(&o), vec![12]);
+}
+
+/// Proposta sem issue além do prazo, sem pedido: `proposta_falhou`; o
+/// prazo conta da aprovação ou da última resposta; pedido pendente sem
+/// proposta pendente é encerrado.
+#[test]
+fn proposta_parada_vira_pedido_e_o_pedido_obsoleto_fecha() {
+    let mut s = with_proposal();
+    s.plan.as_mut().unwrap().approved_at = Some(T - PROPOSAL_GRACE_MS + 1);
+    assert!(asks(&decide(&s)).is_empty());
+    s.plan.as_mut().unwrap().approved_at = Some(T - PROPOSAL_GRACE_MS);
+    let o = decide(&s);
+    assert_eq!(
+        asks(&o),
+        vec![(None, EpicDecisionOrigin::PropostaFalhou, false)]
+    );
+    let text = o
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Ask { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        text.contains("\"Migração\" (a criação não terminou)"),
+        "{text}"
+    );
+    // Com o erro gravado, o texto traz o erro.
+    s.plan.as_mut().unwrap().proposals[0].error = Some("403".into());
+    let o = decide(&s);
+    assert!(
+        o.actions
+            .iter()
+            .any(|a| matches!(a, Action::Ask { text, .. } if text.contains("(403)"))),
+        "{o:?}"
+    );
+    // Replanejando: o plano novo decide, sem pedido.
+    s.run.status = EpicRunStatus::Replanejando;
+    assert!(asks(&decide(&s)).is_empty());
+    s.run.status = EpicRunStatus::Executando;
+    // Respondida há pouco: o prazo recomeça.
+    s.proposal_floor = T - 60_000;
+    assert!(asks(&decide(&s)).is_empty());
+    // Pendente: não pergunta de novo nem encerra.
+    s.proposal_floor = 0;
+    s.pending.insert((None, EpicDecisionOrigin::PropostaFalhou));
+    let o = decide(&s);
+    assert!(asks(&o).is_empty() && resolves(&o).is_empty(), "{o:?}");
+    // Ignorada: o pedido pendente fecha.
+    s.plan.as_mut().unwrap().proposals[0].ignored = true;
+    assert_eq!(
+        resolves(&decide(&s)),
+        vec![(None, EpicDecisionOrigin::PropostaFalhou)]
+    );
+}
+
+/// Sub-issue aberta fora do plano: pedido em `executando`, uma vez; a
+/// integração espera; fora do conjunto, o pedido pendente fecha.
+#[test]
+fn sub_issue_fora_do_plano_pede_decisao_e_segura_a_integracao() {
+    let mut s = snap(
+        EpicRunStatus::Executando,
+        vec![pnode(11, &[]), pnode(12, &[])],
+        vec![],
+    );
+    set(&mut s, 11, |x| x.state = EpicNodeState::Mesclada);
+    set(&mut s, 12, |x| x.state = EpicNodeState::Mesclada);
+    s.outside = [13].into();
+    let o = decide(&s);
+    assert_eq!(
+        asks(&o),
+        vec![(Some(13), EpicDecisionOrigin::IssueForaDoPlano, false)]
+    );
+    assert!(status_to(&o).is_empty(), "{o:?}");
+    s.pending
+        .insert((Some(13), EpicDecisionOrigin::IssueForaDoPlano));
+    let o = decide(&s);
+    assert!(asks(&o).is_empty() && status_to(&o).is_empty(), "{o:?}");
+    // Respondida (ignorar/fechar) ou fechada no espelho: sai do conjunto, o
+    // pedido pendente fecha e a integração começa.
+    s.outside.clear();
+    let o = decide(&s);
+    assert_eq!(
+        resolves(&o),
+        vec![(Some(13), EpicDecisionOrigin::IssueForaDoPlano)]
+    );
+    assert_eq!(status_to(&o), vec![(EpicRunStatus::Integrando, None)]);
+    // Replanejando ou pausada: não pergunta.
+    for st in [EpicRunStatus::Replanejando, EpicRunStatus::Pausado] {
+        let mut s = snap(st, vec![pnode(11, &[])], vec![]);
+        s.outside = [13].into();
+        assert!(asks(&decide(&s)).is_empty(), "{st}");
+    }
+}
+
+/// A volta do estacionamento com tudo mesclado e sub-issue fora do plano
+/// vai a `executando`, não à integração.
+#[test]
+fn retomada_com_sub_issue_fora_do_plano_volta_a_executar() {
+    let mut s = snap(EpicRunStatus::Estacionado, vec![pnode(11, &[])], vec![]);
+    set(&mut s, 11, |x| x.state = EpicNodeState::Mesclada);
+    s.run.resume_at = Some(T - 1);
+    s.outside = [13].into();
+    assert_eq!(
+        status_to(&decide(&s)),
+        vec![(EpicRunStatus::Executando, None)]
+    );
+    s.outside.clear();
     assert_eq!(
         status_to(&decide(&s)),
         vec![(EpicRunStatus::Integrando, None)]

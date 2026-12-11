@@ -697,16 +697,44 @@ fn epic_plan_tool() -> Value {
                 "summary": { "type": "string", "description": "Resumo do plano para o desenvolvedor." },
                 "proposals": {
                     "type": "array",
-                    "description": "Sub-issues novas (kind nova) ou divisões (kind dividir, com from) que o desenvolvedor pode aprovar.",
+                    "description": "Sub-issues novas (kind nova) ou partes de uma sub-issue dividida (kind dividir, com from) que o desenvolvedor pode aprovar. Na aprovação, o hub cria cada issue e a põe no plano como as outras sub-issues, com o modelo, o esforço, as áreas, as dependências e a posição informados.",
                     "items": {
                         "type": "object",
                         "properties": {
                             "kind": { "type": "string", "enum": ["nova", "dividir"] },
-                            "title": { "type": "string" },
-                            "body": { "type": "string" },
-                            "from": { "type": "integer", "description": "Sub-issue dividida (kind dividir)." }
+                            "title": { "type": "string", "description": "Título da issue." },
+                            "body": { "type": "string", "description": "Corpo da issue." },
+                            "from": { "type": "integer", "description": "Sub-issue dividida (kind dividir); precisa estar em nodes. Na aprovação ela sai do plano e quem dependia dela passa a depender das partes." },
+                            "keep_original": { "type": "boolean", "description": "Só com kind dividir, igual em todas as partes: a original fica no plano, bloqueada pelas partes (o que sobrar dela roda depois). Padrão: false (a original sai)." },
+                            "model": { "type": "string", "enum": ct_core::CLAUDE_MODELS, "description": "Modelo do agente da sub-issue." },
+                            "effort": { "type": "string", "enum": ct_core::CLAUDE_EFFORTS, "description": "Esforço do agente (opcional)." },
+                            "areas": {
+                                "type": "array",
+                                "description": "Caminhos ou globs relativos à raiz do repositório que a sub-issue altera.",
+                                "items": { "type": "string" }
+                            },
+                            "blocked_by": {
+                                "type": "array",
+                                "description": "O que precisa estar mesclado antes dela: uma issue que já existe (number) ou outra proposta (proposal, o índice em proposals, 0 = a primeira). As partes não herdam os bloqueantes da original.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "number": { "type": "integer", "description": "Issue que já existe (do épico ou de fora)." },
+                                        "proposal": { "type": "integer", "description": "Índice de outra proposta em proposals." },
+                                        "reason": { "type": "string", "description": "Justificativa curta da dependência." }
+                                    },
+                                    "required": ["reason"]
+                                }
+                            },
+                            "blocks": {
+                                "type": "array",
+                                "description": "Sub-issues de nodes que esperam por esta proposta (ex.: um pré-requisito que faltava).",
+                                "items": { "type": "integer" }
+                            },
+                            "position": { "type": "integer", "description": "Posição sugerida na ordem do plano, na escala de nodes (0 = antes da primeira; o tamanho de nodes = no fim)." },
+                            "reason": { "type": "string", "description": "Justificativa curta da proposta, do modelo, das áreas e da posição." }
                         },
-                        "required": ["kind", "title"]
+                        "required": ["kind", "title", "model", "areas", "blocked_by", "position", "reason"]
                     }
                 }
             },

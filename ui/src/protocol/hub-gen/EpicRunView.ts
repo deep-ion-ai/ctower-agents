@@ -18,7 +18,13 @@ plan: EpicPlan | null,
 /**
  * A versão aprovada em vigor, quando o mais recente é outro rascunho.
  */
-approved: EpicPlan | null, nodes: Array<EpicNode>, 
+approved: EpicPlan | null, 
+/**
+ * O rascunho com as propostas aplicadas (#444): o que a aprovação
+ * congela, com os nós provisórios das propostas (números negativos,
+ * `ct_hub_store::proposal_slot`). `None` fora do rascunho.
+ */
+preview: EpicPlan | null, nodes: Array<EpicNode>, 
 /**
  * Os pedidos de decisão, do mais antigo ao mais novo.
  */

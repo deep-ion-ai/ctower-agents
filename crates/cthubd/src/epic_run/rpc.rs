@@ -8,8 +8,8 @@ use ct_core::{EpicDecisionOrigin, EpicNodeState, EpicRunStatus, PrState};
 use ct_http::rpc::{i64_param, invalid, str_param, RpcResult};
 use ct_http::sync::{CHANNEL_ENV_OFFLINE, CHANNEL_TIMEOUT};
 use ct_hub_store::{
-    EpicApproval, EpicDecision, EpicNode, EpicNodePatch, EpicPlan, EpicRun, EpicRunEvent,
-    EpicRunLog, Hub, NewEpicRun,
+    EpicApproval, EpicDecision, EpicNode, EpicNodePatch, EpicPlan, EpicProposal, EpicRun,
+    EpicRunEvent, EpicRunLog, Hub, NewEpicRun,
 };
 use ct_ledger::LedgerError;
 use serde::Serialize;
@@ -25,6 +25,11 @@ pub struct EpicRunView {
     pub plan: Option<EpicPlan>,
     /// A versão aprovada em vigor, quando o mais recente é outro rascunho.
     pub approved: Option<EpicPlan>,
+    /// O rascunho com as propostas aplicadas (#444): o que a aprovação
+    /// congela, com os nós provisórios das propostas (números negativos,
+    /// `ct_hub_store::proposal_slot`). `None` fora do rascunho.
+    #[serde(default)]
+    pub preview: Option<EpicPlan>,
     pub nodes: Vec<EpicNode>,
     /// Os pedidos de decisão, do mais antigo ao mais novo.
     pub decisions: Vec<EpicDecision>,
@@ -205,6 +210,18 @@ pub fn view(h: &Hub, run: EpicRun, last_tick_at: Option<i64>) -> ct_ledger::Resu
         (Some(v), Some(p)) if p.version != v => h.epic_plan(run.id, v)?,
         _ => None,
     };
+    let preview = plan
+        .as_ref()
+        .filter(|p| p.state == ct_core::EpicPlanState::Rascunho)
+        .map(|p| {
+            let (nodes, edges) =
+                ct_hub_store::apply_epic_proposals(&p.nodes, &p.edges, &p.proposals);
+            EpicPlan {
+                nodes,
+                edges,
+                ..p.clone()
+            }
+        });
     let project = h.find_project(&run.owner, &run.repo)?;
     let titles = match &project {
         Some(p) => h
@@ -238,6 +255,7 @@ pub fn view(h: &Hub, run: EpicRun, last_tick_at: Option<i64>) -> ct_ledger::Resu
         cycle_error: h.epic_run_cycle_error(run.id)?,
         plan,
         approved,
+        preview,
         titles,
         last_tick_at,
         epic_pr,
@@ -245,11 +263,27 @@ pub fn view(h: &Hub, run: EpicRun, last_tick_at: Option<i64>) -> ct_ledger::Resu
     })
 }
 
-/// O status para onde a execução volta (todas mescladas = integração).
+/// O status para onde a execução volta: a integração com todos os nós do
+/// plano em vigor mesclados (o provisório de uma proposta sem issue nunca
+/// está, #444) e nenhuma sub-issue aberta do épico fora do plano.
 fn back_status(h: &Hub, run: &EpicRun) -> ct_ledger::Result<EpicRunStatus> {
-    let nodes = h.epic_nodes(run.id)?;
-    let all = !nodes.is_empty() && nodes.iter().all(|n| n.state == EpicNodeState::Mesclada);
-    Ok(if all {
+    let nodes: BTreeMap<i64, EpicNodeState> = h
+        .epic_nodes(run.id)?
+        .into_iter()
+        .map(|n| (n.number, n.state))
+        .collect();
+    let planned: Vec<i64> = match run.plan_version {
+        Some(v) => h
+            .epic_plan(run.id, v)?
+            .map(|p| p.nodes.into_iter().map(|n| n.number).collect())
+            .unwrap_or_default(),
+        None => vec![],
+    };
+    let all = !planned.is_empty()
+        && planned
+            .iter()
+            .all(|n| nodes.get(n) == Some(&EpicNodeState::Mesclada));
+    Ok(if all && h.epic_outside_plan(run.id)?.is_empty() {
         EpicRunStatus::Integrando
     } else {
         EpicRunStatus::Executando
@@ -576,21 +610,11 @@ pub(crate) async fn call(st: &HubState, method: &str, p: Value, web: bool) -> Rp
         })
         .await
         .map_err(|e| (-32603, e.to_string()))??;
-    // Propostas da versão aprovada (#300): viram sub-issues do épico agora,
-    // depois da aprovação.
+    // Propostas da versão aprovada (#300, #444): viram sub-issues do épico
+    // e trocam o número provisório no plano em vigor.
     if method == "hub.epic_run.approve" {
-        if let (Some(id), Some(version)) = (
-            v.get("id").and_then(Value::as_i64),
-            v.get("plan_version").and_then(Value::as_i64),
-        ) {
-            let (hub, gh) = (st.hub.clone(), st.github.clone());
-            let _ = tokio::task::spawn_blocking(move || {
-                create_proposals(&hub, id, version, |run, p| match &gh {
-                    Some(g) => create_github_sub_issue(g.client(), run, p).map(Some),
-                    None => Ok(None),
-                })
-            })
-            .await;
+        if let Some(id) = v.get("id").and_then(Value::as_i64) {
+            create_with_github(st, id).await;
         }
     }
     if changed {
@@ -600,24 +624,66 @@ pub(crate) async fn call(st: &HubState, method: &str, p: Value, web: bool) -> Rp
     Ok(v)
 }
 
-/// Cria as propostas da versão `version` do plano como sub-issues do
-/// épico, com `create` (`Ok(Some(n))` = criada como #n; `Ok(None)` = o hub
-/// não cria neste rastreador). Grava um evento por proposta:
-/// `proposal_created`, `proposal_manual` ou `proposal_failed`. Só em
-/// projeto do GitHub; nos outros, todas pedem a criação manual.
+/// Uma criação de propostas por vez no hub (#444): a aprovação e o "tentar
+/// de novo" não criam a mesma issue duas vezes.
+static CREATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Fora do GitHub, o hub não cria a sub-issue (#444).
+const NOT_GITHUB: &str = "o hub só cria sub-issues no GitHub: crie-a no rastreador e ligue-a ao \
+                          épico (ela aparece como sub-issue fora do plano, para incluir) e ignore \
+                          esta proposta";
+
+/// O que a criação de uma proposta deu no rastreador.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Created {
+    /// Criada e ligada ao épico como #n.
+    Linked(i64),
+    /// Criada como #n, mas a ligação ao épico falhou (o motivo): a issue
+    /// existe e entra no plano do mesmo jeito.
+    Unlinked(i64, String),
+}
+
+/// Cria as propostas ainda sem issue da versão em vigor do plano com o
+/// GitHub do hub, fora do lock (#444).
+async fn create_with_github(st: &HubState, run_id: i64) {
+    let (hub, gh) = (st.hub.clone(), st.github.clone());
+    let _ = tokio::task::spawn_blocking(move || {
+        let client = {
+            let h = hub.lock();
+            h.epic_run(run_id)
+                .ok()
+                .flatten()
+                .and_then(|r| h.find_project(&r.owner, &r.repo).ok().flatten())
+                .and_then(|p| gh.as_ref().map(|g| g.client_for(&p)))
+        };
+        create_proposals(&hub, run_id, |run, p| match &client {
+            Some(c) => create_github_sub_issue(c, run, p),
+            None => Err("o hub não tem o GitHub configurado".into()),
+        })
+    })
+    .await;
+}
+
+/// Cria, com `create`, as propostas ainda sem issue da versão em vigor do
+/// plano (#444) e grava o resultado de cada uma
+/// ([`Hub::resolve_epic_proposal`]): criada, o número provisório vira o da
+/// issue no plano e a sub-issue ganha o nó; falhou, o erro fica na proposta.
+/// Um evento por proposta (`proposal_created`, `proposal_failed`) e, se
+/// alguma ficou sem issue, o pedido `proposta_falhou` com todas. Fora do
+/// GitHub, nenhuma é criada. Devolve quantas ficaram sem issue.
 pub(crate) fn create_proposals(
     hub: &ct_hub_store::SharedHub,
     run_id: i64,
-    version: i64,
-    create: impl Fn(&EpicRun, &ct_hub_store::EpicProposal) -> Result<Option<i64>, String>,
-) {
+    create: impl Fn(&EpicRun, &EpicProposal) -> Result<Created, String>,
+) -> usize {
+    let _one = CREATING.lock().unwrap_or_else(|e| e.into_inner());
     let (run, plan, github) = {
         let h = hub.lock();
         let Ok(Some(run)) = h.epic_run(run_id) else {
-            return;
+            return 0;
         };
-        let Ok(Some(plan)) = h.epic_plan(run_id, version) else {
-            return;
+        let Some(Ok(Some(plan))) = run.plan_version.map(|v| h.epic_plan(run_id, v)) else {
+            return 0;
         };
         let github = h
             .find_project(&run.owner, &run.repo)
@@ -626,39 +692,104 @@ pub(crate) fn create_proposals(
             .is_some_and(|p| p.tracker.kind() == ct_core::TrackerKind::Github);
         (run, plan, github)
     };
-    for p in &plan.proposals {
-        let r = if github { create(&run, p) } else { Ok(None) };
-        let (kind, message) = match r {
-            Ok(Some(n)) => (
+    if run.status.is_terminal() || !plan.proposals.iter().any(EpicProposal::is_pending) {
+        return 0;
+    }
+    for (i, p) in plan.proposals.iter().enumerate() {
+        if !p.is_pending() {
+            continue;
+        }
+        let r = if github {
+            create(&run, p)
+        } else {
+            Err(NOT_GITHUB.into())
+        };
+        let (result, kind, number, message) = match r {
+            Ok(Created::Linked(n)) => (
+                Ok(n),
                 "proposal_created",
+                Some(n),
                 format!(
-                    "proposta \"{}\" criada como #{n} (sub-issue do épico)",
+                    "proposta \"{}\" criada como #{n} (sub-issue do épico) e incluída no plano",
                     p.title
                 ),
             ),
-            Ok(None) => (
-                "proposal_manual",
+            Ok(Created::Unlinked(n, why)) => (
+                Ok(n),
+                "proposal_created",
+                Some(n),
                 format!(
-                    "proposta \"{}\" aprovada: crie a sub-issue no rastreador e replaneje para \
-                     incluí-la",
+                    "proposta \"{}\" criada como #{n} e incluída no plano, mas não foi ligada \
+                     ao épico ({why}): ligue-a à mão",
                     p.title
                 ),
             ),
             Err(e) => (
+                Err(e.clone()),
                 "proposal_failed",
+                None,
                 format!("a criação da proposta \"{}\" falhou: {e}", p.title),
             ),
         };
-        event(&hub.lock(), &run, kind, None, message);
+        let h = hub.lock();
+        let now = ct_core::now_ms();
+        match h.resolve_epic_proposal(run.id, plan.version, i, result, now) {
+            Ok(_) => event(&h, &run, kind, number, message),
+            Err(e) => event(
+                &h,
+                &run,
+                "proposal_failed",
+                number,
+                format!("{message}; o resultado não foi gravado no plano: {e}"),
+            ),
+        }
     }
+    let h = hub.lock();
+    let Ok(Some(plan)) = h.epic_plan(run.id, plan.version) else {
+        return 0;
+    };
+    let failed: Vec<&EpicProposal> = plan.proposals.iter().filter(|p| p.is_pending()).collect();
+    if failed.is_empty() {
+        return 0;
+    }
+    let epic = format!("{}/{}#{}", run.owner, run.repo, run.epic);
+    let text = super::plan::proposal_failure_text(&epic, &failed);
+    let pending = |h: &Hub| {
+        h.epic_decisions(run.id, true)
+            .map(|v| {
+                v.iter()
+                    .any(|d| d.origin == EpicDecisionOrigin::PropostaFalhou)
+            })
+            .unwrap_or(false)
+    };
+    if !pending(&h) {
+        if let Ok(d) = h.add_epic_decision(
+            run.id,
+            None,
+            EpicDecisionOrigin::PropostaFalhou,
+            &text,
+            ct_core::now_ms(),
+        ) {
+            let _ = h.add_epic_run_event(&EpicRunEvent {
+                run_id: run.id,
+                at: ct_core::now_ms(),
+                kind: "decision_requested".into(),
+                reason: Some(EpicDecisionOrigin::PropostaFalhou.as_str().into()),
+                message: format!("pedido {}: {text}", d.id),
+                ..Default::default()
+            });
+        }
+    }
+    failed.len()
 }
 
-/// Cria a issue no GitHub e a liga como sub-issue do épico.
+/// Cria a issue no GitHub e a liga como sub-issue do épico. A ligação que
+/// falha não desfaz a criação: a issue entra no plano ([`Created::Unlinked`]).
 fn create_github_sub_issue(
     gh: &ct_gh::GhClient,
     run: &EpicRun,
-    p: &ct_hub_store::EpicProposal,
-) -> Result<i64, String> {
+    p: &EpicProposal,
+) -> Result<Created, String> {
     let mut body = p.body.trim().to_string();
     if !body.is_empty() {
         body.push_str("\n\n");
@@ -677,19 +808,86 @@ fn create_github_sub_issue(
         .get("number")
         .and_then(Value::as_i64)
         .ok_or("resposta do GitHub sem number")?;
-    let id = v
-        .get("id")
-        .and_then(Value::as_i64)
-        .ok_or("resposta do GitHub sem id")?;
-    gh.post_json(
-        &format!(
-            "/repos/{}/{}/issues/{}/sub_issues",
-            run.owner, run.repo, run.epic
-        ),
-        &json!({ "sub_issue_id": id }),
+    let Some(id) = v.get("id").and_then(Value::as_i64) else {
+        return Ok(Created::Unlinked(
+            number,
+            "resposta do GitHub sem id".into(),
+        ));
+    };
+    Ok(
+        match gh.post_json(
+            &format!(
+                "/repos/{}/{}/issues/{}/sub_issues",
+                run.owner, run.repo, run.epic
+            ),
+            &json!({ "sub_issue_id": id }),
+        ) {
+            Ok(_) => Created::Linked(number),
+            Err(e) => Created::Unlinked(number, e.to_string()),
+        },
     )
-    .map_err(|e| format!("#{number} criada, mas não foi ligada ao épico: {e}"))?;
-    Ok(number)
+}
+
+/// Fecha a issue `n` no GitHub como não planejada (#444, "fechar" a
+/// sub-issue fora do plano).
+fn close_github_issue(gh: &ct_gh::GhClient, owner: &str, repo: &str, n: i64) -> Result<(), String> {
+    gh.patch_json(
+        &format!("/repos/{owner}/{repo}/issues/{n}"),
+        &json!({ "state": "closed", "state_reason": "not_planned" }),
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// "Fechar" o pedido `issue_fora_do_plano` (#444): o hub fecha a sub-issue
+/// no GitHub antes de gravar a resposta. Falhou, ou o projeto não é do
+/// GitHub, o pedido segue pendente e a mensagem diz o que fazer.
+async fn close_outside_issue(st: &HubState, decision_id: i64) -> Result<(), (i64, String)> {
+    let (project, n) = {
+        let h = st.hub.lock();
+        let Some(d) = h.epic_decision(decision_id).map_err(ledger)? else {
+            return Ok(());
+        };
+        let (Some(n), true, None) = (
+            d.number,
+            d.origin == EpicDecisionOrigin::IssueForaDoPlano,
+            d.answer.as_ref(),
+        ) else {
+            return Ok(());
+        };
+        let run = h
+            .epic_run(d.run_id)
+            .map_err(ledger)?
+            .ok_or_else(|| invalid("execução do pedido não encontrada"))?;
+        let project = h
+            .find_project(&run.owner, &run.repo)
+            .map_err(ledger)?
+            .ok_or_else(|| invalid("projeto da execução não está no hub"))?;
+        (project, n)
+    };
+    let item = project.item_ref(n);
+    if project.tracker.kind() != ct_core::TrackerKind::Github {
+        return Err(invalid(format!(
+            "o hub só fecha issues do GitHub: feche a {item} no rastreador (o pedido se resolve \
+             quando o espelho a vir fechada) ou escolha ignorar"
+        )));
+    }
+    let Some(gh) = st.github.clone() else {
+        return Err(invalid(format!(
+            "o hub não tem o GitHub configurado: feche a {item} à mão ou escolha ignorar"
+        )));
+    };
+    tokio::task::spawn_blocking(move || {
+        close_github_issue(
+            &gh.client_for(&project),
+            &project.gh_owner,
+            &project.gh_repo,
+            n,
+        )
+    })
+    .await
+    .map_err(|e| (-32603, e.to_string()))?
+    .map_err(|e| invalid(format!("a {item} não foi fechada no GitHub: {e}")))
 }
 
 /// "Interromper agora": pausa e encerra já as sessões dirigidas pelo motor;
@@ -800,6 +998,9 @@ async fn decide(st: &HubState, p: &Value, by: &str, now: i64) -> RpcResult {
                 .ok_or_else(|| invalid("blocker deve ser o número de uma issue"))?,
         ),
     };
+    if answer == "fechar" {
+        close_outside_issue(st, id).await?;
+    }
     let (run, d, kill) = {
         let h = st.hub.lock();
         if let Some(b) = blocker {
@@ -845,6 +1046,10 @@ async fn decide(st: &HubState, p: &Value, by: &str, now: i64) -> RpcResult {
             )
             .await;
     }
+    // A proposta que falhou: outra tentativa agora (#444).
+    if d.origin == EpicDecisionOrigin::PropostaFalhou && answer == "tentar_de_novo" {
+        create_with_github(st, run.id).await;
+    }
     st.epic_runs_changed();
     st.epic_runs.kick();
     Ok(json!(d))
@@ -859,11 +1064,44 @@ pub(crate) fn apply_answer(
     now: i64,
 ) -> ct_ledger::Result<Option<String>> {
     let answer = d.answer.as_deref().unwrap_or_default();
-    if answer == "replanejar" {
+    // "incluir" a sub-issue fora do plano (#444) é replanejar: a sessão de
+    // plano recebe o motivo e inclui a sub-issue no plano novo.
+    if answer == "replanejar"
+        || (d.origin == EpicDecisionOrigin::IssueForaDoPlano && answer == "incluir")
+    {
         if run.status.can_transition(EpicRunStatus::Replanejando) {
             h.set_epic_run_status(run.id, EpicRunStatus::Replanejando, None, None, now)?;
         }
         return Ok(None);
+    }
+    // Propostas e sub-issues fora do plano (#444): "ignorar" a proposta tira
+    // as pendentes do plano; "tentar_de_novo" cria de novo (quem chama);
+    // "ignorar" e "fechar" a sub-issue fora do plano valem pela resposta.
+    match d.origin {
+        EpicDecisionOrigin::PropostaFalhou => {
+            if answer == "ignorar" {
+                let titles = h.ignore_pending_epic_proposals(run.id)?;
+                if !titles.is_empty() {
+                    event(
+                        h,
+                        run,
+                        "proposal_ignored",
+                        None,
+                        format!(
+                            "o plano segue sem a(s) proposta(s): {}",
+                            titles
+                                .iter()
+                                .map(|t| format!("\"{t}\""))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    );
+                }
+            }
+            return Ok(None);
+        }
+        EpicDecisionOrigin::IssueForaDoPlano => return Ok(None),
+        _ => {}
     }
     // Sessão de plano ou de integração parada (#400): assumir deixa a sessão
     // como está (o desenvolvedor responde no terminal); reiniciar a encerra,
@@ -1644,12 +1882,231 @@ mod tests {
         );
     }
 
+    /// Execução do épico 10 com o rascunho v1: a 11, mais as propostas
+    /// "Migração" (a 11 espera por ela) e "Docs" (depois da "Migração").
+    fn run_with_proposals(st: &HubState) -> i64 {
+        let h = st.hub.lock();
+        let pid = h.find_project("acme", "acme-web").unwrap().unwrap().id;
+        let r = h
+            .create_epic_run(
+                &NewEpicRun {
+                    project_id: pid,
+                    epic: 10,
+                    env_id: "env-a".into(),
+                    started_by: "fulano".into(),
+                    max_parallel: None,
+                    plan_model: None,
+                    plan_effort: None,
+                },
+                1,
+            )
+            .unwrap();
+        let prop = |t: &str, position: i64| EpicProposal {
+            kind: "nova".into(),
+            title: t.into(),
+            model: Some("sonnet".into()),
+            areas: vec![format!("docs/{t}/")],
+            position: Some(position),
+            reason: format!("faltou {t}"),
+            ..Default::default()
+        };
+        let mut mig = prop("Migração", 0);
+        mig.blocks = vec![11];
+        let mut docs = prop("Docs", 1);
+        docs.blocked_by = vec![ct_hub_store::EpicProposalBlocker {
+            proposal: Some(0),
+            reason: "usa a tabela".into(),
+            ..Default::default()
+        }];
+        h.save_epic_plan_draft(
+            r.id,
+            &EpicPlanDraft {
+                nodes: vec![EpicPlanNodeInput {
+                    number: 11,
+                    model: Some("haiku".into()),
+                    ..Default::default()
+                }],
+                proposals: vec![mig, docs],
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap();
+        r.id
+    }
+
+    fn kinds(st: &HubState, id: i64) -> Vec<String> {
+        st.hub
+            .lock()
+            .epic_run_events(id, 0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.kind)
+            .collect()
+    }
+
+    fn pending(st: &HubState, id: i64) -> Vec<EpicDecision> {
+        st.hub.lock().epic_decisions(id, true).unwrap()
+    }
+
+    /// #444: a tela de aprovação vê o plano com as propostas; a aprovação as
+    /// põe no plano em vigor; a falha da criação vira um pedido só; a
+    /// criação troca o provisório pelo número; "ignorar" segue sem a que
+    /// falhou.
     #[tokio::test]
-    async fn propostas_viram_sub_issues_depois_da_aprovacao() {
+    async fn propostas_entram_no_plano_e_a_falha_vira_pedido() {
+        let st = state(true);
+        let id = run_with_proposals(&st);
+        let v = rpc(&st, "hub.epic_run.status", json!({ "run_id": id }))
+            .await
+            .unwrap();
+        let numbers = |p: &Value| -> Vec<i64> {
+            p["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n["number"].as_i64().unwrap())
+                .collect()
+        };
+        assert_eq!(numbers(&v["plan"]), vec![11]);
+        assert_eq!(numbers(&v["preview"]), vec![-1, 11, -2]);
+        assert_eq!(v["preview"]["edges"].as_array().unwrap().len(), 2);
+        // O modelo da proposta muda na aprovação, pelo número provisório.
+        rpc(
+            &st,
+            "hub.epic_run.set_node",
+            json!({ "run_id": id, "number": -2, "model": "haiku", "effort": "low" }),
+        )
+        .await
+        .unwrap();
+        // Este hub não tem GitHub: a aprovação passa, a criação falha e
+        // vira um pedido só, com as duas.
+        let r = rpc(
+            &st,
+            "hub.epic_run.approve",
+            json!({ "run_id": id, "version": 1 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r["status"], "executando");
+        let v = rpc(&st, "hub.epic_run.status", json!({ "run_id": id }))
+            .await
+            .unwrap();
+        assert_eq!(numbers(&v["plan"]), vec![-1, 11, -2]);
+        assert!(v["preview"].is_null());
+        assert_eq!(v["plan"]["nodes"][2]["model"], "haiku");
+        let d = pending(&st, id);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].origin, EpicDecisionOrigin::PropostaFalhou);
+        assert_eq!(
+            d[0].options,
+            vec!["tentar_de_novo", "ignorar", "replanejar"]
+        );
+        assert!(
+            d[0].text
+                .contains("\"Migração\" (o hub não tem o GitHub configurado)"),
+            "{}",
+            d[0].text
+        );
+        let k = kinds(&st, id);
+        assert_eq!(
+            k.iter().filter(|k| *k == "proposal_failed").count(),
+            2,
+            "{k:?}"
+        );
+        assert_eq!(k.last().map(String::as_str), Some("decision_requested"));
+        // Outra tentativa: a "Migração" é criada (a ligação ao épico falha,
+        // mas a issue existe e entra); a "Docs" falha de novo, sem outro
+        // pedido.
+        let calls = std::sync::Mutex::new(Vec::new());
+        let left = create_proposals(&st.hub, id, |_, p| {
+            calls.lock().unwrap().push(p.title.clone());
+            match p.title.as_str() {
+                "Migração" => Ok(Created::Unlinked(40, "422".into())),
+                _ => Err("403".into()),
+            }
+        });
+        assert_eq!(left, 1);
+        assert_eq!(*calls.lock().unwrap(), vec!["Migração", "Docs"]);
+        assert_eq!(pending(&st, id).len(), 1);
+        {
+            let h = st.hub.lock();
+            let plan = h.epic_plan(id, 1).unwrap().unwrap();
+            assert_eq!(
+                plan.nodes.iter().map(|n| n.number).collect::<Vec<_>>(),
+                vec![40, 11, -2]
+            );
+            assert_eq!(
+                plan.edges
+                    .iter()
+                    .map(|e| (e.number, e.blocker))
+                    .collect::<Vec<_>>(),
+                vec![(-2, 40), (11, 40)]
+            );
+            assert!(h.epic_node(id, 40).unwrap().is_some());
+            let ev = h.epic_run_events(id, 0, 100).unwrap();
+            let created = ev.iter().find(|e| e.kind == "proposal_created").unwrap();
+            assert_eq!(created.number, Some(40));
+            assert!(
+                created.message.contains("não foi ligada ao épico (422)"),
+                "{}",
+                created.message
+            );
+        }
+        // Só a pendente é tentada de novo.
+        calls.lock().unwrap().clear();
+        create_proposals(&st.hub, id, |_, p| {
+            calls.lock().unwrap().push(p.title.clone());
+            Err("403".into())
+        });
+        assert_eq!(*calls.lock().unwrap(), vec!["Docs"]);
+        // Ignorar: a "Docs" sai do plano e o pedido fecha.
+        let d = pending(&st, id).remove(0);
+        rpc(
+            &st,
+            "hub.epic_run.decide",
+            json!({ "decision_id": d.id, "answer": "ignorar" }),
+        )
+        .await
+        .unwrap();
+        assert!(pending(&st, id).is_empty());
+        let plan = st.hub.lock().epic_plan(id, 1).unwrap().unwrap();
+        assert_eq!(
+            plan.nodes.iter().map(|n| n.number).collect::<Vec<_>>(),
+            vec![40, 11]
+        );
+        assert!(plan.proposals[1].ignored);
+        assert!(kinds(&st, id).contains(&"proposal_ignored".to_string()));
+        // Nada pendente: não cria nada.
+        assert_eq!(create_proposals(&st.hub, id, |_, _| panic!("não chama")), 0);
+    }
+
+    /// #444: sub-issue fora do plano: "incluir" replaneja, "ignorar" vale
+    /// para a execução, "fechar" sem GitHub é recusado e o pedido segue.
+    #[tokio::test]
+    async fn sub_issue_fora_do_plano_incluir_ignorar_e_fechar() {
         let st = state(true);
         let id = {
             let h = st.hub.lock();
             let pid = h.find_project("acme", "acme-web").unwrap().unwrap().id;
+            let issue = |n: i64| IssueRow {
+                gh_number: n,
+                title: format!("ACME-{n}"),
+                state: "open".into(),
+                url: String::new(),
+                updated_at: 2,
+                parent_number: (n != 10).then_some(10),
+                ..Default::default()
+            };
+            h.apply_github(
+                &GithubSnapshot {
+                    project_id: pid,
+                    issues: vec![issue(10), issue(11), issue(12), issue(13)],
+                    ..Default::default()
+                },
+                "env-a",
+            )
+            .unwrap();
             let r = h
                 .create_epic_run(
                     &NewEpicRun {
@@ -1664,12 +2121,6 @@ mod tests {
                     1,
                 )
                 .unwrap();
-            let prop = |t: &str| ct_hub_store::EpicProposal {
-                kind: "nova".into(),
-                title: t.into(),
-                body: String::new(),
-                from: None,
-            };
             h.save_epic_plan_draft(
                 r.id,
                 &EpicPlanDraft {
@@ -1678,7 +2129,6 @@ mod tests {
                         model: Some("haiku".into()),
                         ..Default::default()
                     }],
-                    proposals: vec![prop("Migração"), prop("Docs")],
                     ..Default::default()
                 },
                 1,
@@ -1686,25 +2136,127 @@ mod tests {
             .unwrap();
             r.id
         };
-        // Antes de aprovar, nada é criado: só a aprovação chama.
-        let calls = std::sync::Mutex::new(Vec::new());
-        create_proposals(&st.hub, id, 1, |_, p| {
-            calls.lock().unwrap().push(p.title.clone());
-            if p.title == "Docs" {
-                Err("403".into())
-            } else {
-                Ok(Some(40))
-            }
-        });
-        assert_eq!(*calls.lock().unwrap(), vec!["Migração", "Docs"]);
-        let kinds: Vec<String> = st
-            .hub
+        rpc(
+            &st,
+            "hub.epic_run.approve",
+            json!({ "run_id": id, "version": 1 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            st.hub.lock().epic_outside_plan(id).unwrap(),
+            [12, 13].into()
+        );
+        let ask = |n: i64| {
+            st.hub
+                .lock()
+                .add_epic_decision(id, Some(n), EpicDecisionOrigin::IssueForaDoPlano, "fora", 2)
+                .unwrap()
+                .id
+        };
+        let (d12, d13) = (ask(12), ask(13));
+        // Fechar sem GitHub: recusado, o pedido segue pendente.
+        let e = rpc(
+            &st,
+            "hub.epic_run.decide",
+            json!({ "decision_id": d13, "answer": "fechar" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.1.contains("não tem o GitHub configurado"), "{}", e.1);
+        assert_eq!(pending(&st, id).len(), 2);
+        rpc(
+            &st,
+            "hub.epic_run.decide",
+            json!({ "decision_id": d13, "answer": "ignorar" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st.hub.lock().epic_outside_plan(id).unwrap(), [12].into());
+        // Tudo mesclado com a 12 fora do plano: retomar volta a executar.
+        rpc(&st, "hub.epic_run.pause", json!({ "run_id": id }))
+            .await
+            .unwrap();
+        st.hub
             .lock()
-            .epic_run_events(id, 0, 50)
-            .unwrap()
-            .into_iter()
-            .map(|e| e.kind)
-            .collect();
-        assert_eq!(kinds, vec!["proposal_created", "proposal_failed"]);
+            .set_epic_node_state(id, 11, EpicNodeState::Mesclada, None, 3)
+            .unwrap();
+        let r = rpc(&st, "hub.epic_run.resume", json!({ "run_id": id }))
+            .await
+            .unwrap();
+        assert_eq!(r["status"], "executando");
+        // Incluir: replanejar, com o motivo no evento para a sessão de plano.
+        rpc(
+            &st,
+            "hub.epic_run.decide",
+            json!({ "decision_id": d12, "answer": "incluir" }),
+        )
+        .await
+        .unwrap();
+        let run = st.hub.lock().epic_run(id).unwrap().unwrap();
+        assert_eq!(run.status, EpicRunStatus::Replanejando);
+        let ev = st.hub.lock().epic_run_events(id, 0, 100).unwrap();
+        assert!(ev
+            .iter()
+            .any(|e| e.kind == "decided" && e.message.contains("respondido: incluir")));
+    }
+
+    /// #444: a proposta vira issue e sub-issue do épico no GitHub; a ligação
+    /// que falha não desfaz a issue; "fechar" fecha como não planejada.
+    #[tokio::test]
+    async fn github_cria_a_proposta_e_fecha_a_sub_issue() {
+        use ct_gh::fake::{fake_gh, FakeGitHub};
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = FakeGitHub::start("tok");
+        let bin = fake_gh(tmp.path(), "tok");
+        let client = ct_gh::GhClient::new(
+            ct_gh::GhConfig::new(&gh.url(), bin.to_str().unwrap())
+                .with_token_timeout(ct_gh::fake::FAKE_GH_TOKEN_TIMEOUT),
+        );
+        let run = {
+            let st = state(true);
+            let id = run_with_proposals(&st);
+            let run = st.hub.lock().epic_run(id).unwrap().unwrap();
+            run
+        };
+        let mut p = EpicProposal {
+            kind: "dividir".into(),
+            title: "Parte A".into(),
+            body: "o começo".into(),
+            from: Some(11),
+            ..Default::default()
+        };
+        gh.set(
+            "/repos/acme/acme-web/issues",
+            json!({ "number": 40, "id": 9040 }),
+        );
+        gh.set("/repos/acme/acme-web/issues/10/sub_issues", json!({}));
+        assert_eq!(
+            create_github_sub_issue(&client, &run, &p),
+            Ok(Created::Linked(40))
+        );
+        let posted = gh.posted();
+        assert_eq!(posted[0].1["title"], "Parte A");
+        assert_eq!(
+            posted[0].1["body"],
+            "o começo\n\nParte do épico #10. Divide a #11."
+        );
+        assert_eq!(posted[1].1["sub_issue_id"], 9040);
+        gh.fail_next("/repos/acme/acme-web/issues/10/sub_issues", 422, &[]);
+        assert!(matches!(
+            create_github_sub_issue(&client, &run, &p),
+            Ok(Created::Unlinked(40, _))
+        ));
+        p.title = "Parte B".into();
+        gh.fail_next("/repos/acme/acme-web/issues", 403, &[]);
+        assert!(create_github_sub_issue(&client, &run, &p).is_err());
+        gh.set("/repos/acme/acme-web/issues/12", json!({ "number": 12 }));
+        close_github_issue(&client, "acme", "acme-web", 12).unwrap();
+        let last = gh.posted().pop().unwrap();
+        assert_eq!(last.0, "/repos/acme/acme-web/issues/12");
+        assert_eq!(
+            last.1,
+            json!({ "state": "closed", "state_reason": "not_planned" })
+        );
     }
 }

@@ -2,12 +2,18 @@ import type { EpicNode, EpicPlan, HubEnv } from "../protocol/hub-gen";
 import {
   areaOverlaps,
   closesLines,
+  nodeRef,
+  optionText,
   overlapPairs,
   overlaps,
+  proposalLine,
+  proposalOf,
+  proposalTag,
   readyWait,
   runnableEnvs,
   runTone,
   serialOnly,
+  splitText,
   unlocks,
   waves,
 } from "./epicRun";
@@ -133,6 +139,16 @@ test("Closes de cada sub-issue mesclada e do épico; tons", () => {
     "Closes #12",
     "Closes #10",
   ]);
+  // #444: a original dividida (#14) saiu do plano e fecha com o épico; a
+  // que ficou depois das partes (#15) e a parte sem issue, não.
+  const split = (from: number, keep_original: boolean, issue: number | null) =>
+    ({ kind: "dividir", from, keep_original, issue }) as EpicPlan["proposals"][number];
+  const p = { nodes: [{ number: 15 }], proposals: [split(14, false, 40), split(15, true, 41), split(16, false, null)] };
+  expect(closesLines({ epic: 10 }, [node(40, "mesclada")], p as unknown as EpicPlan)).toEqual([
+    "Closes #40",
+    "Closes #14",
+    "Closes #10",
+  ]);
   expect(runTone("aguardando_aprovacao")).toBe("attention");
   expect(runTone("aguardando_merge")).toBe("attention");
   expect(runTone("executando")).toBe("running");
@@ -172,4 +188,28 @@ test("ambientes do disparo: atribuído e online, sem filtrar pelo protocolo de s
   const assigned = ["ok", "offline", "mudo"].map((env_id) => ({ env_id }));
   expect(runnableEnvs(envs, assigned).map((e) => e.env_id)).toEqual(["ok", "mudo"]);
   expect(runnableEnvs(envs, [])).toEqual([]);
+});
+
+test("propostas no plano (#444): número provisório, selo, divisão e estado", () => {
+  const proposals = [
+    { kind: "nova", title: "Estorno", from: null, keep_original: false, error: null },
+    { kind: "dividir", title: "Parte", from: 12, keep_original: true, error: "403" },
+  ];
+  const p = { proposals } as unknown as Pick<EpicPlan, "proposals">;
+  expect(proposalOf(p, -1)?.title).toBe("Estorno");
+  expect(proposalOf(p, 12)).toBeNull();
+  expect([nodeRef(p, 12), nodeRef(p, -2), nodeRef(p, -9)]).toEqual(["#12", '"Parte"', "proposta 9"]);
+  expect(proposals.map(proposalTag)).toEqual(["nova", "divide #12"]);
+  expect(splitText(proposals[0])).toBeNull();
+  expect(splitText(proposals[1])).toBe("a #12 fica no plano, depois das partes");
+  expect(splitText({ ...proposals[1], keep_original: false })).toMatch(/sai do plano/);
+  expect(proposals.map(proposalLine)).toEqual(["Criando a issue no rastreador", "A criação da issue falhou: 403"]);
+});
+
+test("texto da resposta conforme o pedido (#444)", () => {
+  expect(optionText("issue_fora_do_plano", "ignorar").label).toBe("Ignorar nesta execução");
+  expect(optionText("proposta_falhou", "ignorar").hint).toMatch(/saem do plano/);
+  expect(optionText("proposta_falhou", "tentar_de_novo").hint).toMatch(/cria de novo/);
+  expect(optionText("plano_falhou", "tentar_de_novo").label).toBe("Tentar de novo");
+  expect(optionText("plano_falhou", "desconhecida")).toEqual({ label: "desconhecida", hint: "" });
 });
