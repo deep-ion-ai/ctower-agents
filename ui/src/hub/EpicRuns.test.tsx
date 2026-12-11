@@ -96,6 +96,8 @@ function view(v: Partial<EpicRunView> = {}): EpicRunView {
     epic_pr: null,
     log: [],
     cycle_error: null,
+    external: [],
+    external_stop: [],
     ...v,
   };
 }
@@ -117,6 +119,7 @@ function desktop(v: EpicRunView, envs: HubEnv[] = [hubEnv()]) {
     .onHub("hub.epic_run.decide", {})
     .onHub("hub.epic_run.handback", node(124, "em_pr"))
     .onHub("hub.epic_run.pause", run({ status: "pausado" }))
+    .onHub("hub.epic_run.replan", run({ status: "replanejando" }))
     .onHub("hub.epic_run.cancel", run({ status: "cancelado" }))
     .onHub("hub.epic_run.set_code_review", run({ status: "executando", code_review: true }));
   const { unmount } = render(<App api={api} initial={{ name: "hub", section: "epic-runs", run: v.run.id }} />);
@@ -261,6 +264,73 @@ test("execução: decisões com as opções, aguardar com bloqueante, devolver a
 
   await user.click(within(panel).getByRole("button", { name: "Pausar" }));
   await waitFor(() => expect(api.hubCallsTo("hub.epic_run.pause")).toHaveLength(1));
+});
+
+test("espera externa (#441): destaque no card, aviso do desconhecido e banner com as saídas", async () => {
+  const approved: EpicPlan = {
+    ...PLAN,
+    state: "aprovado",
+    edges: [
+      { number: 124, blocker: 121, reason: "usa o modelo", source: "analysis" },
+      { number: 124, blocker: 4, reason: "contrato", source: "manual" },
+      { number: 122, blocker: 8, reason: "outro", source: "manual" },
+    ],
+  };
+  const v = view({
+    run: run({ status: "executando", plan_version: 1 }),
+    plan: approved,
+    nodes: [node(121, "mesclada", { pr: 131 }), node(122, "pendente"), node(124, "pendente")],
+    external: [
+      {
+        number: 4,
+        item_ref: "acme/acme-web#4",
+        title: "Contrato da API",
+        parent: 20,
+        state: "pending",
+        url: "https://github.example/acme/acme-web/issues/4",
+        blocks: [124],
+      },
+      { number: 8, item_ref: "acme/acme-web#8", title: null, parent: null, state: "unknown", url: null, blocks: [122] },
+    ],
+    external_stop: [4, 8],
+  });
+  const { api, user } = desktop(v);
+  const panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  const card = await within(panel).findByRole("article", { name: "#124" });
+  // A #121 já mesclada não aparece como "aguarda".
+  expect(card).not.toHaveTextContent("aguarda #121");
+  const ext = within(card).getByRole("note", { name: "Fora do épico: #4" });
+  expect(ext).toHaveTextContent("fora do épico");
+  expect(ext).toHaveTextContent("Contrato da API · épico #20 · aberta");
+  expect(within(ext).getByRole("link", { name: "#4" })).toHaveAttribute(
+    "href",
+    "https://github.example/acme/acme-web/issues/4",
+  );
+  expect(ext).toHaveAttribute("data-tone", "attention");
+  const unknown = within(within(panel).getByRole("article", { name: "#122" })).getByRole("note", {
+    name: "Fora do épico: #8",
+  });
+  expect(unknown).toHaveAttribute("data-tone", "warn");
+  expect(unknown).toHaveTextContent("fora do espelho do hub");
+
+  const banner = within(panel).getByRole("status", { name: "Aguardando issue fora do épico" });
+  expect(banner).toHaveTextContent("#4 (épico #20), aberta; #8, fora do espelho do hub");
+  expect(within(banner).getByRole("link", { name: "Abrir #4" })).toBeInTheDocument();
+  await user.click(within(banner).getByRole("button", { name: "Replanejar sem a dependência" }));
+  await waitFor(() => expect(api.hubCallsTo("hub.epic_run.replan")).toHaveLength(1));
+  expect(api.hubCallsTo("hub.epic_run.replan")[0].params).toEqual({
+    run_id: 7,
+    reason: "remover a dependência de #4, #8, fora do épico",
+  });
+  await user.click(within(banner).getByRole("button", { name: "Pausar" }));
+  await waitFor(() => expect(api.hubCallsTo("hub.epic_run.pause")).toHaveLength(1));
+});
+
+test("espera externa (#441): sem parada, sem banner", async () => {
+  desktop(view({ run: run({ status: "executando", plan_version: 1 }), plan: { ...PLAN, state: "aprovado" } }));
+  const panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  await within(panel).findByRole("list", { name: "Sub-issues" });
+  expect(within(panel).queryByRole("status", { name: "Aguardando issue fora do épico" })).toBeNull();
 });
 
 test("motor travado (#395): faixa no topo e Log do motor com repetições e o já resolvido", async () => {

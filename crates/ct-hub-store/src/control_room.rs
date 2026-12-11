@@ -11,7 +11,7 @@
 //! `hub.autopilot.wip`).
 
 use super::Hub;
-use crate::{EpicNode, EpicRun, HubProject, Result};
+use crate::{EpicNode, EpicPlan, EpicRun, HubProject, Result};
 use ct_core::{EpicNodeState, EpicRunStatus, ForgeKind, TrackerKind};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -168,6 +168,11 @@ pub enum ControlRoomStopKind {
     /// O ciclo do motor falha a cada rodada (#395): nada avança até a causa
     /// ser resolvida. `reason` é a mensagem do erro.
     MotorTravado,
+    /// Nada anda sem uma issue fora do épico (#441): todas as sub-issues
+    /// restantes estão pendentes e alguma espera só por bloqueante externo
+    /// ainda não pronto. `number` é o bloqueante (o primeiro, havendo
+    /// vários) e `reason`, o título e os demais.
+    AguardandoExterno,
 }
 
 /// O motivo de a execução estar parada, o mais relevante para agir.
@@ -375,6 +380,41 @@ impl Hub {
         Ok(out)
     }
 
+    /// A parada `aguardando_externo` (#441), se a execução só espera por
+    /// issue fora do épico.
+    fn external_stop_of(
+        &self,
+        p: &HubProject,
+        titles: &HashMap<i64, String>,
+        run: &EpicRun,
+        plan: &EpicPlan,
+        nodes: &HashMap<i64, EpicNode>,
+    ) -> Result<Option<ControlRoomStop>> {
+        let list: Vec<EpicNode> = nodes.values().cloned().collect();
+        let held = self.epic_external_stop(p, plan, &list)?;
+        let Some(first) = held.first().copied() else {
+            return Ok(None);
+        };
+        let title = match titles.get(&first) {
+            Some(t) => Some(t.clone()),
+            None => self.get_issue(p.id, first)?.map(|i| i.title),
+        };
+        let others: Vec<String> = held[1..].iter().map(|n| p.item_ref(*n)).collect();
+        let reason = match (title, others.is_empty()) {
+            (Some(t), true) => Some(t),
+            (Some(t), false) => Some(format!("{t} (e {})", others.join(", "))),
+            (None, false) => Some(format!("e {}", others.join(", "))),
+            (None, true) => None,
+        };
+        Ok(Some(ControlRoomStop {
+            kind: ControlRoomStopKind::AguardandoExterno,
+            reason,
+            number: Some(first),
+            until: None,
+            since: self.epic_run_event_at(run.id, "external_wait")?,
+        }))
+    }
+
     fn control_room_run(
         &self,
         p: &HubProject,
@@ -392,6 +432,7 @@ impl Hub {
             None => None,
         };
         let order: Vec<i64> = plan
+            .as_ref()
             .map(|pl| pl.nodes.iter().map(|n| n.number).collect())
             .unwrap_or_default();
         let card = |n: &EpicNode| ControlRoomEpicNode {
@@ -467,6 +508,12 @@ impl Hub {
                         since: Some(e.at),
                     })
             });
+        let stop = match (stop, &plan) {
+            (None, Some(pl)) if run.status == EpicRunStatus::Executando => {
+                self.external_stop_of(p, titles, &run, pl, &nodes)?
+            }
+            (stop, _) => stop,
+        };
         Ok(ControlRoomEpicRun {
             run_id: run.id,
             epic: run.epic,
@@ -991,5 +1038,102 @@ mod tests {
         )
         .unwrap();
         assert_ne!(b, hub.control_room_pr_stamp(pid).unwrap());
+    }
+
+    /// #441: com a 11 e a 12 mescladas e a 13 esperando a #4 (do épico 20,
+    /// aberta), o card mostra `aguardando_externo` com a #4; pronta a #4, a
+    /// execução volta a andar.
+    #[test]
+    fn execucao_parada_por_issue_fora_do_epico() {
+        let (hub, pid) = hub();
+        let mut issues: Vec<IssueRow> = [11, 12, 13].iter().map(|n| issue(*n, Some(10))).collect();
+        issues.push(issue(10, None));
+        issues.push(issue(20, None));
+        issues.push(IssueRow {
+            title: "Contrato da API".into(),
+            ..issue(4, Some(20))
+        });
+        hub.apply_github(
+            &GithubSnapshot {
+                project_id: pid,
+                issues,
+                synced_at: 6,
+                ..Default::default()
+            },
+            "hub-id",
+        )
+        .unwrap();
+        for (n, b) in [(12, 11), (13, 12), (13, 4)] {
+            hub.set_dependency_manual(pid, n, b, crate::ManualEdit::Add, "precisa", 1)
+                .unwrap();
+        }
+        let run = running(&hub, pid);
+        let set = |n: i64, st: &str| {
+            hub.conn
+                .execute(
+                    "UPDATE epic_node SET state = ?3 WHERE run_id = ?1 AND number = ?2",
+                    params![run.id, n, st],
+                )
+                .unwrap();
+        };
+        let stop = |hub: &Hub| {
+            hub.control_room_projects(9).unwrap().projects[1].epic_runs[0]
+                .stop
+                .clone()
+        };
+        // A 11 ainda falta: nada a destacar.
+        assert_eq!(stop(&hub), None);
+        set(11, "mesclada");
+        set(12, "em_execucao");
+        assert_eq!(stop(&hub), None);
+        set(12, "mesclada");
+        hub.add_epic_run_event(&EpicRunEvent {
+            run_id: run.id,
+            at: 7,
+            kind: "external_wait".into(),
+            number: Some(13),
+            message: "espera a #4".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let s = stop(&hub).unwrap();
+        assert_eq!(s.kind, ControlRoomStopKind::AguardandoExterno);
+        assert_eq!(s.number, Some(4));
+        assert_eq!(s.reason.as_deref(), Some("Contrato da API"));
+        assert_eq!(s.since, Some(7));
+        // Pausada, a pausa vem antes.
+        hub.conn
+            .execute(
+                "UPDATE epic_run SET status = 'pausado' WHERE id = ?1",
+                params![run.id],
+            )
+            .unwrap();
+        assert_eq!(stop(&hub).unwrap().kind, ControlRoomStopKind::Pausado);
+        hub.conn
+            .execute(
+                "UPDATE epic_run SET status = 'executando' WHERE id = ?1",
+                params![run.id],
+            )
+            .unwrap();
+        // A #4 fechada: pronta, a execução anda.
+        let mut closed: Vec<IssueRow> = [10, 11, 12, 13, 20]
+            .iter()
+            .map(|n| issue(*n, if *n == 10 || *n == 20 { None } else { Some(10) }))
+            .collect();
+        closed.push(IssueRow {
+            state: "closed".into(),
+            ..issue(4, Some(20))
+        });
+        hub.apply_github(
+            &GithubSnapshot {
+                project_id: pid,
+                issues: closed,
+                synced_at: 8,
+                ..Default::default()
+            },
+            "hub-id",
+        )
+        .unwrap();
+        assert_eq!(stop(&hub), None);
     }
 }

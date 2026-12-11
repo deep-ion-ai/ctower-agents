@@ -449,7 +449,17 @@ pub(crate) fn snapshot(
         }
     }
     let stall_floor = stall_floor(&h.epic_decisions(run.id, false)?);
+    // Espera externa (#441): o último evento da transição de cada nó.
+    let mut external_waiting = BTreeSet::new();
+    for n in &nodes {
+        let wait = h.epic_node_event_at(run.id, n.number, "external_wait")?;
+        let ready = h.epic_node_event_at(run.id, n.number, "external_ready")?;
+        if wait.is_some_and(|w| ready.is_none_or(|r| w > r)) {
+            external_waiting.insert(n.number);
+        }
+    }
     Ok(Some(Snapshot {
+        external_waiting,
         stall_floor,
         revivals,
         integration,
@@ -937,6 +947,19 @@ async fn tick_run(
                 hub.lock()
                     .save_autopilot_close(&close, now)
                     .map_err(ledger_err)?;
+            }
+            Action::ExternalWait {
+                number,
+                waiting,
+                message,
+                ..
+            } => {
+                let kind = if waiting {
+                    "external_wait"
+                } else {
+                    "external_ready"
+                };
+                rec(ev(run, now, kind, Some(number), message), &mut out)?;
             }
             Action::MigrateFingerprint {
                 number,

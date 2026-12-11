@@ -6,10 +6,18 @@
 // integração (checklist e o PR do épico com os Closes). Lê
 // `hub.epic_run.list|status` e relê no push `hub.epic_run.changed`.
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { EpicDecision, EpicNode, EpicPlan, EpicRun, EpicRunLog, EpicRunView } from "../protocol/hub-gen";
+import type {
+  EpicDecision,
+  EpicExternalBlocker,
+  EpicNode,
+  EpicPlan,
+  EpicRun,
+  EpicRunLog,
+  EpicRunView,
+} from "../protocol/hub-gen";
 import { useNav } from "../state/nav";
 import { useTower } from "../state/tower";
-import { changeUrl } from "../util/item";
+import { changeUrl, itemUrl } from "../util/item";
 import { epicRunTab } from "./sections";
 import { useEpicRuns, type EpicRunItem } from "./useEpicRuns";
 import { ago } from "../util/time";
@@ -26,6 +34,9 @@ import {
   blockersOf,
   clock,
   closesLines,
+  EXTERNAL_STATE_TEXT,
+  externalText,
+  nodeWaits,
   projectNameOf,
   isActive,
   isIntegrating,
@@ -702,6 +713,9 @@ function Execution({ view, now, act, busy }: { view: EpicRunView; now: number; a
           O reset da conta não retoma um épico pausado por você.
         </div>
       )}
+      {run.status === "executando" && (view.external_stop ?? []).length > 0 && (
+        <ExternalStopBanner view={view} project={project} act={act} busy={busy} />
+      )}
       {run.status === "replanejando" && (
         <div className="er-banner" role="status">
           <span className="strong">Replanejando.</span> Uma sessão de plano prepara a nova versão; nada novo inicia até você
@@ -726,7 +740,9 @@ function Execution({ view, now, act, busy }: { view: EpicRunView; now: number; a
                   const n = nodes.get(num);
                   if (!n) return null;
                   const pn = planNode.get(num);
-                  const deps = blockers.get(num) ?? [];
+                  const waits = plan
+                    ? nodeWaits(plan, view.nodes, view.external ?? [], num)
+                    : { internal: blockers.get(num) ?? [], external: [] };
                   const wait = n.state === "pronta" && plan ? readyWait(plan, view.nodes, num, run.max_parallel) : null;
                   return (
                     <article key={num} className="er-card" data-tone={nodeTone(n.state)} aria-label={`#${num}`}>
@@ -739,9 +755,13 @@ function Execution({ view, now, act, busy }: { view: EpicRunView; now: number; a
                       <div className="small muted">
                         {agentText(pn?.model, pn?.effort)}
                         {n.state === "mesclada" && !n.worktree && !n.reason && " · worktree removido"}
-                        {n.state === "pendente" && deps.length > 0 && ` · aguarda ${deps.map((d) => `#${d}`).join(", ")}`}
+                        {n.state === "pendente" &&
+                          waits.internal.length > 0 &&
+                          ` · aguarda ${waits.internal.map((d) => `#${d}`).join(", ")}`}
                         {wait && ` · ${wait}`}
                       </div>
+                      {n.state === "pendente" &&
+                        waits.external.map((b) => <ExternalBlocker key={b.number} b={b} project={project} />)}
                       {n.reason && <div className="small muted">{n.reason}</div>}
                       {n.state === "assumida" && (
                         <div className="small muted">O motor não envia nada a esta sessão até você devolvê-la.</div>
@@ -874,6 +894,102 @@ function Decisions({ run, pending, act, busy }: { run: EpicRun; pending: EpicDec
       ))}
       {run.status === "aguardando_aprovacao" && <p className="small muted">O plano novo aguarda sua aprovação.</p>}
     </section>
+  );
+}
+
+/** Link da issue fora do épico: a do espelho ou, fora dele, a do rastreador do projeto. */
+const externalHref = (b: EpicExternalBlocker, project: Parameters<typeof itemUrl>[0]) =>
+  b.url ?? itemUrl(project, b.number);
+
+/**
+ * Bloqueante fora do épico que segura o nó (#441), em destaque: a issue com
+ * link, o título, o épico de origem e o estado. Fora do espelho, aviso.
+ */
+function ExternalBlocker({ b, project }: { b: EpicExternalBlocker; project: Parameters<typeof itemUrl>[0] }) {
+  const unknown = b.state === "unknown";
+  return (
+    <div
+      className="er-external small"
+      data-tone={unknown ? "warn" : "attention"}
+      role="note"
+      aria-label={`Fora do épico: #${b.number}`}
+    >
+      <span className="er-badge">fora do épico</span> aguarda{" "}
+      <ExternalLink href={externalHref(b, project)}>#{b.number}</ExternalLink>
+      {b.title && ` ${b.title}`}
+      {b.parent !== null && ` · épico #${b.parent}`} · {EXTERNAL_STATE_TEXT[b.state]}
+      {unknown && (
+        <div>O hub não acompanha esta issue: confira se ela existe e se é do mesmo repositório.</div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * A execução parada só por issue fora do épico (#441): nada mais anda sem
+ * ela. Mostra a issue e as saídas: executá-la (pelo link), replanejar sem
+ * a dependência ou pausar.
+ */
+function ExternalStopBanner({
+  view,
+  project,
+  act,
+  busy,
+}: {
+  view: EpicRunView;
+  project: Parameters<typeof itemUrl>[0];
+  act: Act;
+  busy: boolean;
+}) {
+  const info = new Map((view.external ?? []).map((b) => [b.number, b]));
+  const held = view.external_stop ?? [];
+  const label = (n: number) => {
+    const b = info.get(n);
+    return b ? externalText(b) : `#${n}`;
+  };
+  const which = held.map((n) => `#${n}`).join(", ");
+  return (
+    <div className="er-banner" data-tone="attention" role="status" aria-label="Aguardando issue fora do épico">
+      <p>
+        <span className="strong">Aguardando issue fora do épico:</span> {held.map(label).join("; ")}.
+      </p>
+      <p className="small">
+        As sub-issues que faltam dependem {held.length > 1 ? "delas" : "dela"} e nenhuma sessão está rodando. Execute a
+        dependência, replaneje sem ela ou pause.
+      </p>
+      <div className="er-card-actions">
+        {held.map((n) => {
+          const b = info.get(n);
+          return (
+            <ExternalLink key={n} href={b ? externalHref(b, project) : itemUrl(project, n)}>
+              Abrir #{n}
+            </ExternalLink>
+          );
+        })}
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={busy}
+          onClick={() =>
+            void act(
+              "hub.epic_run.replan",
+              { run_id: view.run.id, reason: `remover a dependência de ${which}, fora do épico` },
+              "Outro plano pedido.",
+            )
+          }
+        >
+          Replanejar sem a dependência
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={busy}
+          onClick={() => void act("hub.epic_run.pause", { run_id: view.run.id }, "Pausado: nada novo inicia.")}
+        >
+          Pausar
+        </button>
+      </div>
+    </div>
   );
 }
 
