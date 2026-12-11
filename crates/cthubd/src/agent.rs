@@ -610,7 +610,12 @@ pub(crate) async fn set_epic_plan(
             "nodes": plan.nodes.len(),
             "edges": plan.edges.len(),
             "status": ct_core::EpicRunStatus::AguardandoAprovacao,
-            "message": "plano gravado: ele aguarda a aprovação do desenvolvedor. Encerre a sessão.",
+            "message": format!(
+                "plano v{} gravado: ele aguarda a aprovação do desenvolvedor. Não encerre a \
+                 sessão: fique à disposição para perguntas e ajustes (gravar de novo gera uma \
+                 versão nova para aprovar).",
+                plan.version
+            ),
         }))
         .into_response())
     })

@@ -772,7 +772,15 @@ async fn cancel(st: &HubState, p: &Value, now: i64) -> RpcResult {
                 json!({ "session_id": id }),
             )
             .await;
-        let _ = st.hub.lock().set_epic_run_plan_session(run.id, None, now);
+        let h = st.hub.lock();
+        let _ = h.set_epic_run_plan_session(run.id, None, now);
+        event(
+            &h,
+            &run,
+            "plan_session_ended",
+            None,
+            "execução cancelada: a sessão de plano foi encerrada".into(),
+        );
     }
     st.epic_runs_changed();
     Ok(json!(run))
@@ -1274,6 +1282,12 @@ mod tests {
                 .collect();
             assert!(kinds.contains(&"cancelled".to_string()), "{kinds:?}");
             assert!(!kinds.contains(&"plan_approved".to_string()), "{kinds:?}");
+            // #442: o encerramento da sessão de plano fica nos eventos.
+            assert_eq!(
+                kinds.last().map(String::as_str),
+                Some("plan_session_ended"),
+                "{kinds:?}"
+            );
         }
     }
 
