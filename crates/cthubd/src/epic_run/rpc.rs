@@ -722,12 +722,33 @@ pub(crate) fn create_proposals(
         if !p.is_pending() {
             continue;
         }
-        let r = if github {
-            create(&run, p)
+        // Uma tentativa anterior que criou a issue e não gravou (o hub caiu
+        // no meio): a sub-issue já está no espelho, e criar de novo a
+        // duplicaria.
+        let orphan = if github {
+            hub.lock()
+                .epic_proposal_orphan(run.id, plan.version, i)
+                .ok()
+                .flatten()
         } else {
-            Err(NOT_GITHUB.into())
+            None
+        };
+        let r = match orphan {
+            Some(n) => Ok(Created::Linked(n)),
+            None if github => create(&run, p),
+            None => Err(NOT_GITHUB.into()),
         };
         let (result, kind, number, message) = match r {
+            Ok(Created::Linked(n)) if orphan.is_some() => (
+                Ok(n),
+                "proposal_created",
+                Some(n),
+                format!(
+                    "proposta \"{}\" já existia como #{n} (sub-issue do épico, de uma \
+                     tentativa anterior) e foi incluída no plano",
+                    p.title
+                ),
+            ),
             Ok(Created::Linked(n)) => (
                 Ok(n),
                 "proposal_created",
@@ -2102,6 +2123,55 @@ mod tests {
         assert!(kinds(&st, id).contains(&"proposal_ignored".to_string()));
         // Nada pendente: não cria nada.
         assert_eq!(create_proposals(&st.hub, id, |_, _| panic!("não chama")), 0);
+    }
+
+    /// #444: a issue que uma tentativa anterior criou sem gravar (o hub caiu
+    /// no meio) é adotada pelo espelho, sem criar outra.
+    #[tokio::test]
+    async fn criacao_interrompida_adota_a_issue_do_espelho() {
+        use ct_ledger::{GithubSnapshot, IssueRow};
+        let st = state(true);
+        let id = run_with_proposals(&st);
+        rpc(
+            &st,
+            "hub.epic_run.approve",
+            json!({ "run_id": id, "version": 1 }),
+        )
+        .await
+        .unwrap();
+        {
+            let h = st.hub.lock();
+            let pid = h.find_project("acme", "acme-web").unwrap().unwrap().id;
+            h.apply_github(
+                &GithubSnapshot {
+                    project_id: pid,
+                    issues: vec![IssueRow {
+                        gh_number: 41,
+                        title: "Migração".into(),
+                        state: "open".into(),
+                        url: String::new(),
+                        updated_at: ct_core::now_ms() + 60_000,
+                        parent_number: Some(10),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                "env-a",
+            )
+            .unwrap();
+        }
+        let calls = std::sync::Mutex::new(Vec::new());
+        let left = create_proposals(&st.hub, id, |_, p| {
+            calls.lock().unwrap().push(p.title.clone());
+            Ok(Created::Linked(42))
+        });
+        assert_eq!(left, 0);
+        assert_eq!(*calls.lock().unwrap(), vec!["Docs"]);
+        let plan = st.hub.lock().epic_plan(id, 1).unwrap().unwrap();
+        assert_eq!(
+            plan.proposals.iter().map(|p| p.issue).collect::<Vec<_>>(),
+            vec![Some(41), Some(42)]
+        );
     }
 
     /// #444: sub-issue fora do plano: "incluir" replaneja, "ignorar" vale

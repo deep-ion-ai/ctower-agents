@@ -142,10 +142,14 @@ test("Closes de cada sub-issue mesclada e do épico; tons", () => {
     "Closes #10",
   ]);
   // #444: a original dividida (#14) saiu do plano e fecha com o épico; a
-  // que ficou depois das partes (#15) e a parte sem issue, não.
+  // que ficou depois das partes (#15), a parte sem issue e a original com
+  // uma parte criada e outra ignorada (#17), não.
   const split = (from: number, keep_original: boolean, issue: number | null) =>
     ({ kind: "dividir", from, keep_original, issue }) as EpicPlan["proposals"][number];
-  const p = { nodes: [{ number: 15 }], proposals: [split(14, false, 40), split(15, true, 41), split(16, false, null)] };
+  const p = {
+    nodes: [{ number: 15 }],
+    proposals: [split(14, false, 40), split(15, true, 41), split(16, false, null), split(17, false, 42), split(17, false, null)],
+  };
   expect(closesLines({ epic: 10 }, [node(40, "mesclada")], p as unknown as EpicPlan)).toEqual([
     "Closes #40",
     "Closes #14",

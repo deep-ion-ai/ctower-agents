@@ -396,9 +396,11 @@ export function closesLines(
   plan?: Pick<EpicPlan, "nodes" | "proposals"> | null,
 ): string[] {
   const merged = nodes.filter((n) => n.state === "mesclada").map((n) => n.number);
-  const divided = (plan?.proposals ?? [])
-    .filter((p) => p.kind === "dividir" && !p.keep_original && p.issue !== null && p.from !== null)
+  // A original dividida fecha só com todas as partes criadas (#444).
+  const parts = (plan?.proposals ?? []).filter((p) => p.kind === "dividir" && !p.keep_original && p.from !== null);
+  const divided = parts
     .map((p) => p.from as number)
+    .filter((f) => parts.every((p) => p.from !== f || p.issue !== null))
     .filter((f) => !merged.includes(f) && !plan!.nodes.some((n) => n.number === f));
   return [
     ...merged.sort((a, b) => a - b).map((n) => `Closes #${n}`),

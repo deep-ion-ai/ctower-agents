@@ -1542,6 +1542,18 @@ impl Hub {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
+        // Plano aprovado antes do #444: as propostas não viraram nós, e a
+        // aprovação antiga já as criou (ou pediu a criação à mão). Sem o nó
+        // provisório, a proposta não espera issue: tentar de novo duplicaria
+        // a issue, e a criada volta como sub-issue fora do plano.
+        if plan.approved_at.is_some() {
+            let numbers: BTreeSet<i64> = plan.nodes.iter().map(|n| n.number).collect();
+            for (i, p) in plan.proposals.iter_mut().enumerate() {
+                if p.is_pending() && !numbers.contains(&proposal_slot(i)) {
+                    p.ignored = true;
+                }
+            }
+        }
         plan.edges = if plan.state == EpicPlanState::Rascunho {
             let numbers: BTreeSet<i64> = plan.nodes.iter().map(|n| n.number).collect();
             self.autopilot_dependencies(project_id)?
@@ -1742,8 +1754,10 @@ impl Hub {
 
     /// "Ignorar" o pedido `proposta_falhou` (#444): as propostas da versão em
     /// vigor ainda sem issue saem do plano (o nó provisório e as arestas
-    /// dele), e a execução segue sem elas. A original dividida que ficou sem
-    /// nenhuma parte não volta sozinha: o motor a mostra como fora do plano.
+    /// dele), e a execução segue sem elas. A original dividida (sem
+    /// `keep_original`) que ficou sem nenhuma parte não volta ao plano: o
+    /// motor a mostra como fora do plano, e quem esperava pelas partes passa
+    /// a esperar por ela, para não iniciar sem o escopo dela.
     /// Devolve os títulos das propostas ignoradas.
     pub fn ignore_pending_epic_proposals(&self, run_id: i64) -> Result<Vec<String>> {
         let tx = self.tx()?;
@@ -1755,6 +1769,8 @@ impl Hub {
             return Ok(vec![]);
         };
         let mut titles = Vec::new();
+        // Original dividida -> quem esperava pelas partes ignoradas.
+        let mut waiting: BTreeMap<i64, Vec<EpicPlanEdge>> = BTreeMap::new();
         for (i, p) in plan.proposals.iter_mut().enumerate() {
             if !p.is_pending() {
                 continue;
@@ -1762,6 +1778,15 @@ impl Hub {
             p.ignored = true;
             titles.push(p.title.clone());
             let slot = proposal_slot(i);
+            if let (true, false, Some(from)) = (p.kind == "dividir", p.keep_original, p.from) {
+                let deps = waiting.entry(from).or_default();
+                deps.extend(
+                    plan.edges
+                        .iter()
+                        .filter(|e| e.blocker == slot && e.number > 0)
+                        .cloned(),
+                );
+            }
             self.conn.execute(
                 "DELETE FROM epic_plan_node WHERE run_id = ?1 AND version = ?2 AND number = ?3",
                 params![run_id, v, slot],
@@ -1772,9 +1797,62 @@ impl Hub {
                 params![run_id, v, slot],
             )?;
         }
+        for (from, deps) in waiting {
+            let alive = plan
+                .proposals
+                .iter()
+                .any(|p| p.kind == "dividir" && p.from == Some(from) && !p.ignored);
+            if alive {
+                continue;
+            }
+            for e in deps {
+                self.conn.execute(
+                    "INSERT INTO epic_plan_edge (run_id, version, number, blocker, reason, source)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT (run_id, version, number, blocker) DO NOTHING",
+                    params![run_id, v, e.number, from, e.reason, e.source],
+                )?;
+            }
+        }
         self.save_epic_proposals(run_id, v, &plan.proposals)?;
         tx.commit()?;
         Ok(titles)
+    }
+
+    /// A issue que uma tentativa anterior de criar a proposta `index` da
+    /// versão `version` deixou no GitHub sem gravar no plano (#444: o hub
+    /// caiu entre a criação e a gravação): sub-issue aberta do épico no
+    /// espelho, com o título da proposta, atualizada depois da aprovação e
+    /// fora do plano, da execução e das outras propostas. `None` = nenhuma.
+    pub fn epic_proposal_orphan(
+        &self,
+        run_id: i64,
+        version: i64,
+        index: usize,
+    ) -> Result<Option<i64>> {
+        let run = self.require_epic_run(run_id)?;
+        let Some(plan) = self.epic_plan(run_id, version)? else {
+            return Ok(None);
+        };
+        let (Some(p), Some(approved)) = (plan.proposals.get(index), plan.approved_at) else {
+            return Ok(None);
+        };
+        let mut known: BTreeSet<i64> = plan.nodes.iter().map(|n| n.number).collect();
+        known.extend(self.epic_nodes(run_id)?.into_iter().map(|n| n.number));
+        known.extend(plan.proposals.iter().filter_map(|x| x.issue));
+        let mut stmt = self.conn.prepare(
+            "SELECT gh_number FROM issue_cache
+             WHERE project_id = ?1 AND parent_number = ?2 AND state = 'open'
+               AND title = ?3 AND updated_at >= ?4
+             ORDER BY gh_number",
+        )?;
+        let rows = stmt.query_map(params![run.project_id, run.epic, p.title, approved], |r| {
+            r.get::<_, i64>(0)
+        })?;
+        let found: Vec<i64> = rows.collect::<rusqlite::Result<_>>()?;
+        Ok(found
+            .into_iter()
+            .find(|n| *n != run.epic && !known.contains(n)))
     }
 
     /// As sub-issues abertas do épico no espelho que estão fora do plano em
@@ -3860,6 +3938,101 @@ mod tests {
             (n3, e3),
             (draft_plan.nodes.clone(), draft_plan.edges.clone())
         );
+
+        // Ignorar as partes pendentes depois da aprovação: quem esperava por
+        // elas passa a esperar pela original, que saiu do plano.
+        assert_eq!(hub.ignore_pending_epic_proposals(run.id).unwrap().len(), 2);
+        let plan = hub.epic_plan(run.id, 1).unwrap().unwrap();
+        assert_eq!(numbers_of(&plan), vec![11, 13]);
+        assert_eq!(edges_of(&plan), vec![(13, 12)]);
+    }
+
+    /// Uma parte criada segura os dependentes; ignorar a outra não os passa
+    /// para a original.
+    #[test]
+    fn divisao_com_parte_criada_nao_volta_para_a_original() {
+        let (hub, pid) = hub();
+        let run = hub.create_epic_run(&new_run(pid, 10, "env-a"), 1).unwrap();
+        hub.set_dependency_manual(pid, 13, 12, ManualEdit::Add, "", 1)
+            .unwrap();
+        let mut d = draft(vec![node(12, "opus", &[]), node(13, "opus", &[])]);
+        d.proposals = vec![
+            proposal("dividir", "Parte A", Some(12), 0),
+            proposal("dividir", "Parte B", Some(12), 0),
+        ];
+        hub.save_epic_plan_draft(run.id, &d, 2).unwrap();
+        hub.approve_epic_plan(run.id, &approval(1), 3).unwrap();
+        hub.resolve_epic_proposal(run.id, 1, 0, Ok(40), 4).unwrap();
+        hub.ignore_pending_epic_proposals(run.id).unwrap();
+        let plan = hub.epic_plan(run.id, 1).unwrap().unwrap();
+        assert_eq!(edges_of(&plan), vec![(13, 40)]);
+    }
+
+    /// Plano aprovado antes do #444 (propostas sem o nó provisório): a
+    /// aprovação antiga já tratou as propostas, e elas não esperam issue.
+    #[test]
+    fn propostas_de_plano_aprovado_antes_do_444_nao_esperam_issue() {
+        let (hub, pid) = hub();
+        let run = hub.create_epic_run(&new_run(pid, 10, "env-a"), 1).unwrap();
+        let mut d = draft(vec![node(11, "opus", &[])]);
+        d.proposals = vec![proposal("nova", "Docs", None, 1)];
+        hub.save_epic_plan_draft(run.id, &d, 2).unwrap();
+        hub.approve_epic_plan(run.id, &approval(1), 3).unwrap();
+        assert!(hub.epic_plan(run.id, 1).unwrap().unwrap().proposals[0].is_pending());
+        hub.conn
+            .execute("DELETE FROM epic_plan_node WHERE number < 0", [])
+            .unwrap();
+        hub.conn
+            .execute(
+                "DELETE FROM epic_plan_edge WHERE number < 0 OR blocker < 0",
+                [],
+            )
+            .unwrap();
+        let plan = hub.epic_plan(run.id, 1).unwrap().unwrap();
+        assert!(!plan.proposals[0].is_pending());
+    }
+
+    /// A issue que a criação deixou no GitHub sem gravar no plano é achada
+    /// no espelho pelo título, entre as sub-issues abertas fora do plano.
+    #[test]
+    fn issue_orfa_da_proposta_vem_do_espelho() {
+        use crate::{GithubSnapshot, IssueRow};
+        let (hub, pid) = hub();
+        let run = hub.create_epic_run(&new_run(pid, 10, "env-a"), 1).unwrap();
+        let mut d = draft(vec![node(11, "opus", &[])]);
+        d.proposals = vec![
+            proposal("nova", "Docs", None, 1),
+            proposal("nova", "Estorno", None, 1),
+        ];
+        hub.save_epic_plan_draft(run.id, &d, 2).unwrap();
+        hub.approve_epic_plan(run.id, &approval(1), 3).unwrap();
+        let issue = |n: i64, title: &str, updated_at: i64| IssueRow {
+            gh_number: n,
+            title: title.into(),
+            state: "open".into(),
+            url: String::new(),
+            updated_at,
+            parent_number: Some(10),
+            ..Default::default()
+        };
+        hub.apply_github(
+            &GithubSnapshot {
+                project_id: pid,
+                issues: vec![
+                    issue(11, "Docs", 5),
+                    issue(39, "Estorno", 1),
+                    issue(40, "Docs", 5),
+                ],
+                ..Default::default()
+            },
+            "env-a",
+        )
+        .unwrap();
+        // 11 está no plano; 39 é anterior à aprovação.
+        assert_eq!(hub.epic_proposal_orphan(run.id, 1, 0).unwrap(), Some(40));
+        assert_eq!(hub.epic_proposal_orphan(run.id, 1, 1).unwrap(), None);
+        hub.resolve_epic_proposal(run.id, 1, 0, Ok(40), 6).unwrap();
+        assert_eq!(hub.epic_proposal_orphan(run.id, 1, 0).unwrap(), None);
     }
 
     /// As sub-issues abertas do épico fora do plano: sem nó, sem resposta

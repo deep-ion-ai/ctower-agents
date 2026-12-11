@@ -544,16 +544,23 @@ fn integration_prompt(h: &Hub, ctx: &RunCtx, wip: &str) -> ct_ledger::Result<Str
         .map(|n| prompt::closes_line(&p.item_ref(*n), *n))
         .collect();
     // A original dividida que saiu do plano (#444): as partes entregam o
-    // escopo dela, e ela fecha com o épico.
+    // escopo dela, e ela fecha com o épico. Com alguma parte ignorada, o
+    // escopo não foi todo entregue, e ela fica aberta.
     if let Some(plan) = match run.plan_version {
         Some(v) => h.epic_plan(run.id, v)?,
         None => None,
     } {
+        let parts = |f: i64| {
+            plan.proposals
+                .iter()
+                .filter(move |x| x.kind == "dividir" && !x.keep_original && x.from == Some(f))
+        };
         let divided: BTreeSet<i64> = plan
             .proposals
             .iter()
-            .filter(|x| x.kind == "dividir" && !x.keep_original && x.issue.is_some())
+            .filter(|x| x.kind == "dividir" && !x.keep_original)
             .filter_map(|x| x.from)
+            .filter(|f| parts(*f).all(|x| x.issue.is_some()))
             .filter(|f| !merged.contains(f) && !plan.nodes.iter().any(|n| n.number == *f))
             .collect();
         closes.extend(
@@ -3566,6 +3573,71 @@ mod tests {
                 .as_deref(),
             Some("s-10")
         );
+    }
+
+    /// #444: a original dividida com uma parte ignorada não fecha com o
+    /// épico (o escopo dela não foi todo entregue).
+    #[tokio::test]
+    async fn original_dividida_com_parte_ignorada_nao_fecha() {
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let pid = setup(&hub.lock());
+        let node = |n: i64| EpicPlanNodeInput {
+            number: n,
+            model: Some("sonnet".into()),
+            ..Default::default()
+        };
+        let part = |title: &str| ct_hub_store::EpicProposal {
+            kind: "dividir".into(),
+            title: title.into(),
+            from: Some(12),
+            model: Some("haiku".into()),
+            position: Some(1),
+            reason: "a 12 é grande".into(),
+            ..Default::default()
+        };
+        let run = {
+            let h = hub.lock();
+            let run = h.create_epic_run(&new_run(pid), T).unwrap();
+            h.save_epic_plan_draft(
+                run.id,
+                &EpicPlanDraft {
+                    nodes: vec![node(11), node(12)],
+                    proposals: vec![part("Parte A"), part("Parte B")],
+                    ..Default::default()
+                },
+                T,
+            )
+            .unwrap();
+            h.approve_epic_plan(
+                run.id,
+                &EpicApproval {
+                    version: 1,
+                    approved_by: "fulano".into(),
+                    max_parallel: 2,
+                    code_review: false,
+                    fingerprints: Default::default(),
+                },
+                T,
+            )
+            .unwrap();
+            h.resolve_epic_proposal(run.id, 1, 0, Ok(40), T).unwrap();
+            h.ignore_pending_epic_proposals(run.id).unwrap();
+            for n in [11, 40] {
+                h.set_epic_node_state(run.id, n, EpicNodeState::Mesclada, None, T)
+                    .unwrap();
+            }
+            run
+        };
+        let port = FakePort::default();
+        tick(&hub, &port, T + 1).await.unwrap();
+        assert_eq!(status_of(&hub, &run), EpicRunStatus::Integrando);
+        tick(&hub, &port, T + 2).await.unwrap();
+        let p = port.call_of("session.start").unwrap();
+        let prompt = p["prompt"].as_str().unwrap();
+        for l in ["Closes #11", "Closes #40", "Closes #10"] {
+            assert!(prompt.contains(l), "{l}\n{prompt}");
+        }
+        assert!(!prompt.contains("Closes #12"), "{prompt}");
     }
 
     /// #444, no ciclo real: a parte da 12 dividida ainda sem issue segura a
