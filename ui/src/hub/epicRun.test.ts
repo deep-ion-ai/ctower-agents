@@ -1,8 +1,10 @@
-import type { EpicNode, EpicPlan, HubEnv } from "../protocol/hub-gen";
+import type { EpicExternalBlocker, EpicNode, EpicPlan, HubEnv } from "../protocol/hub-gen";
 import {
   areaOverlaps,
   closesLines,
+  externalText,
   nodeRef,
+  nodeWaits,
   optionText,
   overlapPairs,
   overlaps,
@@ -212,4 +214,45 @@ test("texto da resposta conforme o pedido (#444)", () => {
   expect(optionText("proposta_falhou", "tentar_de_novo").hint).toMatch(/cria de novo/);
   expect(optionText("plano_falhou", "tentar_de_novo").label).toBe("Tentar de novo");
   expect(optionText("plano_falhou", "desconhecida")).toEqual({ label: "desconhecida", hint: "" });
+});
+
+test("nodeWaits (#441): internos mesclados saem, externos pendentes à parte", () => {
+  const p = plan(
+    [
+      [11, []],
+      [12, []],
+      [13, []],
+    ],
+    [
+      [12, 11],
+      [13, 12],
+      [13, 4],
+      [13, 5],
+      [13, 6],
+    ],
+  );
+  const st = (number: number, state: EpicNode["state"]) => ({ number, state }) as EpicNode;
+  const ext = (number: number, state: EpicExternalBlocker["state"], parent: number | null = 20): EpicExternalBlocker => ({
+    number,
+    item_ref: `acme/acme-web#${number}`,
+    title: state === "unknown" ? null : `Issue ${number}`,
+    parent: state === "unknown" ? null : parent,
+    state,
+    url: null,
+    blocks: [13],
+  });
+  const external = [ext(4, "pending"), ext(5, "ready"), ext(6, "unknown")];
+  // A 12 ainda falta: aguarda a 12; a #5 pronta sai.
+  let w = nodeWaits(p, [st(11, "mesclada"), st(12, "em_pr"), st(13, "pendente")], external, 13);
+  expect(w.internal).toEqual([12]);
+  expect(w.external.map((b) => b.number)).toEqual([4, 6]);
+  // Mesclada a 12: só os de fora.
+  w = nodeWaits(p, [st(11, "mesclada"), st(12, "mesclada"), st(13, "pendente")], external, 13);
+  expect(w.internal).toEqual([]);
+  expect(w.external.map((b) => b.number)).toEqual([4, 6]);
+  // Hub anterior (sem a descrição): o de fora fica no "aguarda", como antes.
+  w = nodeWaits(p, [st(11, "mesclada"), st(12, "mesclada"), st(13, "pendente")], [], 13);
+  expect(w.internal).toEqual([4, 5, 6]);
+  expect(externalText(ext(4, "pending"))).toBe("#4 (épico #20), aberta");
+  expect(externalText(ext(6, "unknown"))).toBe("#6, fora do espelho do hub");
 });

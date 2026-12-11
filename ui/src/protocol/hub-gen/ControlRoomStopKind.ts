@@ -3,4 +3,4 @@
 /**
  * Por que a execução está parada.
  */
-export type ControlRoomStopKind = "pausado" | "estacionado" | "aguardando_decisao" | "aguardando_aprovacao" | "falha" | "ambiente_fora" | "motor_travado";
+export type ControlRoomStopKind = "pausado" | "estacionado" | "aguardando_decisao" | "aguardando_aprovacao" | "falha" | "ambiente_fora" | "motor_travado" | "aguardando_externo";

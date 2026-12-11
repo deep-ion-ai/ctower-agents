@@ -124,6 +124,7 @@ fn snap(status: EpicRunStatus, plan: Vec<EpicPlanNode>, edges: Vec<EpicPlanEdge>
         stall_floor: 0,
         outside: BTreeSet::new(),
         proposal_floor: 0,
+        external_waiting: BTreeSet::new(),
     }
 }
 
@@ -291,6 +292,78 @@ fn pronta_que_perde_o_bloqueante_volta_a_pendente() {
     let o = decide(&s);
     assert!(node_moves(&o).contains(&(12, EpicNodeState::Pendente)));
     assert!(!starts(&o).contains(&12));
+}
+
+fn external_waits(o: &Outcome) -> Vec<(i64, bool, Vec<i64>)> {
+    o.actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::ExternalWait {
+                number,
+                waiting,
+                blockers,
+                ..
+            } => Some((*number, *waiting, blockers.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// #441: 11 → 12 → 13 e a 13 também depende da #4, fora do épico. O motor
+/// grava uma vez quando a 13 passa a esperar só pela #4 e uma vez quando a
+/// #4 fica pronta; entre um e outro, nada se repete.
+#[test]
+fn espera_externa_grava_um_evento_por_transicao() {
+    let mut s = snap(
+        EpicRunStatus::Executando,
+        vec![pnode(11, &[]), pnode(12, &[]), pnode(13, &[])],
+        vec![edge(12, 11), edge(13, 12), edge(13, 4)],
+    );
+    s.external.insert(4, false);
+    set(&mut s, 11, |x| x.state = EpicNodeState::Mesclada);
+    // A 12 falta: a 13 espera um interno, sem evento.
+    assert!(external_waits(&decide(&s)).is_empty());
+    set(&mut s, 12, |x| x.state = EpicNodeState::Mesclada);
+    let o = decide(&s);
+    assert_eq!(external_waits(&o), vec![(13, true, vec![4])]);
+    let Some(Action::ExternalWait { message, .. }) = o
+        .actions
+        .iter()
+        .find(|a| matches!(a, Action::ExternalWait { .. }))
+    else {
+        panic!()
+    };
+    assert!(message.contains("acme/acme-web#4"), "{message}");
+    assert!(!node_moves(&o).contains(&(13, EpicNodeState::Pronta)));
+    // Já gravado: o ciclo seguinte não repete.
+    s.external_waiting.insert(13);
+    assert!(external_waits(&decide(&s)).is_empty());
+    // A #4 ficou pronta: um evento, e a 13 fica pronta.
+    s.external.insert(4, true);
+    let o = decide(&s);
+    assert_eq!(external_waits(&o), vec![(13, false, vec![4])]);
+    assert!(node_moves(&o).contains(&(13, EpicNodeState::Pronta)));
+    // Gravado o `external_ready`, nada mais.
+    s.external_waiting.remove(&13);
+    assert!(external_waits(&decide(&s)).is_empty());
+}
+
+/// Replanejado sem a aresta, o nó que esperava deixa de esperar: o evento
+/// diz isso, sem dizer que a issue ficou pronta.
+#[test]
+fn espera_externa_sem_a_aresta_encerra_a_espera() {
+    let mut s = snap(EpicRunStatus::Executando, vec![pnode(13, &[])], vec![]);
+    s.external_waiting.insert(13);
+    let o = decide(&s);
+    assert_eq!(external_waits(&o), vec![(13, false, vec![])]);
+    let Some(Action::ExternalWait { message, .. }) = o
+        .actions
+        .iter()
+        .find(|a| matches!(a, Action::ExternalWait { .. }))
+    else {
+        panic!("{o:?}")
+    };
+    assert!(message.contains("não espera mais"), "{message}");
 }
 
 // --- Início ---------------------------------------------------------------

@@ -308,6 +308,8 @@ export function epicStep(run: ControlRoomEpicRun, project?: Project | HubProject
         return `Motor travado${why}`;
       case "ambiente_fora":
         return "Parada: o ambiente da execução está fora do ar";
+      case "aguardando_externo":
+        return `Aguardando ${s.number !== null ? ref(s.number) : "issue"} fora do épico${why}`;
     }
   }
   const parts: string[] = [];

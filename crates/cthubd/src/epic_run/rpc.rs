@@ -50,6 +50,15 @@ pub struct EpicRunView {
     /// O erro ativo do ciclo: o motor não avança. `None` = o ciclo passa.
     #[serde(default)]
     pub cycle_error: Option<EpicRunLog>,
+    /// Os bloqueantes fora do épico citados no plano em vigor (#441), com
+    /// o estado de prontidão do motor, o título e o épico-pai do espelho.
+    #[serde(default)]
+    pub external: Vec<ct_hub_store::EpicExternalBlocker>,
+    /// Com a execução `executando`, os bloqueantes fora do épico que a
+    /// seguram: nada mais anda sem eles (#441). Vazio = não está parada
+    /// por isso.
+    #[serde(default)]
+    pub external_stop: Vec<i64>,
 }
 
 fn ledger(e: LedgerError) -> (i64, String) {
@@ -247,8 +256,22 @@ pub fn view(h: &Hub, run: EpicRun, last_tick_at: Option<i64>) -> ct_ledger::Resu
         },
         _ => None,
     };
+    let nodes = h.epic_nodes(run.id)?;
+    let (external, external_stop) = match (&project, approved.as_ref().or(plan.as_ref())) {
+        (Some(p), Some(pl)) => {
+            let stop = if run.status == EpicRunStatus::Executando {
+                h.epic_external_stop(p, pl, &nodes)?
+            } else {
+                Vec::new()
+            };
+            (h.epic_external_blockers(p, pl)?, stop)
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
     Ok(EpicRunView {
-        nodes: h.epic_nodes(run.id)?,
+        external,
+        external_stop,
+        nodes,
         decisions: h.epic_decisions(run.id, false)?,
         events: h.epic_run_events_tail(run.id, 100)?,
         log: h.epic_run_log(run.id, 50)?,
