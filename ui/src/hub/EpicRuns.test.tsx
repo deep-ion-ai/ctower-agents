@@ -343,6 +343,19 @@ test("planejando: plano não gravado pede decisão e não fala em sessão em and
   expect(api.hubCallsTo("hub.epic_run.cancel")[0].params).toEqual({ run_id: 7 });
 });
 
+test("aprovação do plano: Cancelar com a confirmação na tela cancela a execução (#443)", async () => {
+  const { api, user } = desktop(view({ run: run({ status: "aguardando_aprovacao" }), plan: PLAN }));
+  const panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  await within(panel).findByRole("button", { name: "Aprovar e executar" });
+  await user.click(within(panel).getByRole("button", { name: "Cancelar" }));
+  // Só pede: nada é enviado antes de confirmar.
+  expect(api.hubCallsTo("hub.epic_run.cancel")).toHaveLength(0);
+  const confirma = within(panel).getByRole("group", { name: "Confirmar o cancelamento da execução" });
+  await user.click(within(confirma).getByRole("button", { name: "Cancelar a execução" }));
+  await waitFor(() => expect(api.hubCallsTo("hub.epic_run.cancel")).toHaveLength(1));
+  expect(api.hubCallsTo("hub.epic_run.cancel")[0].params).toEqual({ run_id: 7 });
+});
+
 test("execução: Abrir sessão desabilitado quando o ambiente da execução não está nas conexões", async () => {
   const approved = { ...PLAN, state: "aprovado" as const };
   const nodes = [node(121, "em_execucao", { session_id: "s-121" })];

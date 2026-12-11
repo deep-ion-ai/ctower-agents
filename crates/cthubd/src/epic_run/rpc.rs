@@ -1220,6 +1220,63 @@ mod tests {
         assert!(futuro.as_array().unwrap().is_empty());
     }
 
+    /// #443: cancelar na aprovação do plano (e no replanejamento) encerra a
+    /// sessão de plano e não aprova nada.
+    #[tokio::test]
+    async fn cancela_na_aprovacao_e_no_replanejamento() {
+        for status in [
+            EpicRunStatus::AguardandoAprovacao,
+            EpicRunStatus::Replanejando,
+        ] {
+            let st = state(true);
+            let run = rpc(
+                &st,
+                "hub.epic_run.start",
+                json!({ "owner": "acme", "repo": "acme-web", "epic": 10, "env_id": "env-a" }),
+            )
+            .await
+            .unwrap();
+            let id = run["id"].as_i64().unwrap();
+            {
+                let h = st.hub.lock();
+                h.save_epic_plan_draft(
+                    id,
+                    &EpicPlanDraft {
+                        nodes: vec![EpicPlanNodeInput {
+                            number: 11,
+                            model: Some("haiku".into()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    1,
+                )
+                .unwrap();
+                // Gravar o plano já leva a `aguardando_aprovacao`.
+                if status != EpicRunStatus::AguardandoAprovacao {
+                    h.set_epic_run_status(id, status, None, None, 5).unwrap();
+                }
+                h.set_epic_run_plan_session(id, Some("s-plano"), 5).unwrap();
+            }
+            let r = rpc(&st, "hub.epic_run.cancel", json!({ "run_id": id }))
+                .await
+                .unwrap();
+            assert_eq!(r["status"], "cancelado", "{status}");
+            let run = st.hub.lock().epic_run(id).unwrap().unwrap();
+            assert_eq!(run.plan_session, None, "{status}");
+            let kinds: Vec<String> = st
+                .hub
+                .lock()
+                .epic_run_events(id, 0, 50)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.kind)
+                .collect();
+            assert!(kinds.contains(&"cancelled".to_string()), "{kinds:?}");
+            assert!(!kinds.contains(&"plan_approved".to_string()), "{kinds:?}");
+        }
+    }
+
     /// #341: o `/code-review` da integração liga e desliga depois da
     /// aprovação, até a sessão de integração começar.
     #[tokio::test]
