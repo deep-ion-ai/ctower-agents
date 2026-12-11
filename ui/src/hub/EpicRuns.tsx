@@ -395,6 +395,7 @@ function Approval({ view, plan, act, busy }: { view: EpicRunView; plan: EpicPlan
         >
           Aprovar e executar
         </button>
+        <CancelButton run={run} act={act} busy={busy} />
       </RunHead>
       <p className="muted small">
         Plano v{plan.version}
