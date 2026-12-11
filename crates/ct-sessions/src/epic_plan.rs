@@ -83,4 +83,48 @@ mod tests {
             env.sessions.kill(id).ok();
         }
     }
+
+    /// #442: a sessão de plano recebe texto no `session.continue` (o pedido
+    /// de outro plano); outra sessão do projeto, não.
+    #[test]
+    fn sessao_de_plano_recebe_texto_no_continue() {
+        let env = TestEnv::new(FakeClaude::script(
+            "read cmd; printf '%s' \"$cmd\" > \"$out.cmd\"; sleep 30",
+        ));
+        let agent = crate::AgentOptions::default();
+        let s = env
+            .sessions
+            .start_epic_plan(env.project_id, 10, "planeje o épico", None, &agent)
+            .unwrap();
+        let outra = env
+            .sessions
+            .start_project(env.project_id, "outra", None, &agent)
+            .unwrap();
+        env.wait_fake_output(&s.id);
+        env.wait_fake_output(&outra.id);
+        assert!(matches!(
+            env.sessions
+                .continue_session(&outra.id, Some("outro plano")),
+            Err(SessionsError::Invalid(_))
+        ));
+        env.sessions
+            .continue_session(&s.id, Some("outro plano, por favor"))
+            .unwrap();
+        let cmd = env.fake_output_path(&s.id).with_extension("txt.cmd");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read_to_string(&cmd).map_or(true, |c| c.is_empty()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "texto não chegou ao PTY"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&cmd).unwrap(),
+            "outro plano, por favor"
+        );
+        for id in [&s.id, &outra.id] {
+            env.sessions.kill(id).ok();
+        }
+    }
 }

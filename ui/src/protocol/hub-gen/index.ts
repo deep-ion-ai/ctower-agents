@@ -68,6 +68,7 @@ export type { EpicPlanNode } from "./EpicPlanNode";
 export type { EpicPlanNodeInput } from "./EpicPlanNodeInput";
 export type { EpicPlanState } from "./EpicPlanState";
 export type { EpicProposal } from "./EpicProposal";
+export type { EpicProposalBlocker } from "./EpicProposalBlocker";
 export type { EpicRun } from "./EpicRun";
 export type { EpicRunEvent } from "./EpicRunEvent";
 export type { EpicRunLog } from "./EpicRunLog";

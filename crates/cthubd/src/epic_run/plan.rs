@@ -55,7 +55,18 @@
 //!   `resume_at` (se a conta não esgotou de novo, senão adia), e os nós
 //!   estacionados voltam antes de qualquer início, que só vem no ciclo
 //!   seguinte. Pausa manual tem precedência: não retoma sozinha.
-//! - **Integração (#302):** todos os nós do plano `mesclada` → `integrando`.
+//! - **Propostas (#444):** a aprovação as põe no plano com número
+//!   provisório (negativo) até a issue existir; o provisório nunca fica
+//!   `mesclada`, então segura os dependentes e a integração. Proposta ainda
+//!   sem issue [`PROPOSAL_GRACE_MS`] depois da aprovação (ou da última
+//!   resposta), sem pedido pendente, vira `proposta_falhou`; o pedido sem
+//!   proposta pendente é encerrado pelo motor.
+//! - **Fora do plano (#444):** sub-issue aberta do épico fora do plano
+//!   ([`Snapshot::outside`]) vira `issue_fora_do_plano` com a execução em
+//!   `executando`; o pedido da que deixou de estar fora é encerrado pelo
+//!   motor.
+//! - **Integração (#302):** todos os nós do plano `mesclada`, e nenhuma
+//!   sub-issue aberta fora do plano (#444) → `integrando`.
 //!   Sem PR do épico aberto (`wip` → base), o motor inicia a sessão de
 //!   integração (e a reinicia se ela sumir). Com o PR aberto, a execução vai
 //!   a `aguardando_merge`: falha de CI e review de colaborador voltam à
@@ -69,7 +80,7 @@ use crate::autopilot::plan::{
     BLOCK_ATTEMPTS,
 };
 use ct_core::{areas_overlap, EpicDecisionOrigin, EpicNodeState, EpicRunStatus, SessionState};
-use ct_hub_store::{CloseState, EpicNode, EpicPlan, EpicRun};
+use ct_hub_store::{CloseState, EpicNode, EpicPlan, EpicProposal, EpicRun};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Folga depois do `resets_at` antes de retomar: o relógio do hub e o da
@@ -90,6 +101,47 @@ pub const REVIVE_MAX_PER_HOUR: usize = 3;
 /// Nó iniciado cuja sessão o hub ainda não conhece conta como iniciando
 /// por este tempo; depois, sem progresso.
 pub const START_GRACE_MS: i64 = 10 * 60_000;
+/// Proposta aprovada ainda sem issue por este tempo depois da aprovação (ou
+/// da última resposta a `proposta_falhou`), sem pedido pendente, vira o
+/// pedido (#444): a criação caiu no meio (hub reiniciado) ou a falha não
+/// abriu o pedido.
+pub const PROPOSAL_GRACE_MS: i64 = 10 * 60_000;
+
+/// O texto do pedido `proposta_falhou` (#444): as propostas `failed` do
+/// plano do épico `epic` ainda sem issue, com o erro de cada uma.
+pub fn proposal_failure_text(epic: &str, failed: &[&EpicProposal]) -> String {
+    let list = failed
+        .iter()
+        .map(|p| match &p.error {
+            Some(e) => format!("\"{}\" ({e})", p.title),
+            None => format!("\"{}\" (a criação não terminou)", p.title),
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        "{epic}: {} do plano aprovado {} sem a issue: {list}. Até a issue existir, o que depende \
+         dela espera e a integração não começa. Tentar de novo, ignorar (seguir sem ela) ou \
+         replanejar?",
+        if failed.len() == 1 {
+            "a proposta".to_string()
+        } else {
+            format!("{} propostas", failed.len())
+        },
+        if failed.len() == 1 {
+            "ficou"
+        } else {
+            "ficaram"
+        },
+    )
+}
+
+/// O texto do pedido `issue_fora_do_plano` (#444) da sub-issue `slug`.
+pub fn outside_plan_text(slug: &str) -> String {
+    format!(
+        "{slug} é sub-issue aberta do épico e está fora do plano aprovado. Incluir (replanejar), \
+         ignorar nesta execução ou fechar a issue? A integração espera a resposta."
+    )
+}
 
 /// Instrução fixa do pedido de correção da execução de épico.
 pub const EPIC_FEEDBACK_REQUEST: &str = "Execução de épico do Control Tower: o PR desta \
@@ -271,6 +323,12 @@ pub struct Snapshot {
     /// (sem sub-issue; #400): os prazos da sessão de plano e da de
     /// integração contam daí. 0 = nunca.
     pub stall_floor: i64,
+    /// Sub-issues abertas do épico fora do plano em vigor (#444,
+    /// `Hub::epic_outside_plan`).
+    pub outside: BTreeSet<i64>,
+    /// Quando o desenvolvedor respondeu o último `proposta_falhou` (#444): o
+    /// prazo das propostas ainda sem issue conta daí. 0 = nunca.
+    pub proposal_floor: i64,
 }
 
 /// Uma ação do ciclo. `message` vai para os eventos da execução.
@@ -388,6 +446,12 @@ pub enum Action {
         origin: EpicDecisionOrigin,
         block: bool,
         text: String,
+    },
+    /// Encerra pelo motor o pedido pendente que deixou de valer (#444).
+    Resolve {
+        number: Option<i64>,
+        origin: EpicDecisionOrigin,
+        message: String,
     },
 }
 
@@ -531,6 +595,10 @@ pub fn decide(s: &Snapshot) -> Outcome {
             || merged_now.contains(&n)
     };
     let all_merged = !in_plan.is_empty() && in_plan.iter().all(|n| merged(*n));
+    // A integração começa com tudo mesclado e nenhuma sub-issue aberta do
+    // épico fora do plano (#444). Proposta sem issue é nó provisório do
+    // plano, nunca mesclado.
+    let integrate = all_merged && s.outside.is_empty();
 
     // 1. Orçamento: estacionar ou retomar a execução.
     let mut status = run.status;
@@ -565,7 +633,7 @@ pub fn decide(s: &Snapshot) -> Outcome {
                     });
                 }
             } else {
-                let to = back_status(all_merged);
+                let to = back_status(integrate);
                 out.actions.push(Action::Status {
                     to,
                     reason: None,
@@ -896,6 +964,9 @@ pub fn decide(s: &Snapshot) -> Outcome {
         });
     }
 
+    // Propostas sem issue e sub-issues fora do plano (#444).
+    proposals_step(s, plan, status, &mut out);
+
     // 3. Início.
     let blocked = if status == EpicRunStatus::Pausado {
         Some("paused")
@@ -965,7 +1036,7 @@ pub fn decide(s: &Snapshot) -> Outcome {
     }
 
     // 4. Integração.
-    if status == EpicRunStatus::Executando && all_merged {
+    if status == EpicRunStatus::Executando && integrate {
         out.actions.push(Action::Status {
             to: EpicRunStatus::Integrando,
             reason: None,
@@ -980,6 +1051,64 @@ pub fn decide(s: &Snapshot) -> Outcome {
         integration_step(s, status, exhausted.is_some(), &mut out);
     }
     out
+}
+
+/// As propostas do plano ainda sem issue e as sub-issues abertas do épico
+/// fora do plano (#444, veja o módulo).
+fn proposals_step(s: &Snapshot, plan: &EpicPlan, status: EpicRunStatus, out: &mut Outcome) {
+    let epic = format!("{}/{}#{}", s.run.owner, s.run.repo, s.run.epic);
+    let failed_origin = EpicDecisionOrigin::PropostaFalhou;
+    let pending: Vec<&EpicProposal> = plan.proposals.iter().filter(|p| p.is_pending()).collect();
+    let asked = s.pending.contains(&(None, failed_origin));
+    if pending.is_empty() && asked {
+        out.actions.push(Action::Resolve {
+            number: None,
+            origin: failed_origin,
+            message: format!("{epic}: nenhuma proposta do plano espera a issue"),
+        });
+    } else if !pending.is_empty() && !asked && status != EpicRunStatus::Replanejando {
+        // Replanejando, o plano novo decide o destino das propostas.
+        let since = plan.approved_at.unwrap_or(0).max(s.proposal_floor);
+        if s.now - since >= PROPOSAL_GRACE_MS {
+            out.actions.push(Action::Ask {
+                number: None,
+                origin: failed_origin,
+                block: false,
+                text: proposal_failure_text(&epic, &pending),
+            });
+        }
+    }
+    let origin = EpicDecisionOrigin::IssueForaDoPlano;
+    if status == EpicRunStatus::Executando {
+        for n in &s.outside {
+            if !s.pending.contains(&(Some(*n), origin)) {
+                out.actions.push(Action::Ask {
+                    number: Some(*n),
+                    origin,
+                    block: false,
+                    text: outside_plan_text(&format!("{}/{}#{n}", s.run.owner, s.run.repo)),
+                });
+            }
+        }
+    }
+    let stale: BTreeSet<i64> = s
+        .pending
+        .iter()
+        .filter(|(_, o)| *o == origin)
+        .filter_map(|(n, _)| *n)
+        .filter(|n| !s.outside.contains(n))
+        .collect();
+    for n in stale {
+        out.actions.push(Action::Resolve {
+            number: Some(n),
+            origin,
+            message: format!(
+                "{}/{}#{n}: fechada ou já no plano; o pedido de sub-issue fora do plano foi \
+                 encerrado",
+                s.run.owner, s.run.repo
+            ),
+        });
+    }
 }
 
 /// A integração do épico (veja o módulo).
