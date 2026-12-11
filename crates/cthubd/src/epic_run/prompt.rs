@@ -130,7 +130,16 @@ crates/ct-core/, ui/src/**/*.tsx). Sub-issues com áreas sobrepostas não rodam 
 tempo, então seja específico;
 - a ordem sugerida de execução e uma justificativa curta.
 Se faltar uma sub-issue ou uma delas for grande demais, proponha em proposals (kind nova ou \
-dividir): não crie a issue.
+dividir): não crie a issue. Cada proposta entra no plano como as outras sub-issues, então \
+informe tudo: title e body da issue, model e effort, areas, blocked_by (cada um com number, \
+para uma issue que já existe, ou proposal, para outra proposta pelo índice em proposals, \
+0 = a primeira), blocks (as sub-issues do plano que esperam por ela, como num pré-requisito \
+que faltava), position (a posição na ordem, na escala de nodes: 0 = antes da primeira) e \
+reason. Na aprovação, o hub cria a issue e a põe no plano com esses dados.
+Para dividir, deixe a original em nodes e informe from em cada parte. Na aprovação, a \
+original sai do plano e quem dependia dela passa a depender de todas as partes; com \
+keep_original: true (igual em todas as partes), ela fica, para o que sobrar dela rodar \
+depois das partes. As partes não herdam os bloqueantes da original: informe os de cada uma.
 
 Grave o plano com a ferramenta epic_set_plan (uma entrada em nodes por sub-issue aberta, \
 na ordem sugerida, mais um resumo em summary). Se o hub recusar (ciclo de dependências, \
@@ -293,6 +302,25 @@ mod tests {
         }
         let vazio = plan_prompt(&vars(vec![], vec![]));
         assert!(vazio.contains("(nenhuma no espelho)") && vazio.contains("(nenhuma)"));
+    }
+
+    /// #444: a proposta leva os campos de um nó, e a divisão diz o que
+    /// acontece com a original.
+    #[test]
+    fn prompt_pede_a_proposta_completa() {
+        let p = plan_prompt(&vars(vec![], vec![]));
+        for s in [
+            "model e effort",
+            "blocked_by (cada um com number",
+            "proposal, para outra proposta pelo índice",
+            "blocks (as sub-issues do plano que esperam",
+            "position (a posição na ordem",
+            "deixe a original em nodes e informe from",
+            "keep_original: true",
+            "As partes não herdam os bloqueantes",
+        ] {
+            assert!(p.contains(s), "{s}\n{p}");
+        }
     }
 
     /// #442: depois de gravar, a sessão fica à disposição em vez de encerrar.

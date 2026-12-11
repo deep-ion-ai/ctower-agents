@@ -19,7 +19,6 @@ import {
   EPIC_RUN_PROTOCOL,
   envStatusOf,
   NODE_STATE_TEXT,
-  OPTION_TEXT,
   ORIGIN_TEXT,
   RUN_STATUS_TEXT,
   agentText,
@@ -30,13 +29,19 @@ import {
   isActive,
   isIntegrating,
   mergedCount,
+  nodeRef,
   nodeTone,
   occupies,
+  optionText,
   overlapPairs,
   overlaps,
+  proposalLine,
+  proposalOf,
+  proposalTag,
   readyWait,
   runTone,
   serialOnly,
+  splitText,
   unlocks,
   waves,
 } from "./epicRun";
@@ -384,13 +389,16 @@ function Approval({ view, plan, act, busy }: { view: EpicRunView; plan: EpicPlan
   const { run } = view;
   const [parallel, setParallel] = useState(String(run.max_parallel));
   const [codeReview, setCodeReview] = useState(run.code_review);
-  const ws = useMemo(() => waves(plan), [plan]);
-  const over = useMemo(() => overlaps(plan), [plan]);
-  const blockers = useMemo(() => blockersOf(plan), [plan]);
-  const unlocked = useMemo(() => unlocks(plan), [plan]);
-  const serial = useMemo(() => serialOnly(plan), [plan]);
-  const byNumber = new Map(plan.nodes.map((n) => [n.number, n]));
-  const missing = plan.nodes.filter((n) => !n.model).map((n) => `#${n.number}`);
+  // O plano como a aprovação o congela (#444): as propostas viram nós
+  // provisórios, e a original dividida sai (ou fica depois das partes).
+  const shown = view.preview ?? plan;
+  const ws = useMemo(() => waves(shown), [shown]);
+  const over = useMemo(() => overlaps(shown), [shown]);
+  const blockers = useMemo(() => blockersOf(shown), [shown]);
+  const unlocked = useMemo(() => unlocks(shown), [shown]);
+  const serial = useMemo(() => serialOnly(shown), [shown]);
+  const byNumber = new Map(shown.nodes.map((n) => [n.number, n]));
+  const missing = shown.nodes.filter((n) => !n.model).map((n) => nodeRef(shown, n.number));
   return (
     <div className="er">
       <RunHead view={view}>
@@ -449,25 +457,43 @@ function Approval({ view, plan, act, busy }: { view: EpicRunView; plan: EpicPlan
                   const o = over.get(n);
                   const deps = blockers.get(n) ?? [];
                   const opens = unlocked.get(n) ?? 0;
+                  const prop = proposalOf(shown, n);
                   return (
-                    <article key={n} className="er-card" data-tone={o ? "attention" : undefined} aria-label={`#${n}`}>
+                    <article
+                      key={n}
+                      className="er-card"
+                      data-tone={o ? "attention" : undefined}
+                      data-proposal={prop ? "" : undefined}
+                      aria-label={prop ? `Proposta ${prop.title}` : `#${n}`}
+                    >
                       <div className="er-card-title">
                         {w.length > 1 && (
                           <span className="er-order small muted" title="Ordem prevista de início na onda">
                             {k + 1}º{" "}
                           </span>
                         )}
-                        <span className="mono muted">#{n}</span> {view.titles[n] ?? ""}
+                        {prop ? (
+                          <>
+                            <span className="badge" data-tone="attention" title="Proposta da sessão de plano: a issue é criada na aprovação">
+                              {proposalTag(prop)}
+                            </span>{" "}
+                            {prop.title}
+                          </>
+                        ) : (
+                          <>
+                            <span className="mono muted">#{n}</span> {view.titles[n] ?? ""}
+                          </>
+                        )}
                       </div>
                       {deps.length > 0 && (
-                        <div className="small muted">Depois de {deps.map((d) => `#${d}`).join(", ")}</div>
+                        <div className="small muted">Depois de {deps.map((d) => nodeRef(shown, d)).join(", ")}</div>
                       )}
                       {opens > 0 && (
                         <div className="small muted">
                           Destrava {opens} {opens === 1 ? "sub-issue" : "sub-issues"}
                         </div>
                       )}
-                      <NodeAgent run={run} node={pn} act={act} busy={busy} />
+                      <NodeAgent run={run} node={pn} label={nodeRef(shown, n)} act={act} busy={busy} />
                       <div className="er-areas">
                         {pn.areas.length === 0 && <span className="small muted">sem áreas (não serializa)</span>}
                         {pn.areas.map((a) => (
@@ -478,7 +504,7 @@ function Approval({ view, plan, act, busy }: { view: EpicRunView; plan: EpicPlan
                       </div>
                       {o && (
                         <div className="small er-attention">
-                          Área sobreposta com {o.with.map((x) => `#${x}`).join(", ")}: não rodam juntas
+                          Área sobreposta com {o.with.map((x) => nodeRef(shown, x)).join(", ")}: não rodam juntas
                         </div>
                       )}
                       {pn.reason && <div className="small muted">{pn.reason}</div>}
@@ -522,11 +548,11 @@ function Approval({ view, plan, act, busy }: { view: EpicRunView; plan: EpicPlan
             </label>
             <dl className="er-facts">
               <dt>Sub-issues</dt>
-              <dd>{plan.nodes.length}</dd>
+              <dd>{shown.nodes.length}</dd>
               <dt>Ondas</dt>
               <dd>{ws.length}</dd>
               <dt>Pares serializados por área</dt>
-              <dd>{overlapPairs(plan)}</dd>
+              <dd>{overlapPairs(shown)}</dd>
               <dt>Merge na wip</dt>
               <dd>autônomo, com rebase</dd>
               <dt>Merge do épico</dt>
@@ -537,16 +563,20 @@ function Approval({ view, plan, act, busy }: { view: EpicRunView; plan: EpicPlan
             <section className="er-box" data-tone="attention" aria-label="Propostas da sessão de plano">
               <h4>Propostas da sessão de plano</h4>
               <ul className="er-plain">
-                {plan.proposals.map((p, i) => (
-                  <li key={i}>
-                    <span className="strong">{p.kind === "dividir" ? `Dividir #${p.from}` : "Nova"}:</span> {p.title}
-                    {p.body && <div className="small muted">{p.body}</div>}
-                  </li>
-                ))}
+                {plan.proposals.map((p, i) => {
+                  const split = splitText(p);
+                  return (
+                    <li key={i}>
+                      <span className="strong">{p.kind === "dividir" ? `Dividir #${p.from}` : "Nova"}:</span> {p.title}
+                      {split && <div className="small">{split}</div>}
+                      {p.body && <div className="small muted">{p.body}</div>}
+                    </li>
+                  );
+                })}
               </ul>
               <p className="small muted">
-                Viram sub-issues do épico quando você aprova o plano (no GitHub; no Jira, crie à mão) e entram no
-                próximo plano.
+                Já estão nas ondas, com o modelo, as áreas e as dependências. Quando você aprova, o hub cria as issues
+                como sub-issues do épico e elas entram neste plano (no GitHub; no Jira, o hub pede que você as crie).
               </p>
             </section>
           )}
@@ -559,11 +589,14 @@ function Approval({ view, plan, act, busy }: { view: EpicRunView; plan: EpicPlan
 function NodeAgent({
   run,
   node,
+  label,
   act,
   busy,
 }: {
   run: EpicRun;
   node: { number: number; model: string | null; effort: string | null };
+  /** Como o nó é citado (`#12` ou, proposta, o título). */
+  label: string;
   act: Act;
   busy: boolean;
 }) {
@@ -579,7 +612,7 @@ function NodeAgent({
       <label>
         Modelo
         <select
-          aria-label={`Modelo de #${node.number}`}
+          aria-label={`Modelo de ${label}`}
           value={node.model ?? ""}
           disabled={busy}
           onChange={(e) => set(e.target.value, node.effort ?? "")}
@@ -595,7 +628,7 @@ function NodeAgent({
       <label>
         Esforço
         <select
-          aria-label={`Esforço de #${node.number}`}
+          aria-label={`Esforço de ${label}`}
           value={node.effort ?? ""}
           disabled={busy || !node.model}
           onChange={(e) => set(node.model ?? "", e.target.value)}
@@ -753,8 +786,29 @@ function Execution({ view, now, act, busy }: { view: EpicRunView; now: number; a
                 <div className="er-wave-label">ONDA {i + 1}</div>
                 {w.map((num) => {
                   const n = nodes.get(num);
-                  if (!n) return null;
                   const pn = planNode.get(num);
+                  // Proposta ainda sem issue (#444): o nó provisório do plano.
+                  const prop = !n && plan ? proposalOf(plan, num) : null;
+                  if (prop) {
+                    return (
+                      <article
+                        key={num}
+                        className="er-card"
+                        data-tone={prop.error ? "attention" : "idle"}
+                        aria-label={`Proposta ${prop.title}`}
+                      >
+                        <div className="er-card-title">
+                          <span className="badge" data-tone="attention">
+                            {proposalTag(prop)}
+                          </span>{" "}
+                          {prop.title}
+                        </div>
+                        <div className="small er-state">{proposalLine(prop)}</div>
+                        <div className="small muted">{agentText(pn?.model, pn?.effort)}</div>
+                      </article>
+                    );
+                  }
+                  if (!n) return null;
                   const deps = blockers.get(num) ?? [];
                   const wait = n.state === "pronta" && plan ? readyWait(plan, view.nodes, num, run.max_parallel) : null;
                   return (
@@ -768,7 +822,10 @@ function Execution({ view, now, act, busy }: { view: EpicRunView; now: number; a
                       <div className="small muted">
                         {agentText(pn?.model, pn?.effort)}
                         {n.state === "mesclada" && !n.worktree && !n.reason && " · worktree removido"}
-                        {n.state === "pendente" && deps.length > 0 && ` · aguarda ${deps.map((d) => `#${d}`).join(", ")}`}
+                        {n.state === "pendente" &&
+                          deps.length > 0 &&
+                          plan &&
+                          ` · aguarda ${deps.map((d) => nodeRef(plan, d)).join(", ")}`}
                         {wait && ` · ${wait}`}
                       </div>
                       {n.reason && <div className="small muted">{n.reason}</div>}
@@ -890,12 +947,12 @@ function Decisions({ run, pending, act, busy }: { run: EpicRun; pending: EpicDec
                       answer: o,
                       ...(o === "aguardar" && blocker[d.id] ? { blocker: Number(blocker[d.id]) } : {}),
                     },
-                    `Pedido respondido: ${OPTION_TEXT[o]?.label ?? o}.`,
+                    `Pedido respondido: ${optionText(d.origin, o).label}.`,
                   )
                 }
               >
-                {OPTION_TEXT[o]?.label ?? o}
-                <span className="er-option-hint">{OPTION_TEXT[o]?.hint}</span>
+                {optionText(d.origin, o).label}
+                <span className="er-option-hint">{optionText(d.origin, o).hint}</span>
               </button>
             </div>
           ))}
@@ -1049,7 +1106,7 @@ function Integration({ view, act, busy }: { view: EpicRunView; act: Act; busy: b
               )}{" "}
               O corpo fecha cada sub-issue e o épico no merge:
             </p>
-            <pre className="er-pre">{closesLines(run, view.nodes).join("\n")}</pre>
+            <pre className="er-pre">{closesLines(run, view.nodes, plan).join("\n")}</pre>
             {waiting && (
               <p className="small er-attention">O motor acompanha o CI, mas não pede este merge: é seu.</p>
             )}
