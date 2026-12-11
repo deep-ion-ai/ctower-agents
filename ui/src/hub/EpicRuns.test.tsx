@@ -356,6 +356,29 @@ test("aprovação do plano: Cancelar com a confirmação na tela cancela a execu
   expect(api.hubCallsTo("hub.epic_run.cancel")[0].params).toEqual({ run_id: 7 });
 });
 
+test("aprovação: Abrir a sessão de plano vai ao terminal da sessão viva (#442)", async () => {
+  const { user } = desktop(view({ run: run({ env_id: "daemon-wsl", plan_session: "s-plano" }) }));
+  const panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  const open = await within(panel).findByRole("button", { name: "Abrir a sessão de plano" });
+  await waitFor(() => expect(open).toBeEnabled());
+  await user.click(open);
+  expect(await screen.findByRole("button", { name: "Terminal", description: "1 sessão" })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+});
+
+test("aprovação: sem a sessão de plano, sem o link; fora das conexões, desabilitado", async () => {
+  const { unmount } = desktop(view());
+  let panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  await within(panel).findByRole("button", { name: "Pedir outro plano" });
+  expect(within(panel).queryByRole("button", { name: "Abrir a sessão de plano" })).toBeNull();
+  unmount();
+  desktop(view({ run: run({ plan_session: "s-plano" }) }));
+  panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  expect(await within(panel).findByRole("button", { name: "Abrir a sessão de plano" })).toBeDisabled();
+});
+
 test("execução: Abrir sessão desabilitado quando o ambiente da execução não está nas conexões", async () => {
   const approved = { ...PLAN, state: "aprovado" as const };
   const nodes = [node(121, "em_execucao", { session_id: "s-121" })];

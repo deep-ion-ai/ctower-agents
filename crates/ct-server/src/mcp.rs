@@ -659,7 +659,7 @@ fn set_dependencies(
 fn epic_plan_tool() -> Value {
     json!({
         "name": "epic_set_plan",
-        "description": "Grava no hub do Control Tower o plano de execução do épico desta sessão: para cada sub-issue, as que a bloqueiam, o modelo e o esforço do agente, as áreas do repositório que ela toca e uma justificativa curta; a ordem da lista é a ordem sugerida. Propostas de sub-issue nova ou de divisão vão em proposals: não crie issues. O plano fica aguardando a aprovação do desenvolvedor. Grave uma vez e encerre.",
+        "description": "Grava no hub do Control Tower o plano de execução do épico desta sessão: para cada sub-issue, as que a bloqueiam, o modelo e o esforço do agente, as áreas do repositório que ela toca e uma justificativa curta; a ordem da lista é a ordem sugerida. Propostas de sub-issue nova ou de divisão vão em proposals: não crie issues. O plano fica aguardando a aprovação do desenvolvedor. Depois de gravar, não encerre a sessão: fique à disposição para perguntas e ajustes; gravar de novo gera uma versão nova para aprovar.",
         "inputSchema": {
             "type": "object",
             "properties": {

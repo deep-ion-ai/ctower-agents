@@ -920,12 +920,16 @@ impl Hub {
             )
             .optional()?;
         let version = match last {
+            // O rascunho anterior (o que o desenvolvedor revisa ou o que ele
+            // rejeitou pedindo outro plano) fica como substituído, e o novo
+            // plano é outra versão (#442): aprovar a versão vista não aprova
+            // um conteúdo que mudou depois.
             Some((v, s)) if s == EpicPlanState::Rascunho.as_str() => {
                 self.conn.execute(
-                    "DELETE FROM epic_plan WHERE run_id = ?1 AND version = ?2",
-                    params![run_id, v],
+                    "UPDATE epic_plan SET state = ?3 WHERE run_id = ?1 AND version = ?2",
+                    params![run_id, v, EpicPlanState::Substituido.as_str()],
                 )?;
-                v
+                v + 1
             }
             Some((v, _)) => v + 1,
             None => 1,
@@ -2130,11 +2134,30 @@ mod tests {
         );
         let r = hub.epic_run(run.id).unwrap().unwrap();
         assert_eq!(r.status, EpicRunStatus::AguardandoAprovacao);
-        // Regravar antes de aprovar substitui o rascunho (mesma versão).
+        // Regravar com o rascunho já em aprovação (#442): versão nova, e a
+        // anterior fica substituída; aprovar a versão vista é recusado.
         let again = hub
             .save_epic_plan_draft(run.id, &draft(vec![node(11, "opus", &[])]), 3)
             .unwrap();
-        assert_eq!((again.version, again.nodes.len()), (1, 1));
+        assert_eq!((again.version, again.nodes.len()), (2, 1));
+        assert_eq!(again.state, EpicPlanState::Rascunho);
+        assert_eq!(
+            hub.epic_plan(run.id, 1).unwrap().unwrap().state,
+            EpicPlanState::Substituido
+        );
+        assert_eq!(hub.latest_epic_plan(run.id).unwrap().unwrap().version, 2);
+        let r = hub.epic_run(run.id).unwrap().unwrap();
+        assert_eq!(r.status, EpicRunStatus::AguardandoAprovacao);
+        assert!(matches!(
+            hub.approve_epic_plan(run.id, &approval(1), 4),
+            Err(LedgerError::Conflict(_))
+        ));
+        assert_eq!(
+            hub.approve_epic_plan(run.id, &approval(2), 4)
+                .unwrap()
+                .plan_version,
+            Some(2)
+        );
     }
 
     #[test]
@@ -2332,15 +2355,17 @@ mod tests {
             hub.approve_epic_plan(run.id, &approval(1), 3),
             Err(LedgerError::Conflict(_))
         ));
+        // Regravado em aprovação: a v2 (#442); a v1 e a v3 são recusadas.
         hub.save_epic_plan_draft(run.id, &draft(vec![node(11, "opus", &[])]), 4)
             .unwrap();
-        assert!(hub.approve_epic_plan(run.id, &approval(2), 5).is_err());
-        let mut a = approval(1);
+        assert!(hub.approve_epic_plan(run.id, &approval(1), 5).is_err());
+        assert!(hub.approve_epic_plan(run.id, &approval(3), 5).is_err());
+        let mut a = approval(2);
         a.max_parallel = 0;
         assert!(hub.approve_epic_plan(run.id, &a, 5).is_err());
-        hub.approve_epic_plan(run.id, &approval(1), 5).unwrap();
+        hub.approve_epic_plan(run.id, &approval(2), 5).unwrap();
         // Aprovada, não aprova de novo.
-        assert!(hub.approve_epic_plan(run.id, &approval(1), 6).is_err());
+        assert!(hub.approve_epic_plan(run.id, &approval(2), 6).is_err());
     }
 
     #[test]

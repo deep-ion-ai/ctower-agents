@@ -58,6 +58,12 @@ const HANDBACK_HINT =
   "Você terminou de intervir: o motor volta a conduzir esta sub-issue. Ele confere o PR e o CI, manda as " +
   "correções e o pedido de merge na wip e volta a contar a falta de progresso. A sessão continua a mesma.";
 
+/** O que "Abrir a sessão de plano" faz (#442). */
+const PLAN_SESSION_HINT =
+  "Abre o terminal da sessão que montou o plano. Ela fica aberta até você aprovar ou pedir outro plano: " +
+  "pergunte por que ela escolheu uma ordem ou um modelo, ou peça um ajuste. Cada plano que ela grava de novo " +
+  "vira uma versão nova para aprovar.";
+
 /** A conexão deste app com o ambiente da execução (o `env_id` do hub). */
 function useRunConnection(run: EpicRun): string | null {
   return useTower().hub.envByDaemon[run.env_id] ?? null;
@@ -289,6 +295,7 @@ function RunDetail({ view, now, act, busy }: { view: EpicRunView; now: number; a
     return (
       <div className="er">
         <RunHead view={view}>
+          <PlanSessionButton run={run} />
           <CancelButton run={run} act={act} busy={busy} />
         </RunHead>
         <p role="status">
@@ -297,7 +304,8 @@ function RunDetail({ view, now, act, busy }: { view: EpicRunView; now: number; a
           ) : (
             <>
               Sessão de plano {run.plan_session ? "em andamento" : "iniciando"} (
-              {agentText(run.plan_model ?? "opus", run.plan_effort ?? "high")}): ela grava o plano e encerra.
+              {agentText(run.plan_model ?? "opus", run.plan_effort ?? "high")}): ela grava o plano e fica aberta
+              até você aprovar ou pedir outro.
             </>
           )}
         </p>
@@ -312,6 +320,25 @@ function RunDetail({ view, now, act, busy }: { view: EpicRunView; now: number; a
   }
   if (isIntegrating(run.status)) return <Integration view={view} act={act} busy={busy} />;
   return <Execution view={view} now={now} act={act} busy={busy} />;
+}
+
+/** Abre o terminal da sessão de plano viva da execução (#442). */
+function PlanSessionButton({ run }: { run: EpicRun }) {
+  const nav = useNav();
+  const conn = useRunConnection(run);
+  if (!run.plan_session) return null;
+  const session = run.plan_session;
+  return (
+    <button
+      type="button"
+      className="btn"
+      disabled={!conn}
+      title={conn ? PLAN_SESSION_HINT : NO_CONNECTION}
+      onClick={() => conn && nav.openTerminal({ env: conn, session })}
+    >
+      Abrir a sessão de plano
+    </button>
+  );
 }
 
 /**
@@ -375,6 +402,7 @@ function Approval({ view, plan, act, busy }: { view: EpicRunView; plan: EpicPlan
         >
           Pedir outro plano
         </button>
+        <PlanSessionButton run={run} />
         <button
           type="button"
           className="btn btn-primary"

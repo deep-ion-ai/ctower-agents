@@ -132,10 +132,15 @@ tempo, então seja específico;
 Se faltar uma sub-issue ou uma delas for grande demais, proponha em proposals (kind nova ou \
 dividir): não crie a issue.
 
-Grave o plano uma vez com a ferramenta epic_set_plan (uma entrada em nodes por sub-issue \
-aberta, na ordem sugerida, mais um resumo em summary) e encerre. Se o hub recusar (ciclo \
-de dependências, sub-issue fora do épico), corrija e grave de novo. O desenvolvedor aprova \
-ou pede outro plano.",
+Grave o plano com a ferramenta epic_set_plan (uma entrada em nodes por sub-issue aberta, \
+na ordem sugerida, mais um resumo em summary). Se o hub recusar (ciclo de dependências, \
+sub-issue fora do épico), corrija e grave de novo.
+
+Depois de gravar, não encerre a sessão: fique à disposição do desenvolvedor enquanto ele \
+revisa o plano. Ele pode perguntar aqui por que você escolheu uma ordem ou um modelo, ou \
+pedir um ajuste; para ajustar, grave o plano inteiro de novo com epic_set_plan, e cada \
+gravação vira uma versão nova para aprovar. O desenvolvedor aprova (o hub encerra esta \
+sessão) ou pede outro plano (o pedido chega aqui).",
         epic = v.epic_ref,
         title = v.epic_title,
         owner = v.owner,
@@ -143,6 +148,29 @@ ou pede outro plano.",
         wip = v.wip,
         models = CLAUDE_MODELS.join(", "),
         efforts = CLAUDE_EFFORTS.join(", "),
+    )
+}
+
+/// Tamanho máximo do motivo no pedido de outro plano: o `session.continue`
+/// aceita até 16 KB.
+const REPLAN_REASON_MAX_CHARS: usize = 4_000;
+
+/// O pedido de outro plano mandado à sessão de plano viva (#442), pelo
+/// `session.continue`. `reason` = o que o desenvolvedor escreveu (vazio =
+/// não informado). Numa linha só: o `session.continue` escreve no PTY sem
+/// bracketed paste, e a quebra de linha enviaria o texto pela metade.
+pub fn replan_request(epic_ref: &str, reason: &str) -> String {
+    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let reason = if reason.is_empty() {
+        "(não informado)".to_string()
+    } else {
+        reason.chars().take(REPLAN_REASON_MAX_CHARS).collect()
+    };
+    format!(
+        "Control Tower: o desenvolvedor pediu outro plano para o épico {epic_ref}. Motivo: \
+{reason}. Refaça o plano levando o pedido em conta e grave-o inteiro de novo com \
+epic_set_plan (todas as sub-issues abertas, não só as que mudaram): a gravação vira uma \
+versão nova para aprovar. Depois de gravar, continue à disposição, sem encerrar a sessão."
     )
 }
 
@@ -265,6 +293,32 @@ mod tests {
         }
         let vazio = plan_prompt(&vars(vec![], vec![]));
         assert!(vazio.contains("(nenhuma no espelho)") && vazio.contains("(nenhuma)"));
+    }
+
+    /// #442: depois de gravar, a sessão fica à disposição em vez de encerrar.
+    #[test]
+    fn prompt_pede_para_ficar_a_disposicao_depois_de_gravar() {
+        let p = plan_prompt(&vars(vec![], vec![]));
+        assert!(p.contains("não encerre a sessão"), "{p}");
+        assert!(p.contains("versão nova"), "{p}");
+        assert!(!p.contains("e encerre"), "{p}");
+    }
+
+    #[test]
+    fn pedido_de_outro_plano_traz_o_motivo() {
+        let r = replan_request("acme/acme-web#10", "  junte a 11\ne a 12 ");
+        assert!(!r.contains('\n'), "{r}");
+        for s in [
+            "acme/acme-web#10",
+            "Motivo: junte a 11 e a 12.",
+            "epic_set_plan",
+            "sem encerrar",
+        ] {
+            assert!(r.contains(s), "{s}\n{r}");
+        }
+        assert!(replan_request("x", " ").contains("Motivo: (não informado)"));
+        let longo = replan_request("x", &"a".repeat(20_000));
+        assert!(longo.len() < 16 * 1024, "{}", longo.len());
     }
 
     fn integ(code_review: bool) -> IntegrationVars {
