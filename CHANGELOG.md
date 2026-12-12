@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.15.0](https://github.com/deep-ion-ai/ctower-agents/compare/v1.14.0...v1.15.0) (2026-12-07)
+
+
+### Features
+
+* fechar o repositório (entrada por ideias aprovadas, segredos e canal de atualização) ([f0698df](https://github.com/deep-ion-ai/ctower-agents/commit/f0698df727d2da9353ac5233bf77a262f2016176))
+* **hub,ui:** aviso de caminhos sensíveis no PR do work item ([4906cf5](https://github.com/deep-ion-ai/ctower-agents/commit/4906cf540ffcb345be742963d62c6d08b4f9eddf)), closes [#127](https://github.com/deep-ion-ai/ctower-agents/issues/127)
+* **hub,ui:** ideias das Discussions em Propostas, com aprovar e criar issue ([4813619](https://github.com/deep-ion-ai/ctower-agents/commit/48136196503921b0312440e60a177ba8af88dda1)), closes [#128](https://github.com/deep-ion-ai/ctower-agents/issues/128)
+* **update:** canal padrão é a última release publicada ([#125](https://github.com/deep-ion-ai/ctower-agents/issues/125)) ([8dc07ad](https://github.com/deep-ion-ai/ctower-agents/commit/8dc07adaf8a7fbf93184000f868d2d2d30473adf))
+
+
+### Bug Fixes
+
+* **app:** libera hub.prs.sensitive na ponte do app desktop ([#127](https://github.com/deep-ion-ai/ctower-agents/issues/127)) ([fd39716](https://github.com/deep-ion-ai/ctower-agents/commit/fd39716015bc6f7ca4c5c6cbacd39ade2142a22b))
+* **core:** varredura de segredos entra nos caminhos sensíveis padrão ([#127](https://github.com/deep-ion-ai/ctower-agents/issues/127)) ([c0c4b1b](https://github.com/deep-ion-ai/ctower-agents/commit/c0c4b1b78d8d18747711264b2559e882883caf97))
+* **update:** gh da última release roda com prazo pelo ct-proc ([#125](https://github.com/deep-ion-ai/ctower-agents/issues/125)) ([d9a891b](https://github.com/deep-ion-ai/ctower-agents/commit/d9a891b8151ea5fd672ebb0a71cb4601cd50a55e))
+* varredura dos merges, ID de ideia sem reuso e host do update_repo ([#135](https://github.com/deep-ion-ai/ctower-agents/issues/135)) ([4490512](https://github.com/deep-ion-ai/ctower-agents/commit/44905127f8d4b0a028ce90c4ed63508dc38785b9))
+
 ## [1.14.0](https://github.com/deep-ion-ai/ctower-agents/compare/v1.13.1...v1.14.0) (2026-12-07)
 
 
