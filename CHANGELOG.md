@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.16.0](https://github.com/deep-ion-ai/ctower-agents/compare/v1.15.0...v1.16.0) (2026-12-12)
+
+
+### Features
+
+* **hub:** destaca a espera da execução de épico por issue fora do épico ([7b778d3](https://github.com/deep-ion-ai/ctower-agents/commit/7b778d30d112e311ee2af5f6504112e2fe7d8eed))
+* **hub:** destaca a espera da execução de épico por issue fora do épico ([#441](https://github.com/deep-ion-ai/ctower-agents/issues/441)) ([95bbdcd](https://github.com/deep-ion-ai/ctower-agents/commit/95bbdcd14d588eb428ace3f7ccfa5e3bbe1ec98b))
+* **hub:** propostas do plano entram na execução do épico ([#444](https://github.com/deep-ion-ai/ctower-agents/issues/444)) ([3b8dbdf](https://github.com/deep-ion-ai/ctower-agents/commit/3b8dbdf1fb7b339a21ea4fa9f3abf47a2fe9e7cf))
+* **hub:** sessão de plano aberta até aprovar ou rejeitar o plano ([#442](https://github.com/deep-ion-ai/ctower-agents/issues/442)) ([d53b85a](https://github.com/deep-ion-ai/ctower-agents/commit/d53b85a4c254ea1329dfa6ff1b71f3ba807a3d16))
+* **ui:** cancelar a execução na tela de aprovação do plano ([#443](https://github.com/deep-ion-ai/ctower-agents/issues/443)) ([533b724](https://github.com/deep-ion-ai/ctower-agents/commit/533b72413fb554ece8599f3c5a2a701a3404d455))
+
+
+### Bug Fixes
+
+* **hub:** correções do code-review do épico [#445](https://github.com/deep-ion-ai/ctower-agents/issues/445) ([3496e43](https://github.com/deep-ion-ai/ctower-agents/commit/3496e439b1dc27898e8b9e563b98fe2f342208e8))
+
 ## [1.15.0](https://github.com/deep-ion-ai/ctower-agents/compare/v1.14.0...v1.15.0) (2026-12-07)
 
 
