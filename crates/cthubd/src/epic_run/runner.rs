@@ -3,8 +3,10 @@
 //! execução ativa, monta a fotografia ([`snapshot`]), decide
 //! ([`super::plan::decide`]) e aplica as ações pelo canal reverso
 //! ([`EnvPort`]), gravando os eventos da execução. Cuida também da sessão
-//! de plano: inicia em `planejando`/`replanejando` e encerra quando o plano
-//! chega. Roda a cada minuto e quando chamado ([`Engine::kick`]).
+//! de plano: inicia em `planejando`/`replanejando`, deixa-a aberta enquanto
+//! o plano gravado espera aprovação, manda a ela o pedido de outro plano e
+//! a encerra na aprovação (#442). Roda a cada minuto e quando chamado
+//! ([`Engine::kick`]).
 //!
 //! Disparo manual: não depende do modo autônomo do projeto nem da política
 //! de orçamento; da conta usa só a leitura do plano (janela esgotada) para
@@ -37,6 +39,9 @@ pub const PREPARE_PROTOCOL: (u32, u32) = (2, 29);
 /// Protocolo do ambiente com a `wip` em dia com a base no
 /// `epic_run.prepare` (`integrated`, `aligned`, #396).
 pub const REFRESH_PROTOCOL: (u32, u32) = (2, 33);
+/// Protocolo do ambiente que aceita texto no `session.continue` da sessão de
+/// plano (#442): o pedido de outro plano vai à sessão viva.
+pub const PLAN_CONTINUE_PROTOCOL: (u32, u32) = (2, 36);
 /// Sessão de plano iniciada que o hub ainda não conhece conta como viva por
 /// este tempo.
 const PLAN_START_GRACE_MS: i64 = 10 * 60_000;
@@ -287,11 +292,13 @@ pub(crate) fn snapshot(
     };
     let p = ctx.project;
     let nodes = h.epic_nodes(run.id)?;
+    // Sem os provisórios das propostas ainda sem issue (#444).
     let numbers: BTreeSet<i64> = plan
         .nodes
         .iter()
         .map(|n| n.number)
         .chain(nodes.iter().map(|n| n.number))
+        .filter(|n| *n > 0)
         .collect();
     let issues: BTreeMap<i64, ct_ledger::IssueRow> = h
         .list_issues(p.id)?
@@ -448,8 +455,27 @@ pub(crate) fn snapshot(
             }
         }
     }
-    let stall_floor = stall_floor(&h.epic_decisions(run.id, false)?);
+    let decisions = h.epic_decisions(run.id, false)?;
+    let stall_floor = stall_floor(&decisions);
+    let proposal_floor = decisions
+        .iter()
+        .filter(|d| d.origin == EpicDecisionOrigin::PropostaFalhou)
+        .filter_map(|d| d.answered_at)
+        .max()
+        .unwrap_or(0);
+    // Espera externa (#441): o último evento da transição de cada nó.
+    let mut external_waiting = BTreeSet::new();
+    for n in &nodes {
+        let wait = h.epic_node_event_at(run.id, n.number, "external_wait")?;
+        let ready = h.epic_node_event_at(run.id, n.number, "external_ready")?;
+        if wait.is_some_and(|w| ready.is_none_or(|r| w > r)) {
+            external_waiting.insert(n.number);
+        }
+    }
     Ok(Some(Snapshot {
+        outside: h.epic_outside_plan(run.id)?,
+        proposal_floor,
+        external_waiting,
         stall_floor,
         revivals,
         integration,
@@ -517,6 +543,32 @@ fn integration_prompt(h: &Hub, ctx: &RunCtx, wip: &str) -> ct_ledger::Result<Str
         .iter()
         .map(|n| prompt::closes_line(&p.item_ref(*n), *n))
         .collect();
+    // A original dividida que saiu do plano (#444): as partes entregam o
+    // escopo dela, e ela fecha com o épico. Com alguma parte ignorada, o
+    // escopo não foi todo entregue, e ela fica aberta.
+    if let Some(plan) = match run.plan_version {
+        Some(v) => h.epic_plan(run.id, v)?,
+        None => None,
+    } {
+        let parts = |f: i64| {
+            plan.proposals
+                .iter()
+                .filter(move |x| x.kind == "dividir" && !x.keep_original && x.from == Some(f))
+        };
+        let divided: BTreeSet<i64> = plan
+            .proposals
+            .iter()
+            .filter(|x| x.kind == "dividir" && !x.keep_original)
+            .filter_map(|x| x.from)
+            .filter(|f| parts(*f).all(|x| x.issue.is_some()))
+            .filter(|f| !merged.contains(f) && !plan.nodes.iter().any(|n| n.number == *f))
+            .collect();
+        closes.extend(
+            divided
+                .iter()
+                .map(|n| prompt::closes_line(&p.item_ref(*n), *n)),
+        );
+    }
     closes.push(prompt::closes_line(&p.item_ref(run.epic), run.epic));
     Ok(prompt::integration_prompt(&prompt::IntegrationVars {
         owner: run.owner.clone(),
@@ -590,6 +642,10 @@ async fn tick_run(
         EpicRunStatus::Planejando | EpicRunStatus::Replanejando => {
             plan_session(hub, port, ctx, &wip, protocol, now, &mut out).await?;
         }
+        // O plano gravado espera aprovação (#442): a sessão que o montou fica
+        // à disposição do desenvolvedor, sem aviso de parada nem encerramento.
+        EpicRunStatus::AguardandoAprovacao => {}
+        // Aprovado (a execução saiu da aprovação): a sessão de plano sai.
         _ => {
             if let Some(id) = run.plan_session.clone() {
                 if port.online(&env) {
@@ -608,7 +664,7 @@ async fn tick_run(
                                     now,
                                     "plan_session_ended",
                                     None,
-                                    "plano gravado: a sessão de plano foi encerrada".into(),
+                                    "plano aprovado: a sessão de plano foi encerrada".into(),
                                 ),
                                 &mut out,
                             )?;
@@ -938,6 +994,19 @@ async fn tick_run(
                     .save_autopilot_close(&close, now)
                     .map_err(ledger_err)?;
             }
+            Action::ExternalWait {
+                number,
+                waiting,
+                message,
+                ..
+            } => {
+                let kind = if waiting {
+                    "external_wait"
+                } else {
+                    "external_ready"
+                };
+                rec(ev(run, now, kind, Some(number), message), &mut out)?;
+            }
             Action::MigrateFingerprint {
                 number,
                 fingerprint,
@@ -1182,6 +1251,34 @@ async fn tick_run(
                     &mut out,
                 )?,
             },
+            Action::Resolve {
+                number,
+                origin,
+                message,
+            } => {
+                let d = hub
+                    .lock()
+                    .resolve_pending_epic_decision(run.id, number, origin, now)
+                    .map_err(ledger_err)?;
+                if let Some(d) = d {
+                    rec(
+                        EpicRunEvent {
+                            reason: Some(origin.as_str().into()),
+                            ..ev(
+                                run,
+                                now,
+                                "decided",
+                                number,
+                                format!(
+                                    "pedido {} ({origin}) encerrado pelo motor: {message}",
+                                    d.id
+                                ),
+                            )
+                        },
+                        &mut out,
+                    )?;
+                }
+            }
             Action::Ask {
                 number,
                 origin,
@@ -1274,12 +1371,158 @@ fn plan_attempts(h: &Hub, run_id: i64) -> ct_ledger::Result<usize> {
     let mut n = 0;
     for e in h.epic_run_events_tail(run_id, 200)?.iter().rev() {
         match e.kind.as_str() {
-            "plan_started" => n += 1,
+            // A sessão reaproveitada para outro plano (#442) também é uma
+            // tentativa.
+            "plan_started" | "plan_replan_sent" => n += 1,
             "created" | "decided" | "plan_saved" | "plan_approved" | "replan_requested" => break,
             _ => {}
         }
     }
     Ok(n)
+}
+
+/// O pedido de outro plano que a sessão de plano ainda não recebeu (#442):
+/// o último marco entre o pedido (`replan_requested`), o início de uma
+/// sessão (`plan_started`) e o envio à sessão viva (`plan_replan_sent`) é
+/// um pedido. Devolve o motivo (vazio = não informado).
+fn replan_pending(h: &Hub, run_id: i64) -> ct_ledger::Result<Option<String>> {
+    for e in h.epic_run_events_tail(run_id, 200)?.iter().rev() {
+        match e.kind.as_str() {
+            "replan_requested" => {
+                let reason = e
+                    .message
+                    .strip_prefix("outro plano pedido")
+                    .map(|r| r.trim_start_matches(':').trim())
+                    .unwrap_or("");
+                return Ok(Some(reason.to_string()));
+            }
+            "plan_started" | "plan_replan_sent" => return Ok(None),
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+/// Quando o pedido de outro plano foi mandado à sessão de plano viva pela
+/// última vez (#442): os prazos de parada contam daí, não do início da
+/// sessão.
+fn last_replan_sent(h: &Hub, run_id: i64) -> ct_ledger::Result<i64> {
+    Ok(h.epic_run_events_tail(run_id, 200)?
+        .iter()
+        .rev()
+        .find(|e| e.kind == "plan_replan_sent")
+        .map_or(0, |e| e.at))
+}
+
+/// Encerra a sessão de plano para trocá-la por outra (#442): mata a sessão
+/// (se ainda estiver no ar), tira-a da execução e grava `plan_session_ended`.
+async fn swap_plan_session(
+    hub: &SharedHub,
+    port: &dyn EnvPort,
+    run: &EpicRun,
+    id: &str,
+    message: String,
+    now: i64,
+    out: &mut TickResult,
+) -> Result<(), String> {
+    if port.online(&run.env_id) {
+        let _ = port
+            .call(
+                run.env_id.clone(),
+                "session.kill",
+                json!({ "session_id": id }),
+            )
+            .await;
+    }
+    let h = hub.lock();
+    h.set_epic_run_plan_session(run.id, None, now)
+        .map_err(ledger_err)?;
+    if record(&h, ev(run, now, "plan_session_ended", None, message)).map_err(ledger_err)? {
+        out.changed += 1;
+    }
+    Ok(())
+}
+
+/// Manda o pedido de outro plano à sessão de plano viva (#442). `true` =
+/// enviado (ou à espera do ambiente): a sessão segue. `false` = a sessão foi
+/// trocada (ambiente sem o envio ou envio recusado): o hub inicia outra.
+async fn send_replan(
+    hub: &SharedHub,
+    port: &dyn EnvPort,
+    ctx: &RunCtx,
+    reason: &str,
+    protocol: Option<(u32, u32)>,
+    now: i64,
+    out: &mut TickResult,
+) -> Result<bool, String> {
+    let run = &ctx.run;
+    let Some(id) = run.plan_session.as_deref() else {
+        return Ok(false);
+    };
+    if !port.online(&run.env_id) {
+        return Ok(true);
+    }
+    if !protocol.is_some_and(|p| p >= PLAN_CONTINUE_PROTOCOL) {
+        swap_plan_session(
+            hub,
+            port,
+            run,
+            id,
+            format!(
+                "outro plano pedido: o ambiente é anterior ao protocolo {}.{}, que manda o \
+                 pedido à sessão viva; a sessão de plano foi encerrada e o hub inicia outra",
+                PLAN_CONTINUE_PROTOCOL.0, PLAN_CONTINUE_PROTOCOL.1
+            ),
+            now,
+            out,
+        )
+        .await?;
+        return Ok(false);
+    }
+    let text = prompt::replan_request(&ctx.project.item_ref(run.epic), reason);
+    match port
+        .call(
+            run.env_id.clone(),
+            "session.continue",
+            json!({ "session_id": id, "text": text }),
+        )
+        .await
+    {
+        Ok(_) => {
+            if record(
+                &hub.lock(),
+                ev(
+                    run,
+                    now,
+                    "plan_replan_sent",
+                    None,
+                    "pedido de outro plano enviado à sessão de plano".into(),
+                ),
+            )
+            .map_err(ledger_err)?
+            {
+                out.changed += 1;
+            }
+            Ok(true)
+        }
+        Err((c, _)) if transient(c) => Ok(true),
+        Err((_, m)) => {
+            swap_plan_session(
+                hub,
+                port,
+                run,
+                id,
+                format!(
+                    "outro plano pedido: o envio à sessão de plano falhou ({m}); ela foi \
+                     encerrada e o hub inicia outra"
+                ),
+                now,
+                out,
+            )
+            .await?;
+            Ok(false)
+        }
+    }
 }
 
 /// Abre o pedido `plano_falhou` (da execução, sem sub-issue) com o evento.
@@ -1590,11 +1833,13 @@ fn stalled_plan_session(
         started_at: Some(i.started_at),
     };
     let label = format!("{}/{}#{}", run.owner, run.repo, run.epic);
+    // A sessão reaproveitada para outro plano (#442) conta do pedido.
+    let floor = stall_floor(&decisions).max(last_replan_sent(&h, run.id).map_err(ledger_err)?);
     let Some(text) = super::plan::run_session_stall(
         now,
         &snap,
         &format!("{label} (sessão de plano)"),
-        stall_floor(&decisions),
+        floor,
         true,
         Some(super::plan::PLAN_SESSION_MAX_MS),
     ) else {
@@ -1619,8 +1864,115 @@ fn stalled_plan_session(
     Ok(())
 }
 
+/// A sessão de plano que não está viva, sem pedido de outro plano: a
+/// interrompida (ambiente reiniciado) é retomada; a encerrada sai da execução
+/// e conta como tentativa sem plano (#341).
+async fn dead_plan_session(
+    hub: &SharedHub,
+    port: &dyn EnvPort,
+    run: &EpicRun,
+    id: &str,
+    info: Option<&ct_hub_store::EpicSessionInfo>,
+    now: i64,
+    out: &mut TickResult,
+) -> Result<(), String> {
+    // Interrompida (ambiente reiniciado): retoma a mesma conversa, sem
+    // contar tentativa, até o limite da hora (#341). Fora do ar, espera.
+    if info
+        .as_ref()
+        .is_some_and(|i| i.state == ct_core::SessionState::Interrupted)
+    {
+        if !port.online(&run.env_id) {
+            return Ok(());
+        }
+        let revived = hub
+            .lock()
+            .epic_run_events_tail(run.id, 200)
+            .map_err(ledger_err)?
+            .iter()
+            .filter(|e| e.kind == "plan_revived" && now - e.at < 3_600_000)
+            .count();
+        if revived < super::plan::REVIVE_MAX_PER_HOUR {
+            let params = json!({ "session_id": id, "prompt": PLAN_RESUME_PROMPT });
+            match port
+                .call(run.env_id.clone(), "session.resume", params)
+                .await
+            {
+                Err((c, _)) if transient(c) => return Ok(()),
+                Ok(v) => {
+                    if let Some(new) = v.get("id").and_then(Value::as_str) {
+                        let h = hub.lock();
+                        h.set_epic_run_plan_session(run.id, Some(new), now)
+                            .map_err(ledger_err)?;
+                        if record(
+                            &h,
+                            ev(
+                                run,
+                                now,
+                                "plan_revived",
+                                None,
+                                format!(
+                                    "a sessão de plano foi interrompida (ambiente \
+                                     reiniciado); retomada {} de {}",
+                                    revived + 1,
+                                    super::plan::REVIVE_MAX_PER_HOUR
+                                ),
+                            ),
+                        )
+                        .map_err(ledger_err)?
+                        {
+                            out.changed += 1;
+                        }
+                        return Ok(());
+                    }
+                }
+                // Sem como retomar: segue como sessão encerrada.
+                Err(_) => {}
+            }
+        }
+    }
+    let h = hub.lock();
+    h.set_epic_run_plan_session(run.id, None, now)
+        .map_err(ledger_err)?;
+    let attempts = plan_attempts(&h, run.id).map_err(ledger_err)?;
+    if attempts >= PLAN_MAX_ATTEMPTS {
+        ask_plan_decision(
+            &h,
+            run,
+            now,
+            format!(
+                "A sessão de plano terminou {attempts} vez(es) seguidas sem gravar o plano. \
+                 Veja a última sessão de plano para saber o motivo e corrija-o antes de \
+                 tentar de novo; para desistir, cancele a execução."
+            ),
+            out,
+        )
+        .map_err(ledger_err)?;
+        return Ok(());
+    }
+    if record(
+        &h,
+        ev(
+            run,
+            now,
+            "plan_failed",
+            None,
+            format!(
+                "a sessão de plano terminou sem gravar o plano (tentativa {attempts} de \
+                 {PLAN_MAX_ATTEMPTS}): o hub inicia outra"
+            ),
+        ),
+    )
+    .map_err(ledger_err)?
+    {
+        out.changed += 1;
+    }
+    Ok(())
+}
+
 /// Inicia (ou reinicia) a sessão de plano da execução em `planejando` ou
-/// `replanejando`.
+/// `replanejando`. Com o pedido de outro plano pendente e a sessão anterior
+/// viva, manda o pedido a ela em vez de abrir outra (#442).
 async fn plan_session(
     hub: &SharedHub,
     port: &dyn EnvPort,
@@ -1643,107 +1995,51 @@ async fn plan_session(
         return Ok(());
     }
     if let Some(id) = &run.plan_session {
-        let info = hub.lock().epic_session_info(id).map_err(ledger_err)?;
+        let (info, pending) = {
+            let h = hub.lock();
+            (
+                h.epic_session_info(id).map_err(ledger_err)?,
+                replan_pending(&h, run.id).map_err(ledger_err)?,
+            )
+        };
         let alive = match &info {
             Some(i) => i.state.is_live(),
             None => now - run.updated_at < PLAN_START_GRACE_MS,
         };
-        if alive {
-            stalled_plan_session(hub, run, id, info.as_ref(), now, out)?;
-            return Ok(());
-        }
-        // Interrompida (ambiente reiniciado): retoma a mesma conversa, sem
-        // contar tentativa, até o limite da hora (#341). Fora do ar, espera.
-        if info
+        let interrupted = info
             .as_ref()
-            .is_some_and(|i| i.state == ct_core::SessionState::Interrupted)
-        {
-            if !port.online(&run.env_id) {
+            .is_some_and(|i| i.state == ct_core::SessionState::Interrupted);
+        match (alive, pending) {
+            (true, None) => {
+                stalled_plan_session(hub, run, id, info.as_ref(), now, out)?;
                 return Ok(());
             }
-            let revived = hub
-                .lock()
-                .epic_run_events_tail(run.id, 200)
-                .map_err(ledger_err)?
-                .iter()
-                .filter(|e| e.kind == "plan_revived" && now - e.at < 3_600_000)
-                .count();
-            if revived < super::plan::REVIVE_MAX_PER_HOUR {
-                let params = json!({ "session_id": id, "prompt": PLAN_RESUME_PROMPT });
-                match port
-                    .call(run.env_id.clone(), "session.resume", params)
-                    .await
-                {
-                    Err((c, _)) if transient(c) => return Ok(()),
-                    Ok(v) => {
-                        if let Some(new) = v.get("id").and_then(Value::as_str) {
-                            let h = hub.lock();
-                            h.set_epic_run_plan_session(run.id, Some(new), now)
-                                .map_err(ledger_err)?;
-                            if record(
-                                &h,
-                                ev(
-                                    run,
-                                    now,
-                                    "plan_revived",
-                                    None,
-                                    format!(
-                                        "a sessão de plano foi interrompida (ambiente \
-                                         reiniciado); retomada {} de {}",
-                                        revived + 1,
-                                        super::plan::REVIVE_MAX_PER_HOUR
-                                    ),
-                                ),
-                            )
-                            .map_err(ledger_err)?
-                            {
-                                out.changed += 1;
-                            }
-                            return Ok(());
-                        }
-                    }
-                    // Sem como retomar: segue como sessão encerrada.
-                    Err(_) => {}
+            (true, Some(reason)) => {
+                if send_replan(hub, port, ctx, &reason, protocol, now, out).await? {
+                    return Ok(());
                 }
             }
+            // A sessão terminou enquanto o plano esperava aprovação: o
+            // pedido de outro plano vai a uma sessão nova, sem contar como
+            // tentativa falha.
+            (false, Some(_)) if !interrupted => {
+                swap_plan_session(
+                    hub,
+                    port,
+                    run,
+                    id,
+                    "outro plano pedido: a sessão de plano já tinha terminado; o hub inicia \
+                     outra"
+                        .into(),
+                    now,
+                    out,
+                )
+                .await?;
+            }
+            (false, _) => {
+                return dead_plan_session(hub, port, run, id, info.as_ref(), now, out).await;
+            }
         }
-        let h = hub.lock();
-        h.set_epic_run_plan_session(run.id, None, now)
-            .map_err(ledger_err)?;
-        let attempts = plan_attempts(&h, run.id).map_err(ledger_err)?;
-        if attempts >= PLAN_MAX_ATTEMPTS {
-            ask_plan_decision(
-                &h,
-                run,
-                now,
-                format!(
-                    "A sessão de plano terminou {attempts} vez(es) seguidas sem gravar o plano. \
-                     Veja a última sessão de plano para saber o motivo e corrija-o antes de \
-                     tentar de novo; para desistir, cancele a execução."
-                ),
-                out,
-            )
-            .map_err(ledger_err)?;
-            return Ok(());
-        }
-        if record(
-            &h,
-            ev(
-                run,
-                now,
-                "plan_failed",
-                None,
-                format!(
-                    "a sessão de plano terminou sem gravar o plano (tentativa {attempts} de \
-                     {PLAN_MAX_ATTEMPTS}): o hub inicia outra"
-                ),
-            ),
-        )
-        .map_err(ledger_err)?
-        {
-            out.changed += 1;
-        }
-        return Ok(());
     }
     if !port.online(&run.env_id) {
         return Ok(());
@@ -1822,7 +2118,9 @@ async fn plan_session(
                     .rev()
                     .find(|e| {
                         e.kind == "replan_requested"
-                            || (e.kind == "decided" && e.message.contains("replanejar"))
+                            || (e.kind == "decided"
+                                && (e.message.contains("replanejar")
+                                    || e.message.contains("respondido: incluir")))
                     })
                     .map(|e| e.message)
                     .unwrap_or_default();
@@ -1937,6 +2235,8 @@ mod tests {
         resume_error: Mutex<Option<(i64, String)>>,
         /// Resposta do `epic_run.prepare` (padrão: criada da base).
         prepare: Mutex<Option<Value>>,
+        /// Erro do `session.continue`.
+        continue_error: Option<(i64, String)>,
     }
 
     impl FakePort {
@@ -1977,6 +2277,11 @@ mod tests {
             }
             if method == "session.start_project" {
                 if let Some(e) = self.plan_error.clone() {
+                    return Box::pin(async move { Err(e) });
+                }
+            }
+            if method == "session.continue" {
+                if let Some(e) = self.continue_error.clone() {
                     return Box::pin(async move { Err(e) });
                 }
             }
@@ -2111,8 +2416,53 @@ mod tests {
             .collect()
     }
 
+    /// Rascunho de uma sub-issue gravado pela sessão de plano.
+    fn save_plan(hub: &SharedHub, run: i64, at: i64) -> i64 {
+        hub.lock()
+            .save_epic_plan_draft(
+                run,
+                &EpicPlanDraft {
+                    nodes: vec![EpicPlanNodeInput {
+                        number: 11,
+                        model: Some("haiku".into()),
+                        ..Default::default()
+                    }],
+                    session_id: Some("s-plano-1".into()),
+                    ..Default::default()
+                },
+                at,
+            )
+            .unwrap()
+            .version
+    }
+
+    fn approve(hub: &SharedHub, run: i64, version: i64, at: i64) {
+        hub.lock()
+            .approve_epic_plan(
+                run,
+                &EpicApproval {
+                    version,
+                    approved_by: "fulano".into(),
+                    max_parallel: 2,
+                    code_review: false,
+                    fingerprints: Default::default(),
+                },
+                at,
+            )
+            .unwrap();
+    }
+
+    fn kills(port: &FakePort) -> usize {
+        port.methods()
+            .iter()
+            .filter(|m| *m == "session.kill")
+            .count()
+    }
+
+    /// #442: o plano gravado espera aprovação com a sessão de plano viva, sem
+    /// aviso de parada; a aprovação a encerra.
     #[tokio::test]
-    async fn sessao_de_plano_inicia_e_encerra_quando_o_plano_chega() {
+    async fn sessao_de_plano_fica_viva_ate_a_aprovacao() {
         let hub = SharedHub::new(Hub::open_in_memory().unwrap());
         let pid = setup(&hub.lock());
         let run = hub.lock().create_epic_run(&new_run(pid), T).unwrap();
@@ -2129,39 +2479,166 @@ mod tests {
         assert_eq!(r.plan_session.as_deref(), Some("s-plano-1"));
         // Viva (ainda desconhecida, na folga): não inicia outra.
         tick(&hub, &port, T + 60_000).await.unwrap();
-        assert_eq!(
-            port.methods()
-                .iter()
-                .filter(|m| *m == "session.start_project")
-                .count(),
-            1
-        );
-        // O plano chegou: a sessão é encerrada.
-        hub.lock()
-            .save_epic_plan_draft(
-                run.id,
-                &EpicPlanDraft {
-                    nodes: vec![EpicPlanNodeInput {
-                        number: 11,
-                        model: Some("haiku".into()),
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                },
-                T + 1,
-            )
-            .unwrap();
-        tick(&hub, &port, T + 120_000).await.unwrap();
+        assert_eq!(starts(&port), 1);
+        // O plano chegou: a sessão segue viva, ociosa, sem pedido de parada
+        // nem com o teto de duração estourado.
+        mirror_session(&hub.lock(), "s-plano-1", "idle");
+        assert_eq!(save_plan(&hub, run.id, T + 1), 1);
+        for at in [
+            T + 120_000,
+            T + 4 * super::plan::IDLE_NO_SAVE_MS,
+            T + 2 * super::plan::PLAN_SESSION_MAX_MS,
+        ] {
+            let r = tick(&hub, &port, at).await.unwrap();
+            assert_eq!(r.decisions, 0);
+        }
+        assert_eq!(kills(&port), 0);
+        assert_eq!(starts(&port), 1);
+        assert!(pending_stalls(&hub, run.id).is_empty());
+        let r = hub.lock().epic_run(run.id).unwrap().unwrap();
+        assert_eq!(r.status, EpicRunStatus::AguardandoAprovacao);
+        assert_eq!(r.plan_session.as_deref(), Some("s-plano-1"));
+        assert_eq!(kinds(&hub.lock(), run.id), vec!["plan_started"]);
+        // A mesma sessão regrava: versão nova para aprovar, sessão viva.
+        assert_eq!(save_plan(&hub, run.id, T + 3 * 60_000), 2);
+        tick(&hub, &port, T + 4 * 60_000).await.unwrap();
+        assert_eq!(kills(&port), 0);
+        // Aprovada: a sessão de plano é encerrada.
+        approve(&hub, run.id, 2, T + 5 * 60_000);
+        tick(&hub, &port, T + 6 * 60_000).await.unwrap();
         assert_eq!(
             port.call_of("session.kill").unwrap()["session_id"],
             "s-plano-1"
         );
         let r = hub.lock().epic_run(run.id).unwrap().unwrap();
         assert_eq!(r.plan_session, None);
+        let events = hub.lock().epic_run_events(run.id, 0, 100).unwrap();
+        let ended: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "plan_session_ended")
+            .collect();
+        assert_eq!(ended.len(), 1, "{events:?}");
+        assert!(ended[0].message.contains("plano aprovado"), "{events:?}");
+    }
+
+    /// Pede outro plano como o `hub.epic_run.replan` faz.
+    fn request_replan(hub: &SharedHub, run: i64, reason: &str, at: i64) {
+        let h = hub.lock();
+        h.set_epic_run_status(run, EpicRunStatus::Planejando, None, None, at)
+            .unwrap();
+        h.add_epic_run_event(&EpicRunEvent {
+            run_id: run,
+            at,
+            kind: "replan_requested".into(),
+            message: format!("outro plano pedido: {reason}"),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
+    /// #442: "pedir outro plano" manda o pedido à sessão de plano viva, uma
+    /// vez, sem abrir outra; o prazo de parada conta do envio, e a versão
+    /// regravada é nova.
+    #[tokio::test]
+    async fn outro_plano_vai_para_a_mesma_sessao() {
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let pid = setup(&hub.lock());
+        let run = hub.lock().create_epic_run(&new_run(pid), T).unwrap();
+        let port = FakePort {
+            protocol: Some("2.36"),
+            ..Default::default()
+        };
+        tick(&hub, &port, T).await.unwrap();
+        mirror_session(&hub.lock(), "s-plano-1", "idle");
+        save_plan(&hub, run.id, T + 1);
+        let t1 = T + 30 * 60_000;
+        request_replan(&hub, run.id, "junte a 11 e a 12", t1);
+        tick(&hub, &port, t1 + 1).await.unwrap();
+        let c = port.call_of("session.continue").unwrap();
+        assert_eq!(c["session_id"], "s-plano-1");
+        let text = c["text"].as_str().unwrap();
+        assert!(text.contains("Motivo: junte a 11 e a 12"), "{text}");
+        assert!(text.contains("epic_set_plan"), "{text}");
+        assert_eq!(starts(&port), 1, "não abriu outra sessão");
+        assert_eq!(kills(&port), 0);
+        // Ociosa há mais de 15 min desde o início, mas o prazo conta do
+        // envio: nada de pedido de parada, nem de envio repetido.
+        let r = tick(&hub, &port, t1 + 2 * 60_000).await.unwrap();
+        assert_eq!(r.decisions, 0);
         assert_eq!(
-            kinds(&hub.lock(), run.id),
-            vec!["plan_started", "plan_session_ended"]
+            port.methods()
+                .iter()
+                .filter(|m| *m == "session.continue")
+                .count(),
+            1
         );
+        let r = tick(&hub, &port, t1 + 1 + super::plan::IDLE_NO_SAVE_MS)
+            .await
+            .unwrap();
+        assert_eq!(r.decisions, 1, "ociosa 15 min depois do pedido");
+        {
+            let h = hub.lock();
+            for d in h.epic_decisions(run.id, true).unwrap() {
+                h.answer_epic_decision(d.id, "assumir", "fulano", t1 + 2)
+                    .unwrap();
+            }
+        }
+        // A sessão regrava: versão nova, e a sessão segue viva.
+        assert_eq!(save_plan(&hub, run.id, t1 + 20 * 60_000), 2);
+        let r = hub.lock().epic_run(run.id).unwrap().unwrap();
+        assert_eq!(r.status, EpicRunStatus::AguardandoAprovacao);
+        assert_eq!(r.plan_session.as_deref(), Some("s-plano-1"));
+        let k = kinds(&hub.lock(), run.id);
+        assert!(k.contains(&"plan_replan_sent".to_string()), "{k:?}");
+        assert!(!k.contains(&"plan_session_ended".to_string()), "{k:?}");
+        assert!(!k.contains(&"plan_failed".to_string()), "{k:?}");
+    }
+
+    /// #442: sem como mandar o pedido à sessão viva (ambiente antigo ou
+    /// envio recusado), ou com a sessão já encerrada, a sessão é trocada por
+    /// uma nova, sem contar tentativa falha.
+    #[tokio::test]
+    async fn outro_plano_troca_a_sessao_quando_nao_da_para_reaproveitar() {
+        for case in ["antigo", "recusado", "encerrada"] {
+            let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+            let pid = setup(&hub.lock());
+            let run = hub.lock().create_epic_run(&new_run(pid), T).unwrap();
+            let port = FakePort {
+                protocol: Some(if case == "antigo" { "2.35" } else { "2.36" }),
+                continue_error: (case == "recusado")
+                    .then(|| (-32602, "sessão s-plano-1 não está rodando".to_string())),
+                ..Default::default()
+            };
+            tick(&hub, &port, T).await.unwrap();
+            mirror_session(
+                &hub.lock(),
+                "s-plano-1",
+                if case == "encerrada" {
+                    "exited"
+                } else {
+                    "idle"
+                },
+            );
+            save_plan(&hub, run.id, T + 1);
+            request_replan(&hub, run.id, "outra ordem", T + 60_000);
+            tick(&hub, &port, T + 120_000).await.unwrap();
+            assert_eq!(starts(&port), 2, "{case}");
+            let r = hub.lock().epic_run(run.id).unwrap().unwrap();
+            assert_eq!(r.plan_session.as_deref(), Some("s-plano-2"), "{case}");
+            let k: Vec<String> = kinds(&hub.lock(), run.id)
+                .into_iter()
+                .filter(|k| k.starts_with("plan_"))
+                .collect();
+            assert_eq!(
+                k,
+                vec!["plan_started", "plan_session_ended", "plan_started"],
+                "{case}"
+            );
+            assert_eq!(kills(&port), 1, "{case}");
+            // A sessão nova recebe o prompt inteiro: nada de pedido repetido.
+            tick(&hub, &port, T + 180_000).await.unwrap();
+            assert_eq!(starts(&port), 2, "{case}");
+        }
     }
 
     fn starts(port: &FakePort) -> usize {
@@ -3096,6 +3573,221 @@ mod tests {
                 .as_deref(),
             Some("s-10")
         );
+    }
+
+    /// #444: a original dividida com uma parte ignorada não fecha com o
+    /// épico (o escopo dela não foi todo entregue).
+    #[tokio::test]
+    async fn original_dividida_com_parte_ignorada_nao_fecha() {
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let pid = setup(&hub.lock());
+        let node = |n: i64| EpicPlanNodeInput {
+            number: n,
+            model: Some("sonnet".into()),
+            ..Default::default()
+        };
+        let part = |title: &str| ct_hub_store::EpicProposal {
+            kind: "dividir".into(),
+            title: title.into(),
+            from: Some(12),
+            model: Some("haiku".into()),
+            position: Some(1),
+            reason: "a 12 é grande".into(),
+            ..Default::default()
+        };
+        let run = {
+            let h = hub.lock();
+            let run = h.create_epic_run(&new_run(pid), T).unwrap();
+            h.save_epic_plan_draft(
+                run.id,
+                &EpicPlanDraft {
+                    nodes: vec![node(11), node(12)],
+                    proposals: vec![part("Parte A"), part("Parte B")],
+                    ..Default::default()
+                },
+                T,
+            )
+            .unwrap();
+            h.approve_epic_plan(
+                run.id,
+                &EpicApproval {
+                    version: 1,
+                    approved_by: "fulano".into(),
+                    max_parallel: 2,
+                    code_review: false,
+                    fingerprints: Default::default(),
+                },
+                T,
+            )
+            .unwrap();
+            h.resolve_epic_proposal(run.id, 1, 0, Ok(40), T).unwrap();
+            h.ignore_pending_epic_proposals(run.id).unwrap();
+            for n in [11, 40] {
+                h.set_epic_node_state(run.id, n, EpicNodeState::Mesclada, None, T)
+                    .unwrap();
+            }
+            run
+        };
+        let port = FakePort::default();
+        tick(&hub, &port, T + 1).await.unwrap();
+        assert_eq!(status_of(&hub, &run), EpicRunStatus::Integrando);
+        tick(&hub, &port, T + 2).await.unwrap();
+        let p = port.call_of("session.start").unwrap();
+        let prompt = p["prompt"].as_str().unwrap();
+        for l in ["Closes #11", "Closes #40", "Closes #10"] {
+            assert!(prompt.contains(l), "{l}\n{prompt}");
+        }
+        assert!(!prompt.contains("Closes #12"), "{prompt}");
+    }
+
+    /// #444, no ciclo real: a parte da 12 dividida ainda sem issue segura a
+    /// integração e, passado o prazo, vira `proposta_falhou`; criada (#40),
+    /// o pedido fecha, a parte inicia quando a 11 está mesclada; com tudo
+    /// mesclado, a sub-issue aberta #13 fora do plano vira pedido e segura a
+    /// integração até a resposta; o PR do épico fecha a original dividida.
+    #[tokio::test]
+    async fn proposta_e_sub_issue_fora_do_plano_seguram_a_integracao() {
+        let hub = SharedHub::new(Hub::open_in_memory().unwrap());
+        let pid = setup(&hub.lock());
+        let node = |n: i64| EpicPlanNodeInput {
+            number: n,
+            model: Some("sonnet".into()),
+            ..Default::default()
+        };
+        let run = {
+            let h = hub.lock();
+            let run = h.create_epic_run(&new_run(pid), T).unwrap();
+            h.save_epic_plan_draft(
+                run.id,
+                &EpicPlanDraft {
+                    nodes: vec![node(11), node(12)],
+                    proposals: vec![ct_hub_store::EpicProposal {
+                        kind: "dividir".into(),
+                        title: "Parte".into(),
+                        from: Some(12),
+                        model: Some("haiku".into()),
+                        effort: Some("low".into()),
+                        position: Some(1),
+                        reason: "a 12 é grande".into(),
+                        blocked_by: vec![ct_hub_store::EpicProposalBlocker {
+                            number: Some(11),
+                            reason: "usa a 11".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                T,
+            )
+            .unwrap();
+            h.approve_epic_plan(
+                run.id,
+                &EpicApproval {
+                    version: 1,
+                    approved_by: "fulano".into(),
+                    max_parallel: 2,
+                    code_review: false,
+                    fingerprints: Default::default(),
+                },
+                T,
+            )
+            .unwrap();
+            for to in [
+                EpicNodeState::Pronta,
+                EpicNodeState::EmExecucao,
+                EpicNodeState::Mesclada,
+            ] {
+                h.set_epic_node_state(run.id, 11, to, None, T).unwrap();
+            }
+            run
+        };
+        let pending = |hub: &SharedHub| -> Vec<(Option<i64>, EpicDecisionOrigin)> {
+            hub.lock()
+                .epic_decisions(run.id, true)
+                .unwrap()
+                .into_iter()
+                .map(|d| (d.number, d.origin))
+                .collect()
+        };
+        let port = FakePort::default();
+        tick(&hub, &port, T + 1).await.unwrap();
+        assert_eq!(status_of(&hub, &run), EpicRunStatus::Executando);
+        assert!(pending(&hub).is_empty());
+        assert!(port.call_of("session.start").is_none());
+        tick(&hub, &port, T + plan::PROPOSAL_GRACE_MS)
+            .await
+            .unwrap();
+        assert_eq!(
+            pending(&hub),
+            vec![(None, EpicDecisionOrigin::PropostaFalhou)]
+        );
+        // Criada como #40; o espelho traz a 40 e uma sub-issue nova, a 13.
+        let t = T + plan::PROPOSAL_GRACE_MS + 1;
+        {
+            let h = hub.lock();
+            h.resolve_epic_proposal(run.id, 1, 0, Ok(40), t).unwrap();
+            h.apply_github(
+                &GithubSnapshot {
+                    project_id: pid,
+                    issues: [10, 11, 12, 13, 40]
+                        .into_iter()
+                        .map(|n| issue(n, (n != 10).then_some(10)))
+                        .collect(),
+                    ..Default::default()
+                },
+                "env-a",
+            )
+            .unwrap();
+        }
+        tick(&hub, &port, t).await.unwrap();
+        // O pedido da proposta fecha (nenhuma pendente). A 12 dividida não
+        // conta como fora do plano; a 13 vira pedido.
+        assert_eq!(
+            pending(&hub),
+            vec![(Some(13), EpicDecisionOrigin::IssueForaDoPlano)]
+        );
+        tick(&hub, &port, t + 1).await.unwrap();
+        let p = port.call_of("session.start").unwrap();
+        assert_eq!(
+            (
+                p["gh_number"].as_i64(),
+                p["model"].as_str(),
+                p["effort"].as_str()
+            ),
+            (Some(40), Some("haiku"), Some("low"))
+        );
+        // Tudo mesclado: a 13 segura a integração até a resposta.
+        {
+            let h = hub.lock();
+            h.set_epic_node_state(run.id, 40, EpicNodeState::Mesclada, None, t)
+                .unwrap();
+        }
+        tick(&hub, &port, t + 2).await.unwrap();
+        assert_eq!(status_of(&hub, &run), EpicRunStatus::Executando);
+        let d = hub.lock().epic_decisions(run.id, true).unwrap().remove(0);
+        hub.lock()
+            .answer_epic_decision(d.id, "ignorar", "fulano", t + 3)
+            .unwrap();
+        tick(&hub, &port, t + 4).await.unwrap();
+        assert_eq!(status_of(&hub, &run), EpicRunStatus::Integrando);
+        tick(&hub, &port, t + 5).await.unwrap();
+        let p = port
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(m, p)| m == "session.start" && p["gh_number"] == 10)
+            .map(|(_, p)| p.clone())
+            .unwrap();
+        let prompt = p["prompt"].as_str().unwrap();
+        for l in ["Closes #11", "Closes #40", "Closes #12", "Closes #10"] {
+            assert!(prompt.contains(l), "{l}\n{prompt}");
+        }
+        assert!(!prompt.contains("Closes #13"), "{prompt}");
+        let k = kinds(&hub.lock(), run.id);
+        assert!(k.contains(&"decided".to_string()), "{k:?}");
     }
 
     /// O espelho com o PR `number` do épico (`wip/10-x` → `develop`).

@@ -120,7 +120,8 @@
 .er-card[data-tone="assumed"] {
   border-color: var(--epic-border);
 }
-.er-card[data-tone="idle"] {
+.er-card[data-tone="idle"],
+.er-card[data-proposal] {
   border-style: dashed;
 }
 .er-card[data-tone="done"] .er-state {
@@ -245,6 +246,35 @@
   background: var(--surface);
   border-radius: 8px;
   padding: 10px 14px;
+}
+.er-banner[data-tone="attention"] {
+  border-color: var(--attention-border);
+  background: var(--attention-card);
+}
+.er-banner p {
+  margin: 0 0 6px;
+}
+
+/* Bloqueante fora do épico (#441). */
+.er-external {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--attention-border);
+  background: var(--attention-bg);
+  border-radius: 6px;
+  color: var(--attention);
+}
+.er-external[data-tone="warn"] {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+}
+.er-badge {
+  display: inline-block;
+  padding: 0 6px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 0.85em;
+  font-weight: 600;
 }
 
 .er-legend {

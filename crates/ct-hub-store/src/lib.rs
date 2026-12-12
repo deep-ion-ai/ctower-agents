@@ -33,6 +33,7 @@ mod connection;
 mod control_room;
 mod digest;
 mod env_keys;
+mod epic_external;
 mod epic_run;
 mod github_sync;
 mod health;
@@ -93,11 +94,13 @@ pub use digest::{
     digest_push_body, AutonomyWip, DigestIssue, DigestProject, DigestUsage, MorningDigest,
 };
 pub use env_keys::{EnvAssignmentRev, EnvPubkey, EnvSecretsInput};
+pub use epic_external::{external_cited, external_pending, external_stop, EpicExternalBlocker};
 pub use epic_run::{
-    EpicApproval, EpicDecision, EpicNode, EpicNodePatch, EpicPlan, EpicPlanDraft, EpicPlanEdge,
-    EpicPlanNode, EpicPlanNodeInput, EpicPlanSessionInput, EpicPlanSessionNode, EpicProposal,
-    EpicRun, EpicRunEvent, EpicRunLog, EpicRunLogLevel, EpicSessionInfo, NewEpicRun,
-    DECISION_BY_ENGINE, DECISION_RESOLVED, EPIC_PLAN_MAX_NODES, EPIC_PLAN_MAX_PROPOSALS,
+    apply_epic_proposals, proposal_of_slot, proposal_slot, EpicApproval, EpicDecision, EpicNode,
+    EpicNodePatch, EpicPlan, EpicPlanDraft, EpicPlanEdge, EpicPlanNode, EpicPlanNodeInput,
+    EpicPlanSessionInput, EpicPlanSessionNode, EpicProposal, EpicProposalBlocker, EpicRun,
+    EpicRunEvent, EpicRunLog, EpicRunLogLevel, EpicSessionInfo, NewEpicRun, DECISION_BY_ENGINE,
+    DECISION_RESOLVED, EPIC_PLAN_MAX_NODES, EPIC_PLAN_MAX_PROPOSALS,
 };
 pub use health::{
     HealthCounts, HealthFilter, HealthKind, HealthSignal, HealthThresholds, HubHealth, Severity,

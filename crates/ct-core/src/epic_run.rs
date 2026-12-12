@@ -106,6 +106,12 @@ impl EpicDecisionOrigin {
             // (#396): o motor confere de novo depois da correção, ou segue com
             // ela atrás da base (a integração resolve no fim).
             WipConflito => &["conferir_de_novo", "seguir"],
+            // A criação de uma sub-issue proposta pelo plano falhou (#444):
+            // criar de novo, seguir sem ela ou refazer o plano.
+            PropostaFalhou => &["tentar_de_novo", "ignorar", "replanejar"],
+            // Sub-issue aberta do épico fora do plano aprovado (#444):
+            // incluir (replanejar), ignorar nesta execução ou fechar a issue.
+            IssueForaDoPlano => &["incluir", "ignorar", "fechar"],
         }
     }
 
@@ -270,10 +276,22 @@ mod tests {
             EpicDecisionOrigin::SemProgresso.options_for(Some(7)),
             EpicDecisionOrigin::SemProgresso.options()
         );
+        // Propostas e sub-issues fora do plano (#444): "incluir" é o
+        // replanejar da sub-issue fora do plano.
+        assert_eq!(
+            EpicDecisionOrigin::PropostaFalhou.options(),
+            &["tentar_de_novo", "ignorar", "replanejar"]
+        );
+        assert_eq!(
+            EpicDecisionOrigin::IssueForaDoPlano.options(),
+            &["incluir", "ignorar", "fechar"]
+        );
         for o in EpicDecisionOrigin::ALL {
             if !matches!(
                 o,
-                EpicDecisionOrigin::PlanoFalhou | EpicDecisionOrigin::WipConflito
+                EpicDecisionOrigin::PlanoFalhou
+                    | EpicDecisionOrigin::WipConflito
+                    | EpicDecisionOrigin::IssueForaDoPlano
             ) {
                 assert!(o.options().contains(&"replanejar"));
             }

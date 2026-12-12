@@ -4,9 +4,11 @@
 // decisão. Testadas em epicRun.test.ts.
 import type {
   EpicDecisionOrigin,
+  EpicExternalBlocker,
   EpicNode,
   EpicNodeState,
   EpicPlan,
+  EpicProposal,
   EpicRun,
   EpicRunStatus,
   HubAssignment,
@@ -101,6 +103,40 @@ export const isActive = (s: EpicRunStatus) => s !== "concluido" && s !== "cancel
 export function agentText(model: string | null | undefined, effort: string | null | undefined): string {
   if (!model) return "sem modelo";
   return effort ? `${model} · ${effort}` : model;
+}
+
+/**
+ * A proposta de um nó provisório do plano (#444): até a issue existir, a
+ * proposta `i` aparece no plano com o número `-(i + 1)`. `null` = número de
+ * issue.
+ */
+export function proposalOf(plan: Pick<EpicPlan, "proposals">, n: number): EpicProposal | null {
+  return n < 0 ? (plan.proposals[-n - 1] ?? null) : null;
+}
+
+/** Como citar um nó do plano: `#12` ou, provisório, o título da proposta entre aspas. */
+export function nodeRef(plan: Pick<EpicPlan, "proposals">, n: number): string {
+  const p = proposalOf(plan, n);
+  if (p) return `"${p.title}"`;
+  return n < 0 ? `proposta ${-n}` : `#${n}`;
+}
+
+/** O selo da proposta no card: "nova" ou "divide #12". */
+export function proposalTag(p: Pick<EpicProposal, "kind" | "from">): string {
+  return p.kind === "dividir" && p.from !== null ? `divide #${p.from}` : "nova";
+}
+
+/** O que acontece com a original na divisão (#444), para a lista de propostas. */
+export function splitText(p: Pick<EpicProposal, "kind" | "from" | "keep_original">): string | null {
+  if (p.kind !== "dividir" || p.from === null) return null;
+  return p.keep_original
+    ? `a #${p.from} fica no plano, depois das partes`
+    : `a #${p.from} sai do plano; quem dependia dela espera as partes`;
+}
+
+/** A linha de estado do nó provisório na execução (#444): criando a issue ou a falha. */
+export function proposalLine(p: Pick<EpicProposal, "error">): string {
+  return p.error ? `A criação da issue falhou: ${p.error}` : "Criando a issue no rastreador";
 }
 
 /** Os bloqueantes de cada nó no plano. */
@@ -279,6 +315,8 @@ export const ORIGIN_TEXT: Record<EpicDecisionOrigin, string> = {
   issue_alterada: "a sub-issue mudou depois do plano",
   plano_falhou: "a sessão de plano não gravou o plano",
   wip_conflito: "a wip do épico conflita com a base",
+  proposta_falhou: "uma proposta do plano ficou sem a issue",
+  issue_fora_do_plano: "sub-issue aberta do épico fora do plano",
 };
 
 /** Texto e explicação de cada resposta. */
@@ -310,21 +348,63 @@ export const OPTION_TEXT: Record<string, { label: string; hint: string }> = {
     label: "Seguir assim",
     hint: "O plano e as sub-issues saem da wip atrás da base; a sessão de integração resolve o conflito no fim.",
   },
+  incluir: {
+    label: "Incluir (replanejar)",
+    hint: "Nova sessão de plano, que inclui a sub-issue; o plano volta para sua aprovação.",
+  },
+  ignorar: { label: "Ignorar", hint: "Segue sem ela." },
+  fechar: {
+    label: "Fechar a issue",
+    hint: "O hub fecha a sub-issue no GitHub como não planejada; a integração deixa de esperar por ela.",
+  },
 };
+
+/** Texto e explicação de uma resposta que muda conforme o pedido (#444). */
+const ORIGIN_OPTION_TEXT: Partial<Record<`${EpicDecisionOrigin}:${string}`, { label: string; hint: string }>> = {
+  "proposta_falhou:tentar_de_novo": {
+    label: "Tentar de novo",
+    hint: "O hub cria de novo as issues que faltam e as põe no plano. Corrija antes o motivo (permissão, token).",
+  },
+  "proposta_falhou:ignorar": {
+    label: "Ignorar",
+    hint: "Segue sem as propostas que falharam: elas saem do plano, e o que dependia delas deixa de esperar.",
+  },
+  "issue_fora_do_plano:ignorar": {
+    label: "Ignorar nesta execução",
+    hint: "A sub-issue fica aberta, fora do plano, e a integração não espera por ela.",
+  },
+};
+
+/** Texto e explicação da resposta `option` ao pedido de `origin`. */
+export function optionText(origin: EpicDecisionOrigin, option: string): { label: string; hint: string } {
+  return ORIGIN_OPTION_TEXT[`${origin}:${option}`] ?? OPTION_TEXT[option] ?? { label: option, hint: "" };
+}
 
 /** Sub-issues mescladas / total no plano. */
 export function mergedCount(nodes: EpicNode[]): [number, number] {
   return [nodes.filter((n) => n.state === "mesclada").length, nodes.length];
 }
 
-/** As linhas que o PR do épico leva no corpo (uma por sub-issue mesclada e a do épico). */
-export function closesLines(run: Pick<EpicRun, "epic">, nodes: EpicNode[]): string[] {
+/**
+ * As linhas que o PR do épico leva no corpo: uma por sub-issue mesclada, a
+ * da original dividida que saiu do plano (#444: as partes entregam o escopo
+ * dela) e a do épico.
+ */
+export function closesLines(
+  run: Pick<EpicRun, "epic">,
+  nodes: EpicNode[],
+  plan?: Pick<EpicPlan, "nodes" | "proposals"> | null,
+): string[] {
+  const merged = nodes.filter((n) => n.state === "mesclada").map((n) => n.number);
+  // A original dividida fecha só com todas as partes criadas (#444).
+  const parts = (plan?.proposals ?? []).filter((p) => p.kind === "dividir" && !p.keep_original && p.from !== null);
+  const divided = parts
+    .map((p) => p.from as number)
+    .filter((f) => parts.every((p) => p.from !== f || p.issue !== null))
+    .filter((f) => !merged.includes(f) && !plan!.nodes.some((n) => n.number === f));
   return [
-    ...nodes
-      .filter((n) => n.state === "mesclada")
-      .map((n) => n.number)
-      .sort((a, b) => a - b)
-      .map((n) => `Closes #${n}`),
+    ...merged.sort((a, b) => a - b).map((n) => `Closes #${n}`),
+    ...[...new Set(divided)].sort((a, b) => a - b).map((n) => `Closes #${n}`),
     `Closes #${run.epic}`,
   ];
 }
@@ -377,4 +457,47 @@ export function projectNameOf(
 ): string {
   const p = projects.find((x) => x.project.gh_owner === run.owner && x.project.gh_repo === run.repo)?.project;
   return p?.name || `${run.owner}/${run.repo}`;
+}
+
+/** O estado de um bloqueante fora do épico (#441), para a pessoa. */
+export const EXTERNAL_STATE_TEXT: Record<EpicExternalBlocker["state"], string> = {
+  ready: "pronta",
+  pending: "aberta",
+  unknown: "fora do espelho do hub",
+};
+
+/**
+ * O que um nó do plano ainda espera (#441): os bloqueantes do épico que
+ * faltam mesclar (`internal`) e os de fora dele que ainda não estão prontos
+ * (`external`). Bloqueante de fora sem a descrição do hub (hub anterior à
+ * #441) fica em `internal`, como antes: só o número.
+ */
+export function nodeWaits(
+  plan: EpicPlan,
+  nodes: readonly EpicNode[],
+  external: readonly EpicExternalBlocker[],
+  number: number,
+): { internal: number[]; external: EpicExternalBlocker[] } {
+  const inPlan = new Set(plan.nodes.map((n) => n.number));
+  const merged = new Set(nodes.filter((n) => n.state === "mesclada").map((n) => n.number));
+  const info = new Map(external.map((b) => [b.number, b]));
+  const deps = blockersOf(plan).get(number) ?? [];
+  const internal: number[] = [];
+  const out: EpicExternalBlocker[] = [];
+  for (const d of deps) {
+    if (inPlan.has(d)) {
+      if (!merged.has(d)) internal.push(d);
+      continue;
+    }
+    const b = info.get(d);
+    if (!b) internal.push(d);
+    else if (b.state !== "ready") out.push(b);
+  }
+  return { internal, external: out };
+}
+
+/** "#4 (épico #20), aberta": o bloqueante fora do épico numa linha. */
+export function externalText(b: EpicExternalBlocker): string {
+  const epic = b.parent !== null ? ` (épico #${b.parent})` : "";
+  return `#${b.number}${epic}, ${EXTERNAL_STATE_TEXT[b.state]}`;
 }

@@ -131,7 +131,9 @@ pub(crate) use ct_http::{bearer_ok, unauthorized};
 /// envia o outbox ao hub na hora, que relê os PRs do projeto.
 /// 2.35 (#422): o `sync.now` de projeto Jira envia o outbox ao hub antes de
 /// responder, com `hub_sent` e `hub_error` no `ProjectSync`.
-pub const PROTOCOL_VERSION: &str = "2.35";
+/// 2.36 (#442): texto no `session.continue` também na sessão de plano da
+/// execução de épico (o pedido de outro plano do hub).
+pub const PROTOCOL_VERSION: &str = "2.36";
 
 #[derive(Clone)]
 pub struct AppState {

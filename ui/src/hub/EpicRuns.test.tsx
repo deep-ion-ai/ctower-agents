@@ -6,7 +6,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { App } from "../App";
 import { FakeDaemonApi } from "../api/fake";
-import type { EpicNode, EpicPlan, EpicRun, EpicRunView, HubEnv } from "../protocol/hub-gen";
+import type { EpicNode, EpicPlan, EpicProposal, EpicRun, EpicRunView, HubEnv } from "../protocol/hub-gen";
 import { dashboard, envInfo, hubEnv, hubInfo, hubProject, hubProjectView, hubStatus, HUB_DASHBOARD } from "../test/fixtures";
 
 const NOW = Date.now();
@@ -38,6 +38,27 @@ function run(r: Partial<EpicRun> = {}): EpicRun {
   };
 }
 
+function proposal(p: Partial<EpicProposal> = {}): EpicProposal {
+  return {
+    kind: "nova",
+    title: "Proposta",
+    body: "",
+    from: null,
+    keep_original: false,
+    model: "sonnet",
+    effort: null,
+    areas: [],
+    blocked_by: [],
+    blocks: [],
+    position: 3,
+    reason: "faltou",
+    issue: null,
+    error: null,
+    ignored: false,
+    ...p,
+  };
+}
+
 const PLAN: EpicPlan = {
   run_id: 7,
   version: 1,
@@ -57,7 +78,7 @@ const PLAN: EpicPlan = {
     { number: 124, position: 2, model: "opus", effort: "high", areas: ["web/checkout/**"], reason: "", fingerprint: null },
   ],
   edges: [{ number: 124, blocker: 121, reason: "usa o modelo", source: "analysis" }],
-  proposals: [{ kind: "nova", title: "Estorno", body: "", from: null }],
+  proposals: [proposal({ title: "Estorno" })],
   session_id: "s-plano",
   created_at: NOW,
   approved_at: null,
@@ -88,6 +109,7 @@ function view(v: Partial<EpicRunView> = {}): EpicRunView {
     run: run(),
     plan: PLAN,
     approved: null,
+    preview: null,
     nodes: [],
     decisions: [],
     events: [],
@@ -96,6 +118,8 @@ function view(v: Partial<EpicRunView> = {}): EpicRunView {
     epic_pr: null,
     log: [],
     cycle_error: null,
+    external: [],
+    external_stop: [],
     ...v,
   };
 }
@@ -117,6 +141,7 @@ function desktop(v: EpicRunView, envs: HubEnv[] = [hubEnv()]) {
     .onHub("hub.epic_run.decide", {})
     .onHub("hub.epic_run.handback", node(124, "em_pr"))
     .onHub("hub.epic_run.pause", run({ status: "pausado" }))
+    .onHub("hub.epic_run.replan", run({ status: "replanejando" }))
     .onHub("hub.epic_run.cancel", run({ status: "cancelado" }))
     .onHub("hub.epic_run.set_code_review", run({ status: "executando", code_review: true }));
   const { unmount } = render(<App api={api} initial={{ name: "hub", section: "epic-runs", run: v.run.id }} />);
@@ -201,6 +226,97 @@ test("aprovação: nó sem modelo trava o Aprovar", async () => {
   expect(await within(panel).findByRole("button", { name: "Aprovar e executar" })).toBeDisabled();
 });
 
+test("aprovação (#444): as propostas entram nas ondas como nós provisórios, com modelo editável", async () => {
+  // A divisão da #124 em duas partes; a primeira espera a #121, a segunda a
+  // primeira. A #124 sai do plano.
+  const parts = [
+    proposal({ kind: "dividir", from: 124, title: "Pagamento: API", position: 2 }),
+    proposal({ kind: "dividir", from: 124, title: "Pagamento: tela", position: 2, model: null }),
+  ];
+  const plan: EpicPlan = { ...PLAN, proposals: parts };
+  const preview: EpicPlan = {
+    ...plan,
+    nodes: [
+      PLAN.nodes[0],
+      PLAN.nodes[1],
+      { number: -1, position: 2, model: "sonnet", effort: null, areas: [], reason: "", fingerprint: null },
+      { number: -2, position: 3, model: null, effort: null, areas: [], reason: "", fingerprint: null },
+    ],
+    edges: [
+      { number: -1, blocker: 121, reason: "", source: "analysis" },
+      { number: -2, blocker: -1, reason: "", source: "analysis" },
+    ],
+  };
+  const { api, user } = desktop(view({ plan, preview }));
+  const panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  const waves = await within(panel).findByRole("list", { name: "Ondas do plano" });
+  expect(within(waves).queryByRole("article", { name: "#124" })).not.toBeInTheDocument();
+  const w2 = within(waves).getByRole("listitem", { name: "Onda 2" });
+  const api1 = within(w2).getByRole("article", { name: "Proposta Pagamento: API" });
+  expect(api1).toHaveTextContent("divide #124");
+  expect(api1).toHaveTextContent("Depois de #121");
+  const w3 = within(waves).getByRole("listitem", { name: "Onda 3" });
+  expect(within(w3).getByRole("article", { name: "Proposta Pagamento: tela" })).toHaveTextContent(
+    'Depois de "Pagamento: API"',
+  );
+  const props = within(panel).getByRole("region", { name: "Propostas da sessão de plano" });
+  expect(props).toHaveTextContent("a #124 sai do plano; quem dependia dela espera as partes");
+  // A parte sem modelo trava o Aprovar até escolher um.
+  expect(within(panel).getByRole("button", { name: "Aprovar e executar" })).toBeDisabled();
+  await user.selectOptions(within(panel).getByLabelText('Modelo de "Pagamento: tela"'), "haiku");
+  await waitFor(() => expect(api.hubCallsTo("hub.epic_run.set_node")).toHaveLength(1));
+  expect(api.hubCallsTo("hub.epic_run.set_node")[0].params).toEqual({
+    run_id: 7,
+    number: -2,
+    model: "haiku",
+    effort: null,
+  });
+});
+
+test("execução (#444): proposta sem issue aparece no plano, e os pedidos novos têm o texto da origem", async () => {
+  const plan: EpicPlan = {
+    ...PLAN,
+    state: "aprovado",
+    nodes: [...PLAN.nodes, { number: -1, position: 3, model: "sonnet", effort: null, areas: [], reason: "", fingerprint: null }],
+    edges: [...PLAN.edges, { number: -1, blocker: 124, reason: "", source: "analysis" }],
+    proposals: [proposal({ title: "Estorno", error: "403 sem permissão" })],
+  };
+  const decision = (id: number, number: number | null, origin: "proposta_falhou" | "issue_fora_do_plano", options: string[]) => ({
+    id,
+    run_id: 7,
+    number,
+    origin,
+    text: `pedido ${id}`,
+    options,
+    answer: null,
+    created_at: NOW,
+    answered_at: null,
+    answered_by: null,
+  });
+  const v = view({
+    run: run({ status: "executando", plan_version: 1 }),
+    plan,
+    nodes: [node(121, "mesclada"), node(122, "pendente"), node(124, "pendente")],
+    decisions: [
+      decision(1, null, "proposta_falhou", ["tentar_de_novo", "ignorar", "replanejar"]),
+      decision(2, 130, "issue_fora_do_plano", ["incluir", "ignorar", "fechar"]),
+    ],
+  });
+  const { api, user } = desktop(v);
+  const panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  const card = await within(panel).findByRole("article", { name: "Proposta Estorno" });
+  expect(card).toHaveTextContent("nova");
+  expect(card).toHaveTextContent("A criação da issue falhou: 403 sem permissão");
+  const queue = within(panel).getByRole("region", { name: "Decisões pendentes" });
+  expect(queue).toHaveTextContent("uma proposta do plano ficou sem a issue");
+  expect(queue).toHaveTextContent("sub-issue aberta do épico fora do plano");
+  expect(within(queue).getByRole("button", { name: /Ignorar nesta execução/ })).toBeInTheDocument();
+  expect(within(queue).getByRole("button", { name: /Incluir \(replanejar\)/ })).toBeInTheDocument();
+  await user.click(within(queue).getByRole("button", { name: /Fechar a issue/ }));
+  await waitFor(() => expect(api.hubCallsTo("hub.epic_run.decide")).toHaveLength(1));
+  expect(api.hubCallsTo("hub.epic_run.decide")[0].params).toEqual({ decision_id: 2, answer: "fechar" });
+});
+
 test("execução: decisões com as opções, aguardar com bloqueante, devolver ao motor e pausar", async () => {
   const approved = { ...PLAN, state: "aprovado" as const };
   const v = view({
@@ -261,6 +377,73 @@ test("execução: decisões com as opções, aguardar com bloqueante, devolver a
 
   await user.click(within(panel).getByRole("button", { name: "Pausar" }));
   await waitFor(() => expect(api.hubCallsTo("hub.epic_run.pause")).toHaveLength(1));
+});
+
+test("espera externa (#441): destaque no card, aviso do desconhecido e banner com as saídas", async () => {
+  const approved: EpicPlan = {
+    ...PLAN,
+    state: "aprovado",
+    edges: [
+      { number: 124, blocker: 121, reason: "usa o modelo", source: "analysis" },
+      { number: 124, blocker: 4, reason: "contrato", source: "manual" },
+      { number: 122, blocker: 8, reason: "outro", source: "manual" },
+    ],
+  };
+  const v = view({
+    run: run({ status: "executando", plan_version: 1 }),
+    plan: approved,
+    nodes: [node(121, "mesclada", { pr: 131 }), node(122, "pendente"), node(124, "pendente")],
+    external: [
+      {
+        number: 4,
+        item_ref: "acme/acme-web#4",
+        title: "Contrato da API",
+        parent: 20,
+        state: "pending",
+        url: "https://github.example/acme/acme-web/issues/4",
+        blocks: [124],
+      },
+      { number: 8, item_ref: "acme/acme-web#8", title: null, parent: null, state: "unknown", url: null, blocks: [122] },
+    ],
+    external_stop: [4, 8],
+  });
+  const { api, user } = desktop(v);
+  const panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  const card = await within(panel).findByRole("article", { name: "#124" });
+  // A #121 já mesclada não aparece como "aguarda".
+  expect(card).not.toHaveTextContent("aguarda #121");
+  const ext = within(card).getByRole("note", { name: "Fora do épico: #4" });
+  expect(ext).toHaveTextContent("fora do épico");
+  expect(ext).toHaveTextContent("Contrato da API · épico #20 · aberta");
+  expect(within(ext).getByRole("link", { name: "#4" })).toHaveAttribute(
+    "href",
+    "https://github.example/acme/acme-web/issues/4",
+  );
+  expect(ext).toHaveAttribute("data-tone", "attention");
+  const unknown = within(within(panel).getByRole("article", { name: "#122" })).getByRole("note", {
+    name: "Fora do épico: #8",
+  });
+  expect(unknown).toHaveAttribute("data-tone", "warn");
+  expect(unknown).toHaveTextContent("fora do espelho do hub");
+
+  const banner = within(panel).getByRole("status", { name: "Aguardando issue fora do épico" });
+  expect(banner).toHaveTextContent("#4 (épico #20), aberta; #8, fora do espelho do hub");
+  expect(within(banner).getByRole("link", { name: "Abrir #4" })).toBeInTheDocument();
+  await user.click(within(banner).getByRole("button", { name: "Replanejar sem a dependência" }));
+  await waitFor(() => expect(api.hubCallsTo("hub.epic_run.replan")).toHaveLength(1));
+  expect(api.hubCallsTo("hub.epic_run.replan")[0].params).toEqual({
+    run_id: 7,
+    reason: "remover a dependência de #4, #8, fora do épico",
+  });
+  await user.click(within(banner).getByRole("button", { name: "Pausar" }));
+  await waitFor(() => expect(api.hubCallsTo("hub.epic_run.pause")).toHaveLength(1));
+});
+
+test("espera externa (#441): sem parada, sem banner", async () => {
+  desktop(view({ run: run({ status: "executando", plan_version: 1 }), plan: { ...PLAN, state: "aprovado" } }));
+  const panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  await within(panel).findByRole("list", { name: "Sub-issues" });
+  expect(within(panel).queryByRole("status", { name: "Aguardando issue fora do épico" })).toBeNull();
 });
 
 test("motor travado (#395): faixa no topo e Log do motor com repetições e o já resolvido", async () => {
@@ -341,6 +524,42 @@ test("planejando: plano não gravado pede decisão e não fala em sessão em and
   await user.click(within(confirma).getByRole("button", { name: "Cancelar a execução" }));
   await waitFor(() => expect(api.hubCallsTo("hub.epic_run.cancel")).toHaveLength(1));
   expect(api.hubCallsTo("hub.epic_run.cancel")[0].params).toEqual({ run_id: 7 });
+});
+
+test("aprovação do plano: Cancelar com a confirmação na tela cancela a execução (#443)", async () => {
+  const { api, user } = desktop(view({ run: run({ status: "aguardando_aprovacao" }), plan: PLAN }));
+  const panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  await within(panel).findByRole("button", { name: "Aprovar e executar" });
+  await user.click(within(panel).getByRole("button", { name: "Cancelar" }));
+  // Só pede: nada é enviado antes de confirmar.
+  expect(api.hubCallsTo("hub.epic_run.cancel")).toHaveLength(0);
+  const confirma = within(panel).getByRole("group", { name: "Confirmar o cancelamento da execução" });
+  await user.click(within(confirma).getByRole("button", { name: "Cancelar a execução" }));
+  await waitFor(() => expect(api.hubCallsTo("hub.epic_run.cancel")).toHaveLength(1));
+  expect(api.hubCallsTo("hub.epic_run.cancel")[0].params).toEqual({ run_id: 7 });
+});
+
+test("aprovação: Abrir a sessão de plano vai ao terminal da sessão viva (#442)", async () => {
+  const { user } = desktop(view({ run: run({ env_id: "daemon-wsl", plan_session: "s-plano" }) }));
+  const panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  const open = await within(panel).findByRole("button", { name: "Abrir a sessão de plano" });
+  await waitFor(() => expect(open).toBeEnabled());
+  await user.click(open);
+  expect(await screen.findByRole("button", { name: "Terminal", description: "1 sessão" })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+});
+
+test("aprovação: sem a sessão de plano, sem o link; fora das conexões, desabilitado", async () => {
+  const { unmount } = desktop(view());
+  let panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  await within(panel).findByRole("button", { name: "Pedir outro plano" });
+  expect(within(panel).queryByRole("button", { name: "Abrir a sessão de plano" })).toBeNull();
+  unmount();
+  desktop(view({ run: run({ plan_session: "s-plano" }) }));
+  panel = await screen.findByRole("region", { name: "Execução de épicos" });
+  expect(await within(panel).findByRole("button", { name: "Abrir a sessão de plano" })).toBeDisabled();
 });
 
 test("execução: Abrir sessão desabilitado quando o ambiente da execução não está nas conexões", async () => {

@@ -130,12 +130,26 @@ crates/ct-core/, ui/src/**/*.tsx). Sub-issues com áreas sobrepostas não rodam 
 tempo, então seja específico;
 - a ordem sugerida de execução e uma justificativa curta.
 Se faltar uma sub-issue ou uma delas for grande demais, proponha em proposals (kind nova ou \
-dividir): não crie a issue.
+dividir): não crie a issue. Cada proposta entra no plano como as outras sub-issues, então \
+informe tudo: title e body da issue, model e effort, areas, blocked_by (cada um com number, \
+para uma issue que já existe, ou proposal, para outra proposta pelo índice em proposals, \
+0 = a primeira), blocks (as sub-issues do plano que esperam por ela, como num pré-requisito \
+que faltava), position (a posição na ordem, na escala de nodes: 0 = antes da primeira) e \
+reason. Na aprovação, o hub cria a issue e a põe no plano com esses dados.
+Para dividir, deixe a original em nodes e informe from em cada parte. Na aprovação, a \
+original sai do plano e quem dependia dela passa a depender de todas as partes; com \
+keep_original: true (igual em todas as partes), ela fica, para o que sobrar dela rodar \
+depois das partes. As partes não herdam os bloqueantes da original: informe os de cada uma.
 
-Grave o plano uma vez com a ferramenta epic_set_plan (uma entrada em nodes por sub-issue \
-aberta, na ordem sugerida, mais um resumo em summary) e encerre. Se o hub recusar (ciclo \
-de dependências, sub-issue fora do épico), corrija e grave de novo. O desenvolvedor aprova \
-ou pede outro plano.",
+Grave o plano com a ferramenta epic_set_plan (uma entrada em nodes por sub-issue aberta, \
+na ordem sugerida, mais um resumo em summary). Se o hub recusar (ciclo de dependências, \
+sub-issue fora do épico), corrija e grave de novo.
+
+Depois de gravar, não encerre a sessão: fique à disposição do desenvolvedor enquanto ele \
+revisa o plano. Ele pode perguntar aqui por que você escolheu uma ordem ou um modelo, ou \
+pedir um ajuste; para ajustar, grave o plano inteiro de novo com epic_set_plan, e cada \
+gravação vira uma versão nova para aprovar. O desenvolvedor aprova (o hub encerra esta \
+sessão) ou pede outro plano (o pedido chega aqui).",
         epic = v.epic_ref,
         title = v.epic_title,
         owner = v.owner,
@@ -143,6 +157,29 @@ ou pede outro plano.",
         wip = v.wip,
         models = CLAUDE_MODELS.join(", "),
         efforts = CLAUDE_EFFORTS.join(", "),
+    )
+}
+
+/// Tamanho máximo do motivo no pedido de outro plano: o `session.continue`
+/// aceita até 16 KB.
+const REPLAN_REASON_MAX_CHARS: usize = 4_000;
+
+/// O pedido de outro plano mandado à sessão de plano viva (#442), pelo
+/// `session.continue`. `reason` = o que o desenvolvedor escreveu (vazio =
+/// não informado). Numa linha só: o `session.continue` escreve no PTY sem
+/// bracketed paste, e a quebra de linha enviaria o texto pela metade.
+pub fn replan_request(epic_ref: &str, reason: &str) -> String {
+    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let reason = if reason.is_empty() {
+        "(não informado)".to_string()
+    } else {
+        reason.chars().take(REPLAN_REASON_MAX_CHARS).collect()
+    };
+    format!(
+        "Control Tower: o desenvolvedor pediu outro plano para o épico {epic_ref}. Motivo: \
+{reason}. Refaça o plano levando o pedido em conta e grave-o inteiro de novo com \
+epic_set_plan (todas as sub-issues abertas, não só as que mudaram): a gravação vira uma \
+versão nova para aprovar. Depois de gravar, continue à disposição, sem encerrar a sessão."
     )
 }
 
@@ -265,6 +302,51 @@ mod tests {
         }
         let vazio = plan_prompt(&vars(vec![], vec![]));
         assert!(vazio.contains("(nenhuma no espelho)") && vazio.contains("(nenhuma)"));
+    }
+
+    /// #444: a proposta leva os campos de um nó, e a divisão diz o que
+    /// acontece com a original.
+    #[test]
+    fn prompt_pede_a_proposta_completa() {
+        let p = plan_prompt(&vars(vec![], vec![]));
+        for s in [
+            "model e effort",
+            "blocked_by (cada um com number",
+            "proposal, para outra proposta pelo índice",
+            "blocks (as sub-issues do plano que esperam",
+            "position (a posição na ordem",
+            "deixe a original em nodes e informe from",
+            "keep_original: true",
+            "As partes não herdam os bloqueantes",
+        ] {
+            assert!(p.contains(s), "{s}\n{p}");
+        }
+    }
+
+    /// #442: depois de gravar, a sessão fica à disposição em vez de encerrar.
+    #[test]
+    fn prompt_pede_para_ficar_a_disposicao_depois_de_gravar() {
+        let p = plan_prompt(&vars(vec![], vec![]));
+        assert!(p.contains("não encerre a sessão"), "{p}");
+        assert!(p.contains("versão nova"), "{p}");
+        assert!(!p.contains("e encerre"), "{p}");
+    }
+
+    #[test]
+    fn pedido_de_outro_plano_traz_o_motivo() {
+        let r = replan_request("acme/acme-web#10", "  junte a 11\ne a 12 ");
+        assert!(!r.contains('\n'), "{r}");
+        for s in [
+            "acme/acme-web#10",
+            "Motivo: junte a 11 e a 12.",
+            "epic_set_plan",
+            "sem encerrar",
+        ] {
+            assert!(r.contains(s), "{s}\n{r}");
+        }
+        assert!(replan_request("x", " ").contains("Motivo: (não informado)"));
+        let longo = replan_request("x", &"a".repeat(20_000));
+        assert!(longo.len() < 16 * 1024, "{}", longo.len());
     }
 
     fn integ(code_review: bool) -> IntegrationVars {

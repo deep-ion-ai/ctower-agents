@@ -383,7 +383,8 @@ impl Sessions {
     /// retoma a sessão parada pelo limite real do plano (#183). Com `text`
     /// (#184): o pedido de correção ou de merge do piloto automático do hub,
     /// aceito só numa sessão autônoma (o work item tem o evento
-    /// [`crate::autonomy::AUTONOMY_SESSION`]), com no máximo
+    /// [`crate::autonomy::AUTONOMY_SESSION`]), de análise, de sub-issue ou de
+    /// plano da execução de épico (#442: o pedido de outro plano), com no máximo
     /// [`CONTINUE_TEXT_MAX_BYTES`] e sem caracteres de controle (fora quebra
     /// de linha e tabulação): o texto não manda teclas ao terminal. O texto
     /// não vai ao ledger, só o tamanho.
@@ -420,11 +421,16 @@ impl Sessions {
             .list_events_of_kind(s.work_item_id, crate::autonomy::AUTONOMY_SESSION)?
             .is_empty();
         // A sessão de análise do piloto (#215) recebe o pedido de reanálise;
-        // a da sub-issue da execução de épico (#298), o fechamento do PR.
-        if !autonomous && !self.is_analysis_session(s)? && !self.is_epic_run_session(s)? {
+        // a da sub-issue da execução de épico (#298), o fechamento do PR; a
+        // de plano da execução (#442), o pedido de outro plano.
+        if !autonomous
+            && !self.is_analysis_session(s)?
+            && !self.is_epic_run_session(s)?
+            && self.epic_plan_of(s)?.is_none()
+        {
             return Err(SessionsError::Invalid(format!(
-                "sessão {}: texto no session.continue só numa sessão autônoma, de análise ou \
-                 da execução de épico",
+                "sessão {}: texto no session.continue só numa sessão autônoma, de análise, \
+                 de plano ou da execução de épico",
                 s.id
             )));
         }
