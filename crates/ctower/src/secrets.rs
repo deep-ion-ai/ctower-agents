@@ -5,6 +5,10 @@
 //! `ctower secret get NOME` (#165), dentro de uma sessão: o valor atual de
 //! um secret ou variável para o projeto da sessão, pedido ao ctowerd com o
 //! token da sessão (`CTOWER_SESSION_TOKEN`).
+//!
+//! `ctower secret list [--json]` (#454), dentro de uma sessão: os metadados
+//! das entradas que valem para a sessão (nome, tipo, escopo, data), nunca os
+//! valores.
 
 use ct_sessions::Dirs;
 use serde_json::Value;
@@ -44,6 +48,88 @@ pub fn get(name: &str) -> i32 {
     }
 }
 
+/// `ctower secret list [--json]`: uma linha por entrada (nome, tipo, escopo e
+/// data da última mudança) ou, com `json`, a lista em JSON. Nunca valores.
+/// Sem entrega do hub ainda: lista vazia, com aviso no stderr. Erros no
+/// stderr com saída `1` (fora de uma sessão, token recusado, daemon fora do
+/// ar, cache ilegível).
+pub fn list(json: bool) -> i32 {
+    let body = match session_post("/session/secrets", &serde_json::json!({}), GET_TIMEOUT) {
+        Ok(b) => b,
+        Err((_, e)) => {
+            eprintln!("ctower secret list: {e}");
+            return 1;
+        }
+    };
+    let v: Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("ctower secret list: resposta inválida do ctowerd: {e}");
+            return 1;
+        }
+    };
+    if v["delivered"] == false {
+        eprintln!(
+            "ctower secret list: o ambiente ainda não recebeu entrega do hub; nenhuma entrada"
+        );
+    }
+    let entries = v["entries"].as_array().cloned().unwrap_or_default();
+    if json {
+        println!("{}", Value::Array(entries));
+        return 0;
+    }
+    for line in list_lines(&entries) {
+        println!("{line}");
+    }
+    0
+}
+
+/// Linhas da lista, com as colunas alinhadas.
+fn list_lines(entries: &[Value]) -> Vec<String> {
+    let rows: Vec<[String; 4]> = entries
+        .iter()
+        .map(|e| {
+            let kind = match e["kind"].as_str() {
+                Some("secret") => "secret",
+                Some("variable") => "variável",
+                _ => "?",
+            };
+            let scope = match e["scope"].as_str() {
+                Some("project") => "projeto",
+                Some("global") => "global",
+                _ => "?",
+            };
+            let date = e["updated_at"].as_i64().map_or("-".to_string(), date_of);
+            [
+                e["name"].as_str().unwrap_or("?").to_string(),
+                kind.to_string(),
+                scope.to_string(),
+                date,
+            ]
+        })
+        .collect();
+    let width = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
+    let (w0, w1, w2) = (width(0), width(1), width(2));
+    let pad = |s: &str, w: usize| format!("{s}{}", " ".repeat(w - s.chars().count()));
+    rows.iter()
+        .map(|r| {
+            format!(
+                "{}  {}  {}  {}",
+                pad(&r[0], w0),
+                pad(&r[1], w1),
+                pad(&r[2], w2),
+                r[3]
+            )
+        })
+        .collect()
+}
+
+/// `AAAA-MM-DD` em UTC de um instante em ms.
+fn date_of(ms: i64) -> String {
+    let (y, m, d) = ct_core::civil_from_days(ms.div_euclid(86_400_000));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 fn fetch(name: &str) -> Result<String, (i32, String)> {
     session_post(
         "/session/secret",
@@ -54,7 +140,7 @@ fn fetch(name: &str) -> Result<String, (i32, String)> {
 
 /// `POST <CTOWER_URL><path>` com o token da sessão (`CTOWER_SESSION_TOKEN`):
 /// o corpo da resposta, ou `(código de saída, mensagem)`; 400 e 404 dão
-/// [`NOT_FOUND_EXIT`].
+/// [`NOT_FOUND_EXIT`] (o `secret list` sai com `1` em qualquer erro).
 fn session_post(path: &str, body: &Value, timeout: Duration) -> Result<String, (i32, String)> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
     let token = env(ct_sessions::SESSION_TOKEN_ENV).ok_or_else(|| {

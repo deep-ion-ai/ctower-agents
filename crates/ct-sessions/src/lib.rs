@@ -43,7 +43,10 @@ pub use recovery::{
     recoverable_sessions, work_item_concluded, ArchivedItem, RecoveryItem, RESUME_PROMPT,
 };
 pub use remote::{RemoteControlEnable, RemoteControlStatus};
-pub use secrets::{cached_secret, SecretGetError, SessionMask, SESSION_TOKEN_ENV};
+pub use secrets::{
+    cached_secret, SecretGetError, SecretList, SecretListEntry, SecretListScope, SessionMask,
+    SESSION_TOKEN_ENV,
+};
 pub use shell::{Shell, SHELL_LIMIT};
 pub use transcript_view::{ContextUsage, TranscriptEntry, TranscriptSource, TranscriptTail};
 pub use transcripts::TranscriptIntegrity;
@@ -199,6 +202,9 @@ struct Inner {
     masks: Lock<HashMap<String, secrets::SessionMask>>,
     /// Token de cada sessão viva (#165) → id da sessão, só em memória.
     session_tokens: Lock<HashMap<String, String>>,
+    /// Nomes das entradas do hub que foram para o ambiente do processo de
+    /// cada sessão viva, no spawn (#454), só em memória.
+    injected: Lock<HashMap<String, Vec<String>>>,
     /// Shells livres vivos (#428), só em memória.
     shells: Lock<HashMap<String, shell::LiveShell>>,
     /// Fontes e token de cada conexão (Jira, GitLab, GitHub), em cache: o
@@ -260,6 +266,7 @@ impl Sessions {
                 killed: Lock::new(HashSet::new()),
                 masks: Lock::new(HashMap::new()),
                 session_tokens: Lock::new(HashMap::new()),
+                injected: Lock::new(HashMap::new()),
                 shells: Lock::new(HashMap::new()),
                 release_start: Lock::new(()),
                 human_input: Lock::new(HashMap::new()),

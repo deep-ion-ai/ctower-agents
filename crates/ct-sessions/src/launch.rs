@@ -589,7 +589,7 @@ impl Sessions {
         let docs_line = [
             release.then(|| crate::release::RELEASE_LIMITS.to_string()),
             docs.instruction(),
-            crate::secrets::agent_instruction(&secrets.names()),
+            crate::secrets::agent_instruction(&secrets.names(), self.hub_linked()),
             autonomy,
         ]
         .into_iter()
@@ -706,6 +706,7 @@ impl Sessions {
             self.epic_unresolved(project, wi, &session.id, reason)?;
         }
         self.set_session_token(&session_token, &session.id);
+        self.set_injected(&session.id, secrets.injected);
         let spawned = self.spawn_pty(SpawnSpec {
             program,
             args,
@@ -1687,10 +1688,14 @@ mod tests {
             "Regras do projeto demo (versão 7, Control Tower):\nBranch exatamente PROJ-NNNN.";
         let epico =
             "Regras do épico deep-ion-ai/demo#40 (versão 3, Control Tower):\nSó toque o openapi.yaml.";
+        // O ambiente puxou a configuração do hub: a instrução dos secrets
+        // vem depois das regras, mesmo sem nada injetado (#454).
+        let secrets = crate::secrets::agent_instruction(&[], true).unwrap();
+        let so_projeto = format!("{projeto}\n\n{secrets}");
 
         let sub = env.sessions.start(env.request(41, "Sub")).unwrap();
         let out = env.wait_fake_output(&sub.id);
-        let want = format!("{projeto}\n\n{epico}");
+        let want = format!("{projeto}\n\n{epico}\n\n{secrets}");
         assert_eq!(appended(&sub).as_deref(), Some(want.as_str()));
         assert!(
             out.contains(&format!("--append-system-prompt\n{want}\n")),
@@ -1703,12 +1708,12 @@ mod tests {
         assert_eq!(appended(&ep).as_deref(), Some(want.as_str()));
 
         let solta = env.sessions.start(env.request(42, "Solta")).unwrap();
-        assert_eq!(appended(&solta).as_deref(), Some(projeto));
+        assert_eq!(appended(&solta).as_deref(), Some(so_projeto.as_str()));
         let p = env
             .sessions
             .start_project(env.project_id, "planejar", None, &AgentOptions::default())
             .unwrap();
-        assert_eq!(appended(&p).as_deref(), Some(projeto));
+        assert_eq!(appended(&p).as_deref(), Some(so_projeto.as_str()));
 
         // Fora do espelho (#143): as do projeto, o aviso de épico não
         // resolvido e, com o modo subagents, a instrução do modo por último.
@@ -2019,10 +2024,13 @@ mod tests {
         env.wait_fake_output(&s.id);
         assert_eq!(
             appended(&s).unwrap(),
-            "Regras do épico PROJ-5014 (versão 2, Control Tower):\n\
-             Avise se a demanda for só de frontend."
+            format!(
+                "Regras do épico PROJ-5014 (versão 2, Control Tower):\n\
+                 Avise se a demanda for só de frontend.\n\n{}",
+                crate::secrets::agent_instruction(&[], true).unwrap()
+            )
         );
-        // Sem regras em nenhum escopo: nada de --append-system-prompt.
+        // Sem regras em nenhum escopo: só a instrução dos secrets do hub.
         env.assign_with_rules(
             ct_core::TrackerConfig::Github(Default::default()),
             ct_core::ForgeConfig::Github(Default::default()),
@@ -2031,7 +2039,7 @@ mod tests {
             Default::default(),
         );
         let s = env.sessions.start(env.request(5450, "Tela")).unwrap();
-        assert_eq!(appended(&s), None);
+        assert_eq!(appended(&s), crate::secrets::agent_instruction(&[], true));
     }
 
     #[test]

@@ -239,3 +239,108 @@ fn git_credential_outro_host_sai_calado_e_falha_diz_o_motivo() {
             .stdout("");
     }
 }
+
+// ---- `ctower secret list` (#454) ----
+
+const LISTA: &str = r#"{"delivered":true,"entries":[
+  {"name":"ACME_API_TOKEN","kind":"secret","scope":"project","updated_at":1796904000000,"injected":true},
+  {"name":"ACME_BASE_URL","kind":"variable","scope":"global","updated_at":null,"injected":false}
+]}"#;
+
+#[test]
+fn secret_list_mostra_nome_tipo_escopo_e_data() {
+    let (url, h) = fake_daemon("200 OK", LISTA);
+    secret_get()
+        .env("CTOWER_URL", &url)
+        .env("CTOWER_SESSION_TOKEN", "token-da-sessao")
+        .args(["secret", "list"])
+        .assert()
+        .success()
+        .stdout(
+            "ACME_API_TOKEN  secret    projeto  2026-12-10\n\
+             ACME_BASE_URL   variável  global   -\n",
+        )
+        .stderr("");
+    let req = h.join().unwrap();
+    assert!(req.starts_with("POST /session/secrets "), "{req}");
+    assert!(
+        req.to_ascii_lowercase()
+            .contains("authorization: bearer token-da-sessao"),
+        "{req}"
+    );
+}
+
+#[test]
+fn secret_list_json_traz_injected() {
+    let (url, h) = fake_daemon("200 OK", LISTA);
+    let out = secret_get()
+        .env("CTOWER_URL", &url)
+        .env("CTOWER_SESSION_TOKEN", "t")
+        .args(["secret", "list", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    h.join().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v[0]["name"], "ACME_API_TOKEN");
+    assert_eq!(v[0]["kind"], "secret");
+    assert_eq!(v[0]["scope"], "project");
+    assert_eq!(v[0]["updated_at"], 1_796_904_000_000_i64);
+    assert_eq!(v[0]["injected"], true);
+    assert_eq!(v[1]["injected"], false);
+    assert!(v[1]["updated_at"].is_null());
+}
+
+#[test]
+fn secret_list_sem_entrega_sai_vazia_com_aviso() {
+    let (url, h) = fake_daemon("200 OK", r#"{"delivered":false,"entries":[]}"#);
+    secret_get()
+        .env("CTOWER_URL", &url)
+        .env("CTOWER_SESSION_TOKEN", "t")
+        .args(["secret", "list"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(contains("ainda não recebeu entrega do hub"));
+    h.join().unwrap();
+}
+
+#[test]
+fn secret_list_erros_saem_com_1() {
+    // Token recusado (outra sessão ou encerrada): 1.
+    let (url, h) = fake_daemon(
+        "401 Unauthorized",
+        "token de sessão inválido ou de uma sessão encerrada",
+    );
+    secret_get()
+        .env("CTOWER_URL", &url)
+        .env("CTOWER_SESSION_TOKEN", "t")
+        .args(["secret", "list"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("sessão encerrada"));
+    h.join().unwrap();
+    // Fora de uma sessão: 1, sem chamar o daemon.
+    secret_get()
+        .env("CTOWER_URL", "http://127.0.0.1:9")
+        .args(["secret", "list"])
+        .assert()
+        .code(1)
+        .stderr(contains("CTOWER_SESSION_TOKEN ausente"));
+    // Daemon fora do ar: 1.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    secret_get()
+        .env("CTOWER_URL", format!("http://127.0.0.1:{port}"))
+        .env("CTOWER_SESSION_TOKEN", "t")
+        .args(["secret", "list"])
+        .assert()
+        .code(1)
+        .stderr(contains("ctowerd fora do ar"));
+}
