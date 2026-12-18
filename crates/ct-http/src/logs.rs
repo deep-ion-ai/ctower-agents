@@ -1102,8 +1102,12 @@ mod tests {
     fn arquivo_diario_mascara_e_respeita_a_retencao() {
         let dir = tempfile::tempdir().unwrap();
         // Dias antigos que já estão na pasta; outro daemon e o .jsonl não contam.
+        // O tracing-appender poda pela data de criação, e o relógio do
+        // sistema de arquivos pode ser grosso (ext4: alguns ms): sem o
+        // intervalo, os três empatam e a ordem fica a do `read_dir`.
         for d in ["2020-01-01", "2020-01-02", "2020-01-03"] {
             fs::write(dir.path().join(format!("dd.{d}.log")), "velho\n").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(30));
         }
         fs::write(dir.path().join("outro.2020-01-01.log"), "x\n").unwrap();
         fs::write(dir.path().join("dd.jsonl"), "x\n").unwrap();
