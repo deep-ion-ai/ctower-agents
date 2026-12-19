@@ -1,6 +1,7 @@
 //! Servidor HTTP do daemon (spec §8, §9, §11): `/hooks`, `/hooks/permission` e `/mcp` com o token
 //! de hook, `/ws`, `/hub/sync`, `/cleanup/plan`, `/cleanup/run` e
-//! `/secrets/rotate-env-key` com o token de UI, `/session/secret` (#165) e
+//! `/secrets/rotate-env-key` com o token de UI, `/session/secret` (#165),
+//! `/session/secrets` (#454) e
 //! `/session/git-credential` (#334) com o token da sessão,
 //! `/healthz` sem autenticação. Com hub ligado, o daemon também mantém o
 //! canal reverso com ele (`hub_channel`, `/sync/channel`). O hub é outro
@@ -198,6 +199,7 @@ pub fn router(state: AppState) -> Router {
             post(env_secrets::rotate_env_key_http),
         )
         .route("/session/secret", post(env_secrets::session_secret_http))
+        .route("/session/secrets", post(env_secrets::session_secrets_http))
         .route(
             "/session/git-credential",
             post(env_secrets::session_git_credential_http),

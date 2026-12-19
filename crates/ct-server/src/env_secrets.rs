@@ -12,6 +12,8 @@
 //!
 //! `POST /session/secret` (#165): o valor atual de um secret para a sessão
 //! dona do token (`CTOWER_SESSION_TOKEN`), lido por `ctower secret get`.
+//! `POST /session/secrets` (#454): só os metadados das entradas que valem
+//! para a sessão (nunca os valores), lido por `ctower secret list`.
 //!
 //! A injeção no spawn e no resume (#166) fica no `ct-sessions`
 //! (`Sessions::session_secrets`), que lê o mesmo cache e resolve por projeto
@@ -134,6 +136,45 @@ pub(crate) async fn session_secret_http(
     let (code, msg) = match r {
         Ok(Ok(value)) => {
             let mut resp = value.into_response();
+            resp.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            return resp;
+        }
+        Ok(Err(e)) => (
+            match e {
+                SecretGetError::Unauthorized => StatusCode::UNAUTHORIZED,
+                SecretGetError::Invalid(_) => StatusCode::BAD_REQUEST,
+                SecretGetError::NotFound(_) => StatusCode::NOT_FOUND,
+                SecretGetError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            },
+            e.to_string(),
+        ),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    (code, msg).into_response()
+}
+
+/// `POST /session/secrets` com `Authorization: Bearer <token da sessão>`
+/// (#454). Responde `200` com `{"delivered": bool, "entries": [...]}`: por
+/// entrada, `name`, `kind`, `scope`, `updated_at` (ms ou `null`) e
+/// `injected`, nunca o valor. Sem entrega do hub ainda: `delivered = false`
+/// e lista vazia. A sessão vem só do token; `X-Ctower-Session` é ignorado.
+/// Erros: `401` token ausente ou inválido, `503` cache ilegível. O corpo do
+/// pedido é ignorado.
+pub(crate) async fn session_secrets_http(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(token) = ct_http::bearer_token(&headers) else {
+        return (StatusCode::UNAUTHORIZED, "token de sessão ausente").into_response();
+    };
+    let sessions = st.sessions.clone();
+    let r = tokio::task::spawn_blocking(move || sessions.session_secret_list(&token)).await;
+    let (code, msg) = match r {
+        Ok(Ok(list)) => {
+            let mut resp = axum::Json(list).into_response();
             resp.headers_mut().insert(
                 axum::http::header::CACHE_CONTROL,
                 axum::http::HeaderValue::from_static("no-store"),
@@ -290,10 +331,90 @@ mod tests {
     use ct_hub_store::{Hub, SharedHub};
     use ct_secrets::{Identity, Kind, Scope, SecretValue};
     use ct_sessions::test_support::FakeClaude;
+    use serde_json::json;
     use std::sync::Arc;
     use std::time::Duration;
 
     const DEMO: &str = "deep-ion-ai/demo";
+
+    /// Token da sessão (`CTOWER_SESSION_TOKEN`), do registro do agente falso.
+    fn session_token(srv: &Srv, session_id: &str) -> String {
+        srv.env
+            .wait_fake_output(session_id)
+            .lines()
+            .find_map(|l| l.strip_prefix("CTOWER_SESSION_TOKEN="))
+            .expect("sessão sem token")
+            .to_string()
+    }
+
+    /// `POST /session/secrets` (#454): só metadados, pelo token da sessão;
+    /// `X-Ctower-Session` não vale; sessão encerrada é recusada.
+    #[tokio::test]
+    async fn lista_da_sessao_pelo_token() {
+        let srv = Srv::new(FakeClaude::sleep(30));
+        let s = srv.env.sessions.start(srv.env.request(1, "A")).unwrap();
+        let tok = session_token(&srv, &s.id);
+        // Sem entrega ainda: lista vazia.
+        let (code, v) = srv
+            .post("/session/secrets", Some(&tok), &[], json!({}))
+            .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(v, json!({ "delivered": false, "entries": [] }));
+        srv.env.write_secrets_cache_kinds(&[
+            (None, "API_JWT", Kind::Secret, "jwt-global-aaaaaaaa"),
+            (
+                Some(DEMO),
+                "API_URL",
+                Kind::Variable,
+                "https://api.example.com",
+            ),
+            (
+                Some("acme/acme-web"),
+                "SO_OUTRO",
+                Kind::Secret,
+                "valor-de-outro",
+            ),
+            (None, "CTOWER_TOKEN", Kind::Secret, "reservado-xxxxxxxx"),
+        ]);
+        let (code, v) = srv
+            .post("/session/secrets", Some(&tok), &[], json!({}))
+            .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(v["delivered"], true);
+        assert_eq!(
+            v["entries"],
+            json!([
+                { "name": "API_JWT", "kind": "secret", "scope": "global",
+                  "updated_at": 1_796_904_000_000_i64, "injected": false },
+                { "name": "API_URL", "kind": "variable", "scope": "project",
+                  "updated_at": 1_796_904_000_000_i64, "injected": false },
+            ])
+        );
+        let text = v.to_string();
+        assert!(
+            !text.contains("jwt-") && !text.contains("api.example.com"),
+            "{text}"
+        );
+        // Sem token, token errado (mesmo com `X-Ctower-Session` certo): 401.
+        let (code, _) = srv.post("/session/secrets", None, &[], json!({})).await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+        let (code, _) = srv
+            .post(
+                "/session/secrets",
+                Some("token-de-outra-sessao"),
+                &[("x-ctower-session", &s.id)],
+                json!({}),
+            )
+            .await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+        // Sessão encerrada: o token deixa de valer.
+        srv.env.sessions.kill(&s.id).unwrap();
+        srv.env.wait_state(&s.id, ct_core::SessionState::Exited);
+        let (code, _) = srv
+            .post("/session/secrets", Some(&tok), &[], json!({}))
+            .await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+    }
 
     fn sender(srv: &Srv, url: &str, token: &str) -> Arc<HubSender> {
         Arc::new(HubSender::new(

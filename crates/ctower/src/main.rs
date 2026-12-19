@@ -113,6 +113,16 @@ enum SecretCmd {
         /// Nome do secret ou da variável.
         name: String,
     },
+    /// Lista os secrets e variáveis do hub que valem para a sessão agora
+    /// (globais e do projeto; o do projeto sobrepõe o global), inclusive os
+    /// criados depois do início da sessão: nome, tipo, escopo e data da
+    /// última mudança, nunca o valor. Leia o valor com `ctower secret get`.
+    List {
+        /// Saída em JSON (`name`, `kind`, `scope`, `updated_at` em ms ou
+        /// null, `injected`: se foi para o ambiente no início da sessão).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -216,6 +226,7 @@ fn main() {
         },
         Cmd::Secret { cmd } => match cmd {
             SecretCmd::Get { name } => secrets::get(&name),
+            SecretCmd::List { json } => secrets::list(json),
         },
         Cmd::GitCredential { op } => secrets::git_credential(&op),
         Cmd::Release { cmd } => release::run(cmd),

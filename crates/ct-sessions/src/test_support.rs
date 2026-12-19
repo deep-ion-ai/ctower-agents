@@ -248,7 +248,8 @@ impl TestEnv {
                 kind: *kind,
                 value: ct_secrets::SecretValue::new(*value),
                 rev: 1,
-                updated_at: 0,
+                // 2026-12-10T12:00Z, para a lista da sessão (#454).
+                updated_at: 1_796_904_000_000,
             })
             .collect();
         let b64 = ct_secrets::seal_delivery(1, entries, &cache.public_key().unwrap()).unwrap();
