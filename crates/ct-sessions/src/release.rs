@@ -354,6 +354,12 @@ mod tests {
                 .unwrap(),
             TOKEN
         );
+        // `ctower secret list` (#454): o secret da release aparece, e o
+        // `GH_TOKEN` do hub não foi com o próprio valor.
+        let list = env.sessions.session_secret_list(&tok).unwrap().entries;
+        let get = |n: &str| list.iter().find(|e| e.name == n).unwrap();
+        assert!(get("CT_RELEASE_GH_TOKEN").injected);
+        assert!(!get("GH_TOKEN").injected);
         env.sessions.kill(&s.id).unwrap();
         env.wait_state(&s.id, SessionState::Exited);
         // Encerrada, outra pode começar.
@@ -378,6 +384,10 @@ mod tests {
             env.sessions.session_secret(&tok, "CT_RELEASE_GH_TOKEN"),
             Err(crate::SecretGetError::NotFound(_))
         ));
+        // Nem aparece na lista (#454); o `GH_TOKEN` do hub, sim.
+        let list = env.sessions.session_secret_list(&tok).unwrap().entries;
+        assert!(!list.iter().any(|e| e.name == "CT_RELEASE_GH_TOKEN"));
+        assert!(list.iter().any(|e| e.name == "GH_TOKEN" && e.injected));
         // E não fala com as rotas da release.
         assert!(matches!(
             env.sessions.release_context(&tok),

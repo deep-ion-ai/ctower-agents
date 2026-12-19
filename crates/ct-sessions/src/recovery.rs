@@ -626,12 +626,13 @@ mod tests {
         let old = interrupted_with(&env, Some(&t), AgentOptions::default());
         assert!(old
             .launch_cmd
-            .contains(&"Regras do projeto demo (versão 1, Control Tower):\nantiga".to_string()));
+            .iter()
+            .any(|a| a.starts_with("Regras do projeto demo (versão 1, Control Tower):\nantiga\n")));
         env.assign_with_rules(gh.0, gh.1, false, 2, regras(2, "nova"));
         let new = env.sessions.resume(&old.id, None, false).unwrap();
         let out = env.wait_fake_output(&new.id);
         let want =
-            "--append-system-prompt\nRegras do projeto demo (versão 2, Control Tower):\nnova\n";
+            "--append-system-prompt\nRegras do projeto demo (versão 2, Control Tower):\nnova\n\nSecrets do hub";
         assert!(out.contains(want), "{out}");
         assert!(!out.contains("antiga"), "{out}");
         env.sessions.kill(&new.id).unwrap();

@@ -77,6 +77,21 @@
 //! - o system prompt da sessão com secrets ([`agent_instruction`]) orienta a
 //!   usar `$(ctower secret get NOME)` e a nunca imprimir o valor.
 //!
+//! ## Lista da sessão (#454)
+//!
+//! `ctower secret list` manda o mesmo token ao `POST /session/secrets`, que
+//! devolve só os metadados das entradas que valem para a sessão
+//! ([`Sessions::session_secret_list`]): nome, tipo, escopo, data da última
+//! mudança e se foi para o ambiente do processo no spawn. Nunca os valores,
+//! nem os das variáveis. A resolução e os filtros são os do spawn: globais
+//! mais as do projeto, sem os nomes reservados e sem o secret exclusivo da
+//! release fora da sessão de release. Lê o cache atual, então uma entrada
+//! criada no hub depois do spawn aparece depois do pull que a entregou.
+//!
+//! A instrução ao agente cita `ctower secret list` e entra também na sessão
+//! sem nada injetado, quando o ambiente está ligado a um hub
+//! ([`Sessions::hub_linked`]).
+//!
 //! ## Sessão do gestor (#219)
 //!
 //! A sessão do gestor de projetos (projeto sentinela `_ctower/gestor`) não
@@ -91,6 +106,7 @@ use ct_ledger::{Project, Session};
 use ct_proc::Secret;
 use ct_pty::{MaskSet, Zeroizing};
 use ct_secrets::{is_reserved_name, EnvCache, EnvSecrets, Kind, MIN_MASK_LEN};
+use serde::Serialize;
 use serde_json::json;
 use std::io::Read;
 
@@ -160,6 +176,40 @@ impl SessionMask {
 pub(crate) struct SessionSecrets {
     pub env: Vec<(String, String)>,
     pub mask: SessionMask,
+    /// Nomes das entradas do hub que foram para o ambiente com o próprio
+    /// valor (#454). Difere dos nomes de `env` só na sessão de release, em
+    /// que o `GH_TOKEN` é o token exclusivo, não a entrada do hub.
+    pub injected: Vec<String>,
+}
+
+/// Escopo de uma entrada na lista da sessão (#454).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretListScope {
+    /// Do projeto da sessão (sobrepõe uma global de mesmo nome).
+    Project,
+    Global,
+}
+
+/// Uma entrada de `ctower secret list` (#454): só metadados, nunca o valor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SecretListEntry {
+    pub name: String,
+    pub kind: Kind,
+    pub scope: SecretListScope,
+    /// Última mudança no hub (ms desde a época Unix); `None` em entradas
+    /// gravadas antes de o hub registrar a data.
+    pub updated_at: Option<i64>,
+    /// Foi para o ambiente do processo no spawn (com o valor de então).
+    pub injected: bool,
+}
+
+/// Resposta de [`Sessions::session_secret_list`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SecretList {
+    /// `false` = o ambiente ainda não recebeu entrega do hub (lista vazia).
+    pub delivered: bool,
+    pub entries: Vec<SecretListEntry>,
 }
 
 impl SessionSecrets {
@@ -169,20 +219,29 @@ impl SessionSecrets {
     }
 }
 
-/// Instrução ao agente de uma sessão que recebeu secrets ou variáveis do hub
-/// (#165). Só nomes, nunca valores. `None` = nada injetado.
-pub(crate) fn agent_instruction(names: &[&str]) -> Option<String> {
-    if names.is_empty() {
-        return None;
-    }
+/// Instrução ao agente sobre os secrets e variáveis do hub (#165, #454). Só
+/// nomes, nunca valores. `names`: os injetados no spawn; `linked`: o
+/// ambiente está ligado a um hub. `None` = nada injetado e ambiente sem hub.
+pub(crate) fn agent_instruction(names: &[&str], linked: bool) -> Option<String> {
+    let received = match names {
+        [] if !linked => return None,
+        [] => "esta sessão não recebeu secrets nem variáveis do hub no início, mas o ambiente \
+               está ligado a um hub e uma entrada pode ser criada durante a sessão."
+            .to_string(),
+        names => format!(
+            "esta sessão recebeu {} como variáveis de ambiente, com o valor do início da \
+             sessão. Um secret pode ser renovado no hub durante a sessão (um token que \
+             expira, por exemplo).",
+            names.join(", ")
+        ),
+    };
     Some(format!(
-        "Secrets do hub (Control Tower): esta sessão recebeu {} como variáveis de ambiente, \
-         com o valor do início da sessão. Um secret pode ser renovado no hub durante a sessão \
-         (um token que expira, por exemplo): dentro dos comandos, use $(ctower secret get NOME) \
-         em vez de $NOME para ler o valor atual. Nunca imprima, registre nem cite o valor de um \
-         secret (nada de echo, env, printenv ou set -x com ele); use-o só dentro do comando que \
-         precisa dele.",
-        names.join(", ")
+        "Secrets do hub (Control Tower): {received} Para ver as entradas que valem agora \
+         (nome, tipo, escopo e data, nunca o valor), inclusive as criadas depois do início da \
+         sessão, rode ctower secret list, em vez de env ou printenv. Dentro dos comandos, use \
+         $(ctower secret get NOME) em vez de $NOME para ler o valor atual. Nunca imprima, \
+         registre nem cite o valor de um secret (nada de echo, env, printenv ou set -x com \
+         ele); use-o só dentro do comando que precisa dele."
     ))
 }
 
@@ -240,6 +299,7 @@ impl Sessions {
         let none = || SessionSecrets {
             env: Vec::new(),
             mask: conn.clone(),
+            injected: Vec::new(),
         };
         let secrets = match self.env_cache().load() {
             Ok(Some(s)) => s,
@@ -258,9 +318,13 @@ impl Sessions {
             }
         };
         self.warn_if_stale(session_id);
-        let env = injected(&secrets, project, session_id, release);
+        let (env, injected) = injected(&secrets, project, session_id, release);
         let mask = mask_of(&secrets, project).union(&conn);
-        SessionSecrets { env, mask }
+        SessionSecrets {
+            env,
+            mask,
+            injected,
+        }
     }
 
     /// Mascaramento dos tokens das conexões do projeto (Jira e GitLab, #236;
@@ -304,12 +368,33 @@ impl Sessions {
             .insert(token.to_string(), session_id.to_string());
     }
 
-    /// Esquece o token da sessão (processo saiu ou spawn falhou).
+    /// Esquece o token da sessão (processo saiu ou spawn falhou) e os nomes
+    /// injetados nela.
     pub(crate) fn forget_session_token(&self, session_id: &str) {
         self.inner
             .session_tokens
             .lock()
             .retain(|_, s| s != session_id);
+        self.inner.injected.lock().remove(session_id);
+    }
+
+    /// Guarda (só em memória) os nomes injetados no spawn da sessão (#454).
+    pub(crate) fn set_injected(&self, session_id: &str, names: Vec<String>) {
+        self.inner
+            .injected
+            .lock()
+            .insert(session_id.to_string(), names);
+    }
+
+    /// O ambiente está ligado a um hub (#454): já houve pull da configuração
+    /// ou há cache de secrets entregue.
+    pub fn hub_linked(&self) -> bool {
+        self.ledger()
+            .hub_config_pulled_at()
+            .ok()
+            .flatten()
+            .is_some()
+            || self.config().dirs.secrets_cache_file().exists()
     }
 
     /// Sessão dona do token. Comparação em tempo constante com cada token
@@ -390,6 +475,68 @@ impl Sessions {
         }
         tracing::info!("secrets: {name} lido pela sessão {session_id}");
         Ok(entry.value.expose().to_string())
+    }
+
+    /// Entradas que valem para a sessão dona de `token` (#454), só com os
+    /// metadados: a resolução e os filtros do spawn (globais e do projeto,
+    /// o do projeto sobrepõe o global; no gestor, só as globais; sem nomes
+    /// reservados; o secret exclusivo da release só na sessão de release),
+    /// pelo cache atual. Sem entrega ainda: lista vazia com `delivered =
+    /// false`. Cache ilegível: [`SecretGetError::Unavailable`], com o mesmo
+    /// alerta do spawn.
+    pub fn session_secret_list(&self, token: &str) -> Result<SecretList, SecretGetError> {
+        let session_id = self
+            .session_of_token(token)
+            .ok_or(SecretGetError::Unauthorized)?;
+        let (project, wi) = {
+            let l = self.ledger();
+            l.get_session(&session_id)
+                .and_then(|s| l.get_work_item(s.work_item_id))
+                .and_then(|wi| Ok((l.get_project(wi.project_id)?, wi)))
+        }
+        .map_err(|e| SecretGetError::Unavailable(e.to_string()))?;
+        let secrets = match self.env_cache().load() {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                tracing::info!("secrets: sessão {session_id} listou as entradas (sem entrega)");
+                return Ok(SecretList {
+                    delivered: false,
+                    entries: Vec::new(),
+                });
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "secrets: cache do ambiente ilegível ({e}); lista não lida na sessão {session_id}"
+                );
+                self.notify(
+                    "alert",
+                    json!({ "kind": "secrets_unavailable", "session_id": session_id,
+                            "error": e.to_string() }),
+                );
+                return Err(SecretGetError::Unavailable(format!(
+                    "cache do ambiente ilegível: {e}"
+                )));
+            }
+        };
+        let injected = self
+            .inner
+            .injected
+            .lock()
+            .get(&session_id)
+            .cloned()
+            .unwrap_or_default();
+        let entries = list_entries(
+            &secrets,
+            &project,
+            crate::release::is_release_item(&wi),
+            &injected,
+        );
+        // Sem os nomes no log: só que a sessão listou.
+        tracing::info!("secrets: sessão {session_id} listou as entradas");
+        Ok(SecretList {
+            delivered: true,
+            entries,
+        })
     }
 
     /// Credencial do git para o `fetch` e o `push` da sessão dona de `token`
@@ -603,16 +750,46 @@ impl Sessions {
     }
 }
 
+/// Metadados das entradas que valem para a sessão (#454), na ordem do nome:
+/// a mesma resolução e os mesmos filtros de [`injected`], sem valores.
+fn list_entries(
+    secrets: &EnvSecrets,
+    project: &Project,
+    release: bool,
+    injected: &[String],
+) -> Vec<SecretListEntry> {
+    let reserved = project.release.reserved_secret();
+    secrets
+        .resolve(scope_of(project).as_deref())
+        .into_iter()
+        .filter(|(name, _)| !is_reserved_name(name))
+        .filter(|(name, _)| release || reserved.as_deref() != Some(name.as_str()))
+        .map(|(name, e)| SecretListEntry {
+            injected: injected.contains(&name),
+            kind: e.kind,
+            scope: match e.scope {
+                ct_secrets::Scope::Global => SecretListScope::Global,
+                ct_secrets::Scope::Project(_) => SecretListScope::Project,
+            },
+            updated_at: (e.updated_at > 0).then_some(e.updated_at),
+            name,
+        })
+        .collect()
+}
+
 /// (nome, valor) das entradas que vão para o ambiente da sessão: globais e
 /// do projeto, sem os nomes reservados (com aviso). O secret do token
 /// exclusivo da release (#204) só vai para a sessão de release, que o
 /// recebe também como `GH_TOKEN` (no lugar de um `GH_TOKEN` do hub).
+/// Também devolve os nomes das entradas do hub que foram com o próprio
+/// valor (#454): um `GH_TOKEN` do hub trocado pelo token da release não
+/// conta.
 fn injected(
     secrets: &EnvSecrets,
     project: &Project,
     session_id: &str,
     release: bool,
-) -> Vec<(String, String)> {
+) -> (Vec<(String, String)>, Vec<String>) {
     let key = scope_of(project);
     let reserved = project.release.reserved_secret();
     let mut env = Vec::new();
@@ -632,12 +809,16 @@ fn injected(
         }
         env.push((name, entry.value.expose().to_string()));
     }
+    let mut names: Vec<String> = env.iter().map(|(n, _)| n.clone()).collect();
     if let Some(t) = release_token {
         let name = GITHUB.token_env();
+        if reserved.as_deref() != Some(name) {
+            names.retain(|n| n != name);
+        }
         env.retain(|(n, _)| n != name);
         env.push((name.to_string(), t));
     }
-    env
+    (env, names)
 }
 
 /// Projeto (`owner/repo`) cujas entradas a sessão recebe além das globais.
@@ -848,7 +1029,123 @@ mod tests {
         assert!(!out.contains("jwt-do-projeto"), "{out}");
         env.sessions.kill(&s.id).unwrap();
         // Sem nada injetado, sem instrução.
-        assert!(agent_instruction(&[]).is_none());
+        assert!(agent_instruction(&[], false).is_none());
+    }
+
+    #[test]
+    fn lista_da_sessao_so_com_metadados() {
+        let env = TestEnv::new(FakeClaude::sleep(30));
+        cache_acme(&env);
+        let s = env.sessions.start(env.request(37, "Lista")).unwrap();
+        let tok = token_of(&env, &s.id);
+        let list = env.sessions.session_secret_list(&tok).unwrap();
+        assert!(list.delivered);
+        let resumo: Vec<_> = list
+            .entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.kind, e.scope, e.injected))
+            .collect();
+        // Projeto sobrepõe global; sem reservados nem os de outro projeto.
+        assert_eq!(
+            resumo,
+            vec![
+                ("API_JWT", Kind::Secret, SecretListScope::Project, true),
+                ("API_URL", Kind::Variable, SecretListScope::Project, true),
+                ("SO_GLOBAL", Kind::Secret, SecretListScope::Global, true),
+            ]
+        );
+        assert_eq!(list.entries[0].updated_at, Some(1_796_904_000_000));
+        // Nenhum valor, nem o da variável.
+        let json = serde_json::to_string(&list).unwrap();
+        for v in ["jwt-", "valor-", "api.example.com"] {
+            assert!(!json.contains(v), "{json}");
+        }
+        // Entrada criada no hub depois do spawn: aparece, não injetada.
+        env.write_secrets_cache_kinds(&[
+            (
+                Some("deep-ion-ai/demo"),
+                "API_JWT",
+                Kind::Secret,
+                "jwt-novo-dddddddd",
+            ),
+            (None, "NOVA", Kind::Variable, "valor-novo"),
+        ]);
+        let list = env.sessions.session_secret_list(&tok).unwrap().entries;
+        let resumo: Vec<_> = list.iter().map(|e| (e.name.as_str(), e.injected)).collect();
+        assert_eq!(resumo, vec![("API_JWT", true), ("NOVA", false)]);
+        // Token inválido e sessão encerrada: recusados.
+        for t in ["", "x"] {
+            assert!(matches!(
+                env.sessions.session_secret_list(t),
+                Err(SecretGetError::Unauthorized)
+            ));
+        }
+        env.sessions.kill(&s.id).unwrap();
+        env.wait_state(&s.id, SessionState::Exited);
+        assert!(matches!(
+            env.sessions.session_secret_list(&tok),
+            Err(SecretGetError::Unauthorized)
+        ));
+    }
+
+    #[test]
+    fn lista_do_gestor_so_com_as_globais() {
+        let env = TestEnv::new(FakeClaude::sleep(30));
+        cache_acme(&env);
+        let g = env
+            .sessions
+            .start_gestor(&GestorScope::Portfolio, "", None, &AgentOptions::default())
+            .unwrap();
+        let tok = token_of(&env, &g.id);
+        let list = env.sessions.session_secret_list(&tok).unwrap().entries;
+        let nomes: Vec<_> = list.iter().map(|e| (e.name.as_str(), e.scope)).collect();
+        assert_eq!(
+            nomes,
+            vec![
+                ("API_JWT", SecretListScope::Global),
+                ("SO_GLOBAL", SecretListScope::Global),
+            ]
+        );
+        env.sessions.kill(&g.id).unwrap();
+    }
+
+    #[test]
+    fn lista_sem_entrega_sai_vazia_e_cache_ilegivel_da_erro() {
+        let env = TestEnv::new(FakeClaude::sleep(30));
+        let s = env.sessions.start(env.request(38, "Sem entrega")).unwrap();
+        let tok = token_of(&env, &s.id);
+        let list = env.sessions.session_secret_list(&tok).unwrap();
+        assert!(!list.delivered && list.entries.is_empty());
+        cache_acme(&env);
+        std::fs::remove_file(env.cfg.dirs.env_key_file()).unwrap();
+        env.sessions.env_cache().ensure_key().unwrap();
+        match env.sessions.session_secret_list(&tok) {
+            Err(SecretGetError::Unavailable(m)) => {
+                assert!(m.contains("cache do ambiente ilegível"), "{m}")
+            }
+            r => panic!("{r:?}"),
+        }
+        env.sessions.kill(&s.id).unwrap();
+    }
+
+    #[test]
+    fn instrucao_cita_a_lista_e_vale_sem_nada_injetado_com_hub() {
+        // Ambiente ligado a um hub (entrega vazia): instrução sem nomes.
+        let env = TestEnv::new(FakeClaude::sleep(30));
+        env.write_secrets_cache(&[]);
+        assert!(env.sessions.hub_linked());
+        let s = env.sessions.start(env.request(39, "Vazia")).unwrap();
+        let out = env.wait_fake_output(&s.id);
+        assert!(out.contains("ctower secret list"), "{out}");
+        assert!(out.contains("não recebeu secrets nem variáveis"), "{out}");
+        env.sessions.kill(&s.id).unwrap();
+        // Com nomes, também cita a lista.
+        let i = agent_instruction(&["API_JWT"], true).unwrap();
+        assert!(
+            i.contains("ctower secret list") && i.contains("API_JWT"),
+            "{i}"
+        );
+        assert!(agent_instruction(&[], true).is_some());
     }
 
     /// Lê o scrollback até achar `needle`.
