@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.17.0](https://github.com/deep-ion-ai/ctower-agents/compare/v1.16.0...v1.17.0) (2026-12-19)
+
+
+### Features
+
+* **secrets,sessions:** ctower secret list com os metadados das entradas da sessão ([5e9865c](https://github.com/deep-ion-ai/ctower-agents/commit/5e9865cf7121341b000a0cb14981a130541c5e46)), closes [#454](https://github.com/deep-ion-ai/ctower-agents/issues/454)
+* **secrets,sessions:** listar os secrets e variáveis da sessão com ctower secret list ([c42b046](https://github.com/deep-ion-ai/ctower-agents/commit/c42b04625fab7609642e72259603135649001279))
+
 ## [1.16.0](https://github.com/deep-ion-ai/ctower-agents/compare/v1.15.0...v1.16.0) (2026-12-12)
 
 
