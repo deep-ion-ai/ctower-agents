@@ -250,12 +250,14 @@ impl AnalysisVars<'_> {
     }
 }
 
-/// A linha do corpo do PR que liga a issue: `Closes #12` no GitHub (só as
-/// palavras-chave em inglês fecham a issue, e o guarda-corpo exige essa
-/// forma) e a chave `ACME-123` no Jira.
+/// A linha do corpo do PR que liga a issue: `Closes #12` no GitHub e no
+/// GitLab (só as palavras-chave em inglês fecham a issue, e o guarda-corpo
+/// exige essa forma) e a chave `ACME-123` no Jira.
 fn closes_line(t: &TrackerRef, n: i64) -> String {
     match t.tracker {
-        TrackerConfig::Github(_) => format!("Closes {}", item_short(t, n)),
+        TrackerConfig::Github(_) | TrackerConfig::Gitlab(_) => {
+            format!("Closes {}", item_short(t, n))
+        }
         TrackerConfig::Jira(_) => item_short(t, n),
     }
 }

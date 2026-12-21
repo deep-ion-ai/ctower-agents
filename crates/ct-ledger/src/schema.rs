@@ -464,6 +464,23 @@ ALTER TABLE issue_cache ADD COLUMN body_hash TEXT;
 ALTER TABLE project ADD COLUMN previous_repos TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE project ADD COLUMN clone_dir TEXT;
 "#,
+    // 31: rastreador GitLab (épico #460): `tracker_kind` aceita `gitlab`.
+    // O SQLite não altera CHECK, e refazer `project` apagaria as filhas
+    // (ON DELETE CASCADE) com as chaves estrangeiras ligadas: o SQL da tabela
+    // é reescrito em `sqlite_master`, como a doc do SQLite ensina para
+    // afrouxar uma restrição ("Making Other Kinds Of Table Schema Changes").
+    // O `RESET` relê o esquema nesta conexão, e o DDL descartável muda o
+    // `schema_version` para as outras relerem.
+    r#"
+PRAGMA writable_schema = ON;
+UPDATE sqlite_master
+   SET sql = replace(sql, 'tracker_kind IN (''github'', ''jira'')',
+                     'tracker_kind IN (''github'', ''jira'', ''gitlab'')')
+ WHERE type = 'table' AND name = 'project';
+PRAGMA writable_schema = RESET;
+CREATE TABLE schema_bump_tracker_gitlab (x);
+DROP TABLE schema_bump_tracker_gitlab;
+"#,
 ];
 
 /// Aplica as migrações pendentes numa transação `IMMEDIATE`, relendo
@@ -898,6 +915,82 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    /// Migração 31 (épico #460): banco anterior, com projetos e filhas,
+    /// passa a aceitar `tracker_kind = 'gitlab'` sem perder nada; outro
+    /// valor continua recusado, e uma conexão aberta antes relê o esquema.
+    #[test]
+    fn migracao_31_aceita_rastreador_gitlab() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("ledger.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        super::migrate_with(&conn, &super::MIGRATIONS[..30]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO project (name, gh_owner, gh_repo, repo_path, created_at, tracker_kind)
+               VALUES ('p', 'o', 'r', '/x', 0, 'jira');
+             INSERT INTO agent_rules_cache (project_id, epic_number, version, content)
+               VALUES (1, 0, 1, 'regras');",
+        )
+        .unwrap();
+        let gitlab = "INSERT INTO project (name, gh_owner, gh_repo, repo_path, created_at,
+                                           tracker_kind, forge_kind)
+                        VALUES ('g', 'grupo', 'app', '/y', 0, 'gitlab', 'gitlab')";
+        assert!(conn.execute(gitlab, []).is_err(), "antes da migração");
+        // Outra conexão, aberta antes da migração.
+        let outra = Connection::open(&db).unwrap();
+        outra
+            .query_row("SELECT count(*) FROM project", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+
+        super::migrate(&conn).unwrap();
+        conn.execute(gitlab, []).unwrap();
+        assert!(conn
+            .execute(
+                "INSERT INTO project (name, gh_owner, gh_repo, repo_path, created_at, tracker_kind)
+                   VALUES ('l', 'o', 'l', '/z', 0, 'linear')",
+                [],
+            )
+            .is_err());
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM agent_rules_cache", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "as filhas ficam");
+        let ok: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok");
+        let tmp: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'schema_bump_tracker_gitlab'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tmp, 0);
+        outra
+            .execute(
+                "INSERT INTO project (name, gh_owner, gh_repo, repo_path, created_at,
+                                      tracker_kind, forge_kind)
+                   VALUES ('g2', 'grupo', 'app2', '/w', 0, 'gitlab', 'gitlab')",
+                [],
+            )
+            .unwrap();
+        // Banco novo: a mesma restrição.
+        let novo = Connection::open_in_memory().unwrap();
+        super::migrate(&novo).unwrap();
+        let sql: String = novo
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'project'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            sql.contains("tracker_kind IN ('github', 'jira', 'gitlab')"),
+            "{sql}"
+        );
     }
 
     /// Se o `COMMIT` falha (aqui, por uma FK adiada violada), a transação é

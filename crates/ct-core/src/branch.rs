@@ -45,10 +45,11 @@ pub const GITHUB_BRANCH_PATTERN: &str = "{prefix}/{n}-{slug}";
 /// Padrão de branch do Jira: `feat/PROJ-5450-slug`.
 pub const JIRA_BRANCH_PATTERN: &str = "{prefix}/{key}-{slug}";
 
-/// Padrão usado quando o projeto não define `branch_pattern`.
+/// Padrão usado quando o projeto não define `branch_pattern`: o do GitHub
+/// também no GitLab, que numera as issues como ele.
 pub fn default_branch_pattern(tracker: TrackerKind) -> &'static str {
     match tracker {
-        TrackerKind::Github => GITHUB_BRANCH_PATTERN,
+        TrackerKind::Github | TrackerKind::Gitlab => GITHUB_BRANCH_PATTERN,
         TrackerKind::Jira => JIRA_BRANCH_PATTERN,
     }
 }

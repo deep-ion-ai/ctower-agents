@@ -167,12 +167,12 @@ pub fn find_epic_dir(epics: &Path, number: i64) -> io::Result<Option<PathBuf>> {
 
 /// Cria (ou reaproveita) `epicos/<n>-<slug>/` com o `README.md`, gerado só
 /// se não existe, e as `epic_dirs`. Devolve a pasta do épico.
-/// `jira_url` é a URL da conexão do Jira do projeto (links do `README.md`;
-/// ignorada no GitHub).
+/// `tracker_url` é o endereço web da conexão do rastreador do projeto
+/// (links do `README.md`; ignorado no GitHub).
 pub fn ensure_epic(
     root: &Path,
     p: &Project,
-    jira_url: &str,
+    tracker_url: &str,
     epic: &EpicDocs,
 ) -> io::Result<PathBuf> {
     let epics = project_dir(root, &p.gh_owner, &p.gh_repo).join(EPICS_DOCS_DIR);
@@ -189,7 +189,7 @@ pub fn ensure_epic(
     {
         Ok(mut f) => {
             use std::io::Write;
-            f.write_all(epic_readme(&p.tracker_ref(), jira_url, epic).as_bytes())?;
+            f.write_all(epic_readme(&p.tracker_ref(), tracker_url, epic).as_bytes())?;
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
@@ -336,7 +336,7 @@ impl Sessions {
             }
         };
         if let Some(epic) = epic {
-            let url = self.project_connections(project).jira_url();
+            let url = self.project_connections(project).tracker_url();
             out.epic = Some(ensure_epic(root, project, &url, &epic)?);
         }
         Ok(out)
@@ -379,7 +379,7 @@ impl Sessions {
             epic_docs(&l, project.id, n, "")?
         };
         ensure_project(root, &project)?;
-        let url = self.project_connections(&project).jira_url();
+        let url = self.project_connections(&project).tracker_url();
         Ok(ensure_epic(root, &project, &url, &docs)?)
     }
 
