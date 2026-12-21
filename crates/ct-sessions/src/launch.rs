@@ -94,9 +94,10 @@ snapshots secrets-*.age) nem chame o hub ou o ambiente por HTTP.
 cria uma proposta pendente; o usuário aprova na tela Hub. Nunca diga que uma mudança foi aplicada \
 antes da aprovação; confira com portfolio_list_proposals. Ao criar uma issue, sugira o modelo e o \
 esforço dela (kind model), justificando pelo tamanho, pelo risco e pelas áreas tocadas.
-3. Crie issue (gh issue create -R owner/repo; nos projetos Jira, jira issue create) só depois do \
-ok explícito do usuário nesta conversa. Não edite, feche, reabra, comente nem mude o status de \
-issues (no Jira, nada de jira issue move, edit ou comment); não crie, edite, revise nem mescle PRs \
+3. Crie issue (gh issue create -R owner/repo; nos projetos Jira, jira issue create; nos projetos \
+GitLab, glab issue create -R grupo/projeto) só depois do ok explícito do usuário nesta conversa. \
+Não edite, feche, reabra, comente nem mude o status de issues (no Jira, nada de jira issue move, \
+edit ou comment; no GitLab, nada de glab issue update, close, reopen ou note); não crie, edite, revise nem mescle PRs \
 ou MRs; não mexa em labels, milestones e repositórios.
 4. Não faça commits nem push, não clone repositórios para trabalhar neles, não inicie sessões em \
 ambientes.
@@ -105,9 +106,9 @@ escolhas relevantes (autonoma).
 6. Projeto com wip_limit_reached em portfolio_overview está no limite de trabalho em andamento: \
 não recomende começar trabalho novo nele nem proponha prioridade para isso; mostre \
 \"limite de trabalho em andamento\" com o motivo (N de M).
-Esta sessão não tem repositório no cwd: use -R owner/repo em todo comando gh. Nos projetos Jira, \
-leia a issue pelo comando issue_view do projeto em portfolio_overview, que já traz o comando de \
-credencial (nunca a senha).";
+Esta sessão não tem repositório no cwd: use -R owner/repo em todo comando gh e -R grupo/projeto em \
+todo comando glab. Nos projetos Jira, leia a issue pelo comando issue_view do projeto em \
+portfolio_overview, que já traz o comando de credencial (nunca a senha).";
 
 /// Escopo escolhido ao abrir o gestor (spec do gestor §3). Só orienta o
 /// prompt inicial: as ferramentas leem o hub inteiro.
@@ -329,7 +330,8 @@ impl Sessions {
                 req.gh_number,
                 &ct_core::item_key(&project.tracker_ref(), req.gh_number),
                 &req.title,
-                &req.labels,
+                // GitLab: o papel que o cadastro dá a cada label (#465).
+                &ct_core::branch::prefix_labels(&project.tracker, &req.labels),
             )
             .map_err(|e| SessionsError::Invalid(e.to_string()))?,
         };
@@ -591,6 +593,9 @@ impl Sessions {
             docs.instruction(),
             crate::secrets::agent_instruction(&secrets.names(), self.hub_linked()),
             autonomy,
+            (!gestor && !release)
+                .then(|| gitlab_instruction(project, &self.project_connections(project)))
+                .flatten(),
         ]
         .into_iter()
         .flatten()
@@ -910,13 +915,39 @@ fn epic_warning(reason: &str) -> String {
     )
 }
 
+/// Instruções do system prompt das sessões de projeto com rastreador GitLab
+/// (épico #460): como ler e criar issue, onde pôr o `Closes #n` e o que o
+/// Control Tower não faz com issues. O prefixo do `glab` traz o comando de
+/// credencial do ambiente, nunca o token. `None` em projeto GitHub e Jira.
+pub(crate) fn gitlab_instruction(
+    project: &Project,
+    conns: &ct_core::ResolvedConnections,
+) -> Option<String> {
+    let path = project.tracker_ref().gitlab_path()?;
+    let glab = conns.glab_prefix();
+    Some(format!(
+        "Rastreador GitLab (Control Tower): as issues deste projeto ficam no GitLab \
+({path}). Leia uma issue com `{glab} issue view <n> -R {path} --comments`. Crie issue com \
+`{glab} issue create -R {path}` só depois de perguntar ao usuário e receber o ok explícito \
+nesta conversa; o hook pede a confirmação. Não edite, feche, reabra, apague nem mova issues \
+(nada de `glab issue update`, `close`, `reopen` ou `delete`, nem labels, milestone ou status): \
+o Control Tower não faz isso, e o hook bloqueia; peça ao usuário. A issue fecha quando o MR é \
+mesclado: ponha `Closes #<n>` na descrição do MR (`{glab} mr create -R {path} -d`). Nunca \
+mescle o MR (`glab mr merge`): o merge é do usuário."
+    ))
+}
+
 /// Variáveis da sessão que dependem do rastreador e da forja (spec do Jira e
 /// GitLab §7.5). Nenhuma é segredo: o token nunca entra no ambiente da
 /// sessão, e o agente roda o comando de credencial dentro do próprio
 /// comando (§8.2).
 ///
-/// - GitHub e rastreador GitLab: `CTOWER_ISSUE` na sessão de issue, para o
-///   `ctower hook` exigir `Closes #n` no `gh pr create` (#375).
+/// - GitHub: `CTOWER_ISSUE` na sessão de issue, para o `ctower hook` exigir
+///   `Closes #n` no `gh pr create` (#375).
+/// - Rastreador GitLab (épico #460): `CTOWER_TRACKER=gitlab` (perfil GitLab do
+///   hook), `CTOWER_ISSUE` na sessão de issue (o hook exige `Closes #n` no
+///   `glab mr create`) e, na sessão de issue ou de épico, `CTOWER_ISSUE_REF`
+///   (`grupo/projeto#n`).
 /// - Jira: `CTOWER_TRACKER=jira` (perfil Jira do hook) e, na sessão de issue
 ///   ou de épico, `CTOWER_ISSUE_KEY` (`PROJ-5450`); `JIRA_CONFIG_FILE` se a
 ///   conexão do Jira diz um. Sem `CTOWER_ISSUE`: o `Closes #n` é do GitHub.
@@ -940,10 +971,23 @@ fn provider_env(
     // Sessão do projeto (#0) e de release (#-1) não têm issue.
     let item = wi.gh_number > PROJECT_WORK_ITEM;
     match &project.tracker {
-        // GitLab (épico #460): a issue fecha pelo `Closes #n`, como no GitHub.
-        ct_core::TrackerConfig::Github(_) | ct_core::TrackerConfig::Gitlab(_) => {
+        ct_core::TrackerConfig::Github(_) => {
             if item && wi.kind == WorkItemKind::Issue {
                 env.push(("CTOWER_ISSUE".to_string(), wi.gh_number.to_string()));
+            }
+        }
+        // GitLab (épico #460): a issue fecha pelo `Closes #n` do MR, como no
+        // GitHub; o perfil do hook bloqueia a edição de issue.
+        ct_core::TrackerConfig::Gitlab(_) => {
+            env.push(("CTOWER_TRACKER".to_string(), "gitlab".to_string()));
+            if item {
+                if wi.kind == WorkItemKind::Issue {
+                    env.push(("CTOWER_ISSUE".to_string(), wi.gh_number.to_string()));
+                }
+                env.push((
+                    "CTOWER_ISSUE_REF".to_string(),
+                    project.item_ref(wi.gh_number),
+                ));
             }
         }
         ct_core::TrackerConfig::Jira(_) => {
@@ -1414,6 +1458,182 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("GITLAB_HOST=gitlab.example.com\n"), "{out}");
+    }
+
+    /// Projeto com rastreador GitLab (épico #460, #465): issue e forja no
+    /// mesmo projeto do GitLab, conexão 8 e o mapa de labels do exemplo.
+    fn assign_gitlab_tracker(env: &TestEnv) {
+        use crate::test_support::connection;
+        use ct_core::provider::{CredentialSource, ProviderKind};
+        env.assign_config(1, |p| {
+            p.owner = "grupo/projeto".into();
+            p.repo = "app".into();
+            p.name = "app".into();
+            p.tracker = ct_core::TrackerConfig::Gitlab(ct_core::GitlabTrackerConfig {
+                connection: Some(8),
+                label_map: [
+                    ("defeito".to_string(), ct_core::GitlabLabelRole::Bug),
+                    ("manutencao".to_string(), ct_core::GitlabLabelRole::Chore),
+                ]
+                .into(),
+                ..Default::default()
+            });
+            p.forge = ct_core::ForgeConfig::Gitlab(ct_core::GitlabConfig {
+                connection: Some(8),
+                path: "grupo/projeto/app".into(),
+                clone_url: "https://gitlab.example.com/grupo/projeto/app.git".into(),
+            });
+        });
+        env.connect(vec![connection(
+            8,
+            ProviderKind::Gitlab,
+            "gitlab.example.com",
+            CredentialSource::Command {
+                cmd: GITLAB_CMD.into(),
+            },
+        )]);
+    }
+
+    /// Critério de aceite da #465: sessões de issue, de épico e do projeto
+    /// (planejamento) de um projeto GitLab recebem as variáveis e as
+    /// instruções certas, sem o token, e a branch sai do papel da label.
+    #[test]
+    fn sessoes_de_projeto_gitlab_tem_variaveis_instrucoes_e_branch_pelo_papel() {
+        let env = TestEnv::new(FakeClaude::exit(0));
+        assign_gitlab_tracker(&env);
+        let p = jira_gitlab_project(&env);
+        let conns = env.sessions.project_connections(&p);
+        let glab = conns.glab_prefix();
+        assert!(
+            glab.contains("glab") && glab.contains("gitlab.example.com"),
+            "{glab}"
+        );
+
+        // Issue: `CTOWER_ISSUE` para o `Closes #n` do MR, a referência e o host.
+        let s = env
+            .sessions
+            .start(StartRequest {
+                project_id: p.id,
+                labels: vec!["Defeito".into(), "time-a".into()],
+                ..env.request(465, "Sessões do GitLab")
+            })
+            .unwrap();
+        let out = env.wait_fake_output(&s.id);
+        let wi = env.sessions.ledger().get_work_item(s.work_item_id).unwrap();
+        assert_eq!(wi.branch.as_deref(), Some("fix/465-sessoes-do-gitlab"));
+        assert!(out.contains("CTOWER_TRACKER=gitlab\n"), "{out}");
+        assert!(out.contains("CTOWER_ISSUE=465\n"), "{out}");
+        assert!(
+            out.contains("CTOWER_ISSUE_REF=grupo/projeto/app#465\n"),
+            "{out}"
+        );
+        assert!(out.contains("GITLAB_HOST=gitlab.example.com\n"), "{out}");
+        assert!(!out.contains("CTOWER_ISSUE_KEY"), "{out}");
+        let rules = appended(&s).expect("instruções do GitLab no system prompt");
+        for want in [
+            "Rastreador GitLab (Control Tower)",
+            "grupo/projeto/app",
+            &format!("{glab} issue view <n> -R grupo/projeto/app --comments"),
+            &format!("{glab} issue create -R grupo/projeto/app"),
+            "só depois de perguntar ao usuário",
+            "`Closes #<n>` na descrição do MR",
+            "nada de `glab issue update`",
+        ] {
+            assert!(rules.contains(want), "{want}: {rules}");
+        }
+        assert!(
+            rules.contains(&format!("GITLAB_TOKEN=\"$({GITLAB_CMD})\" glab")),
+            "{rules}"
+        );
+        sem_token(&env, &s, &out);
+
+        // Label sem papel (e o nome cru `bug` fora do mapa): `feat`.
+        let s2 = env
+            .sessions
+            .start(StartRequest {
+                project_id: p.id,
+                labels: vec!["bug".into()],
+                ..env.request(466, "Outra coisa")
+            })
+            .unwrap();
+        let wi2 = env
+            .sessions
+            .ledger()
+            .get_work_item(s2.work_item_id)
+            .unwrap();
+        assert_eq!(wi2.branch.as_deref(), Some("feat/466-outra-coisa"));
+        let s3 = env
+            .sessions
+            .start(StartRequest {
+                project_id: p.id,
+                labels: vec!["MANUTENCAO".into()],
+                ..env.request(467, "Limpeza")
+            })
+            .unwrap();
+        let wi3 = env
+            .sessions
+            .ledger()
+            .get_work_item(s3.work_item_id)
+            .unwrap();
+        assert_eq!(wi3.branch.as_deref(), Some("chore/467-limpeza"));
+
+        // Épico: perfil e referência, sem `CTOWER_ISSUE`.
+        let s = env
+            .sessions
+            .start(StartRequest {
+                project_id: p.id,
+                kind: WorkItemKind::Epic,
+                ..env.request(460, "Épico")
+            })
+            .unwrap();
+        let out = env.wait_fake_output(&s.id);
+        assert!(out.contains("CTOWER_TRACKER=gitlab\n"), "{out}");
+        assert!(
+            out.contains("CTOWER_ISSUE_REF=grupo/projeto/app#460\n"),
+            "{out}"
+        );
+        assert!(!out.contains("CTOWER_ISSUE="), "{out}");
+        assert!(out.contains("GITLAB_HOST=gitlab.example.com\n"), "{out}");
+        assert!(appended(&s).unwrap().contains("Rastreador GitLab"));
+        sem_token(&env, &s, &out);
+
+        // Sessão do projeto (planejamento): perfil e instruções, sem issue.
+        let s = env
+            .sessions
+            .start_project(p.id, "planejar", None, &AgentOptions::default())
+            .unwrap();
+        let out = env.wait_fake_output(&s.id);
+        assert!(out.contains("CTOWER_TRACKER=gitlab\n"), "{out}");
+        assert!(out.contains("GITLAB_HOST=gitlab.example.com\n"), "{out}");
+        assert!(!out.contains("CTOWER_ISSUE"), "{out}");
+        assert!(appended(&s)
+            .unwrap()
+            .contains(&format!("{glab} issue create -R grupo/projeto/app")));
+        sem_token(&env, &s, &out);
+    }
+
+    /// Projeto GitHub e Jira não recebem as instruções do GitLab.
+    #[test]
+    fn instrucoes_do_gitlab_so_no_rastreador_gitlab() {
+        let env = TestEnv::new(FakeClaude::exit(0));
+        let p = env.sessions.ledger().get_project(env.project_id).unwrap();
+        let conns = env.sessions.project_connections(&p);
+        assert_eq!(gitlab_instruction(&p, &conns), None);
+        assign_jira_gitlab(&env, true);
+        let p = jira_gitlab_project(&env);
+        assert_eq!(
+            gitlab_instruction(&p, &env.sessions.project_connections(&p)),
+            None
+        );
+        assign_gitlab_tracker(&env);
+        let p = jira_gitlab_project(&env);
+        assert!(gitlab_instruction(&p, &env.sessions.project_connections(&p)).is_some());
+    }
+
+    #[test]
+    fn limites_do_gestor_citam_o_glab() {
+        assert!(GESTOR_LIMITS.contains("glab issue create -R grupo/projeto"));
+        assert!(GESTOR_LIMITS.contains("-R grupo/projeto em todo comando glab"));
     }
 
     /// Épico e sessão do projeto num projeto Jira: o épico também tem a

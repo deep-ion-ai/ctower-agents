@@ -91,6 +91,12 @@ fn check_segment(words: &[String], depth: u8) -> Verdict {
             let args: Vec<String> = words[1..].iter().map(|w| w.to_string()).collect();
             super::jira::check_jira_gestor(&args)
         }
+        // Projetos GitLab no portfólio: lê, cria issue com confirmação, sem
+        // edição, comentário nem escrita em MR.
+        "glab" => {
+            let args: Vec<String> = words[1..].iter().map(|w| w.to_string()).collect();
+            super::glab_issue::check_glab_gestor(&args)
+        }
         "bash" | "sh" | "zsh" | "dash" if depth < MAX_DEPTH => {
             match words
                 .iter()
