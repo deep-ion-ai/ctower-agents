@@ -39,8 +39,8 @@ pub struct HubTrackerStatus {
 impl Hub {
     /// Aplica uma linha do espelho do rastreador (`issue_mirror`,
     /// `pr_mirror`, `tracker_status`) se `env` é o ambiente de sync do
-    /// projeto Jira. `false` = descartada (outro ambiente, projeto GitHub ou
-    /// sem ambiente de sync).
+    /// projeto Jira ou GitLab. `false` = descartada (outro ambiente, projeto
+    /// GitHub ou sem ambiente de sync).
     pub(super) fn apply_mirror(&self, env: &str, change: &SyncChange) -> Result<bool> {
         let (owner, repo) = match change {
             SyncChange::IssueMirror(m) => (&m.owner, &m.repo),
@@ -60,7 +60,10 @@ impl Hub {
         let Some((pid, kind, sync_env)) = row else {
             return Ok(false);
         };
-        if kind != TrackerKind::Jira.as_str() || sync_env.as_deref() != Some(env) {
+        let by_env = kind
+            .parse::<TrackerKind>()
+            .is_ok_and(TrackerKind::synced_by_env);
+        if !by_env || sync_env.as_deref() != Some(env) {
             return Ok(false);
         }
         let now = now_ms();
@@ -195,7 +198,8 @@ impl Hub {
     }
 
     /// `sync_env_id` = `env_id` no projeto, na transação de quem chama:
-    /// confere que o projeto é Jira e que o ambiente está atribuído a ele.
+    /// confere que o rastreador é lido pelo ambiente (Jira ou GitLab) e que o
+    /// ambiente está atribuído a ele.
     /// Devolve `false` se já era o ambiente de sync (nada muda).
     pub(super) fn set_sync_env_in_tx(
         &self,
@@ -204,7 +208,7 @@ impl Hub {
         env_label: &str,
         rev: i64,
     ) -> Result<bool> {
-        if p.tracker.kind() != TrackerKind::Jira {
+        if !p.tracker.kind().synced_by_env() {
             return Err(LedgerError::Conflict(format!(
                 "{}/{} é um projeto GitHub: o hub sincroniza, sem ambiente de sync",
                 p.gh_owner, p.gh_repo
@@ -1130,6 +1134,53 @@ mod tests {
         hub.add_assignment(OWNER, REPO, "a", None).unwrap();
         let r = hub.ingest("a", "a", &[entry(1, issue(1, "open"))]).unwrap();
         assert_eq!((r.applied, r.mirror_rejected), (0, 1));
+    }
+
+    /// Rastreador GitLab (#463): como no Jira, a primeira atribuição vira o
+    /// ambiente de sync, e só o espelho dele entra no hub (issue, remoção e
+    /// prontidão).
+    #[test]
+    fn espelho_de_projeto_gitlab_vem_do_ambiente_de_sync() {
+        let hub = hub_com_conexoes();
+        hub.add_project_with(&novo(), &gitlab_gitlab()).unwrap();
+        for e in ["a", "b"] {
+            hub.ingest(e, e, &[]).unwrap();
+        }
+        assert!(hub.add_assignment(OWNER, REPO, "a", None).unwrap().sync_env);
+        assert!(!hub.add_assignment(OWNER, REPO, "b", None).unwrap().sync_env);
+        let p = project(&hub);
+        assert_eq!(p.sync_env_id.as_deref(), Some("a"));
+        let ep = Some(hub.config_epoch().unwrap());
+        assert!(hub.env_config("a", None, ep).unwrap().projects.unwrap()[0].sync);
+
+        let lote = vec![
+            entry(1, issue(12, "open")),
+            entry(2, status(Some(30), None)),
+        ];
+        let r = hub.ingest("b", "b", &lote).unwrap();
+        assert_eq!((r.applied, r.mirror_rejected), (0, 2));
+        let r = hub.ingest("a", "a", &lote).unwrap();
+        assert_eq!((r.applied, r.mirror_rejected), (2, 0));
+        assert!(hub.get_issue(p.id, 12).unwrap().is_some());
+        assert!(hub.tracker_status(p.id).unwrap().is_some());
+        let mut removed = issue(12, "open");
+        if let SyncChange::IssueMirror(m) = &mut removed {
+            m.removed = true;
+        }
+        hub.ingest("a", "a", &[entry(3, removed)]).unwrap();
+        assert!(hub.get_issue(p.id, 12).unwrap().is_none());
+
+        // A troca do ambiente de sync vale também.
+        hub.update_project(
+            OWNER,
+            REPO,
+            &HubProjectPatch {
+                sync_env: Some("b".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(project(&hub).sync_env_id.as_deref(), Some("b"));
     }
 
     #[test]

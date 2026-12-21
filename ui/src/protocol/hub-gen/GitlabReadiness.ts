@@ -20,4 +20,11 @@ credential_from_env?: boolean,
 /**
  * `glab api version` respondeu com o token.
  */
-api_ok: boolean, error: string | null, };
+api_ok: boolean, 
+/**
+ * O token tem o escopo `api` (`personal_access_tokens/self`), que as
+ * sessões precisam para criar issues pelo glab. Só no projeto com
+ * rastreador GitLab; `None` = não conferido (rastreador Jira, ou o
+ * GitLab não diz os escopos do token).
+ */
+api_scope?: boolean, error: string | null, };
