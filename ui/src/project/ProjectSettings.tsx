@@ -138,29 +138,33 @@ export function ProjectSettings({
       body = isJira(pr) ? (
         <SyncEnvCard project={p} settings={settings} now={now} readOnly={web} />
       ) : gl ? (
-        <section className="hub-card" aria-labelledby={`pc-gl-${pr.id}`}>
-          <div className="hub-card-head">
-            <h3 id={`pc-gl-${pr.id}`}>GitLab</h3>
-          </div>
-          <dl className="hub-kv">
-            <div>
-              <dt>Repositório e issues</dt>
-              <dd>
-                <span className="mono">{gl.path || keyOf(pr.gh_owner, pr.gh_repo)}</span>
-                <span className="hub-card-sub">
-                  Conexão, label de épico e filtros do sync: Geral › Editar.
-                </span>
-              </dd>
+        <>
+          <section className="hub-card" aria-labelledby={`pc-gl-${pr.id}`}>
+            <div className="hub-card-head">
+              <h3 id={`pc-gl-${pr.id}`}>GitLab</h3>
             </div>
-            <div>
-              <dt>Sincronização</dt>
-              <dd>
-                <span className="hub-dot" data-tone={sync.tone} aria-hidden="true" /> {sync.text}
-                {p.sync?.last_error && <span className="hub-card-sub">{p.sync.last_error}</span>}
-              </dd>
-            </div>
-          </dl>
-        </section>
+            <dl className="hub-kv">
+              <div>
+                <dt>Repositório e issues</dt>
+                <dd>
+                  <span className="mono">{gl.path || keyOf(pr.gh_owner, pr.gh_repo)}</span>
+                  <span className="hub-card-sub">
+                    Conexão, label de épico e filtros do sync: Geral › Editar.
+                  </span>
+                </dd>
+              </div>
+              <div>
+                <dt>Sincronização</dt>
+                <dd>
+                  <span className="hub-dot" data-tone={sync.tone} aria-hidden="true" /> {sync.text}
+                  {p.sync?.last_error && <span className="hub-card-sub">{p.sync.last_error}</span>}
+                </dd>
+              </div>
+            </dl>
+          </section>
+          {/* As issues do GitLab vêm do ambiente de sync, como no Jira (#466). */}
+          <SyncEnvCard project={p} settings={settings} now={now} readOnly={web} />
+        </>
       ) : (
         <section className="hub-card" aria-labelledby={`pc-gh-${pr.id}`}>
           <div className="hub-card-head">

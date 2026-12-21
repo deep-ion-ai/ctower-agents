@@ -5,7 +5,10 @@ import { TrackerReadiness } from "../../hub/TrackerReadiness";
 import type { SettingsRun } from "./run";
 import { DesktopOnly } from "../../web/DesktopOnly";
 
-/** Ambiente de sync do projeto Jira (spec §5.1), escolhido entre os atribuídos. */
+/**
+ * Ambiente de sync do projeto Jira (spec §5.1) ou GitLab (#466), escolhido
+ * entre os atribuídos, com a prontidão que ele relatou.
+ */
 export function SyncEnvCard({
   project: p,
   settings,
@@ -20,6 +23,9 @@ export function SyncEnvCard({
 }) {
   const { api } = useTower();
   const pr = p.project;
+  const tracker = pr.tracker?.kind === "gitlab" ? "gitlab" : "jira";
+  /** O que o ambiente de sync alcança: o Jira e o GitLab, ou só o GitLab. */
+  const reaches = tracker === "gitlab" ? "o GitLab" : "o Jira e o GitLab";
   const [env, setEnv] = useState<string | null>(null);
   const syncName = pr.sync_env_id ? (p.assignments.find((a) => a.env_id === pr.sync_env_id)?.env_name ?? pr.sync_env_id) : null;
 
@@ -86,20 +92,20 @@ export function SyncEnvCard({
         <p className="hub-card-msg">
           {syncName ? (
             <>
-              <strong>{syncName}</strong> busca o Jira e o GitLab e envia o espelho ao hub. Os outros ambientes
+              <strong>{syncName}</strong> busca {reaches} e envia o espelho ao hub. Os outros ambientes
               atribuídos sincronizam só para uso local.
             </>
           ) : (
             <span className="muted">
-              Sem ambiente de sync: o hub não recebe o espelho do Jira.{" "}
+              Sem ambiente de sync: o hub não recebe o espelho {tracker === "gitlab" ? "do GitLab" : "do Jira"}.{" "}
               {p.assignments.length === 0
-                ? "Atribua o projeto a um ambiente que alcance o Jira e o GitLab; a primeira atribuição vira o ambiente de sync."
+                ? `Atribua o projeto a um ambiente que alcance ${reaches}; a primeira atribuição vira o ambiente de sync.`
                 : "Escolha um dos ambientes atribuídos."}
             </span>
           )}
         </p>
       )}
-      {pr.sync_env_id && <TrackerReadiness status={p.tracker_status} now={now} />}
+      {pr.sync_env_id && <TrackerReadiness status={p.tracker_status} now={now} tracker={tracker} />}
     </section>
   );
 }

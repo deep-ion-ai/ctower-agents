@@ -50,7 +50,7 @@ export function checkGitlabIssueRef(input: string, path: string): { key: string 
   const example = `${path || "grupo/projeto"}#123`;
   if (!raw) return { error: `Informe a referência da issue (como ${example}) ou só o número.` };
   const bad = { error: `Referência inválida: "${raw}". Use ${example}, #123 ou só o número.` };
-  const link = /\/-\/issues\/(\d+)\/?(?:[?#].*)?$/.exec(raw);
+  const link = /\/-\/(?:issues|work_items)\/(\d+)\/?(?:[?#].*)?$/.exec(raw);
   if (link) return { key: link[1] };
   const short = /^#?(\d+)$/.exec(raw);
   if (short) return { key: short[1] };

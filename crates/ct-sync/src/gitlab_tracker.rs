@@ -63,6 +63,58 @@ pub(crate) fn issues_path(project: &Project, cfg: &GitlabTrackerConfig) -> Strin
     }
 }
 
+/// "Adicionar issue pelo ID" (#466): `12`, `#12`, `grupo/projeto#12` ou o
+/// link `…/grupo/projeto/-/issues/12` (ou `/-/work_items/12`) → o número
+/// da issue no projeto `path`. A mensagem de erro diz o que está errado
+/// (formato ou referência de outro projeto).
+pub fn normalize_issue_ref(path: &str, input: &str) -> Result<i64, String> {
+    let raw = input.trim();
+    let invalid =
+        || format!("referência inválida: \"{raw}\" (use {path}#123, #123 ou só o número)");
+    let number = |s: &str| -> Result<i64, String> {
+        match s.parse::<i64>() {
+            Ok(n) if n > 0 && s.bytes().all(|b| b.is_ascii_digit()) => Ok(n),
+            _ => Err(invalid()),
+        }
+    };
+    let other = |p: &str| -> Result<(), String> {
+        match p.trim_matches('/').eq_ignore_ascii_case(path) {
+            true => Ok(()),
+            false => Err(format!(
+                "{raw} é de outro projeto: as issues deste estão em {path}"
+            )),
+        }
+    };
+    // O link: `https://host/<path>/-/issues/<n>`, com query ou âncora.
+    let link = raw
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    for sep in ["/-/issues/", "/-/work_items/"] {
+        if let Some((before, n)) = link.rsplit_once(sep) {
+            let n = number(n)?;
+            // Sem o esquema e o host, sobra o caminho do projeto.
+            let rest = before.split_once("://").map_or(before, |(_, r)| r);
+            let p = rest.split_once('/').map_or("", |(_, p)| p);
+            other(p)?;
+            return Ok(n);
+        }
+    }
+    if let Some(n) = raw.strip_prefix('#') {
+        return number(n);
+    }
+    match raw.rsplit_once('#') {
+        Some((p, n)) if !p.trim().is_empty() => {
+            let n = number(n.trim())?;
+            other(p.trim())?;
+            Ok(n)
+        }
+        Some(_) => Err(invalid()),
+        None => number(raw),
+    }
+}
+
 /// O que muda o resultado da leitura de cada issue: com outro valor, a
 /// reconciliação relê todas as issues listadas.
 fn read_fingerprint(cfg: &GitlabTrackerConfig, path: &str, host: &str) -> Value {
@@ -1080,6 +1132,135 @@ mod tests {
 
         let e = g.sync.issue_description(g.env.project_id, 99).unwrap_err();
         assert!(e.to_string().contains("GitLab"), "{e}");
+    }
+
+    #[test]
+    fn normaliza_a_referencia_pelo_caminho() {
+        let ok = |s: &str| normalize_issue_ref(PATH, s);
+        for s in [
+            "12",
+            " #12 ",
+            "deep-ion-ai/demo#12",
+            "Deep-Ion-AI/Demo#12",
+            "https://git.exemplo.test/deep-ion-ai/demo/-/issues/12",
+            "https://git.exemplo.test/deep-ion-ai/demo/-/issues/12/",
+            "https://git.exemplo.test/deep-ion-ai/demo/-/issues/12#note_3",
+            "https://git.exemplo.test/deep-ion-ai/demo/-/work_items/12?x=1",
+        ] {
+            assert_eq!(ok(s), Ok(12), "{s}");
+        }
+        for s in ["", "#", "abc", "#-1", "0", "demo#", "#12a", "1 2"] {
+            let e = ok(s).unwrap_err();
+            assert!(e.contains("referência inválida"), "{s}: {e}");
+        }
+        for s in [
+            "outro/projeto#12",
+            "https://git.exemplo.test/outro/projeto/-/issues/12",
+        ] {
+            let e = ok(s).unwrap_err();
+            assert!(e.contains("é de outro projeto"), "{s}: {e}");
+            assert!(e.contains(PATH), "{e}");
+        }
+    }
+
+    /// Critério de aceite da #466: a issue fora do filtro entra pelo ID no
+    /// espelho, com os pais da hierarquia, e sobe ao hub (`issue_mirror`);
+    /// pedida de novo, o GitLab não é chamado.
+    #[test]
+    fn issue_pelo_id_entra_com_os_pais_e_sobe_ao_hub() {
+        let g = setup(true);
+        g.glab.set_issue(&issue(1, 1, &["epic"]));
+        g.glab.set_issue(&issue(3, 3, &[]));
+        g.glab.set_issue(&issue(5, 5, &["bug"]));
+        g.glab.set_hierarchy(HOST, PATH, 5, Some(3), &[]);
+        g.glab.set_hierarchy(HOST, PATH, 3, Some(1), &[5]);
+        g.glab.set_hierarchy(HOST, PATH, 1, None, &[3]);
+
+        let r = g
+            .sync
+            .add_issue(g.env.project_id, "deep-ion-ai/demo#5")
+            .unwrap();
+        assert_eq!(r.key, "deep-ion-ai/demo#5");
+        assert_eq!((r.number, r.already, r.work_item), (5, false, false));
+        assert_eq!(r.title, "Issue 5");
+        assert_eq!(r.ancestors, vec![3, 1]);
+        assert_eq!(r.warning, None);
+        assert_eq!(g.numbers(), vec![1, 3, 5]);
+        let issues = g.issues();
+        assert!(issues[0].has_sub_issues, "o épico pela label");
+        assert_eq!(issues[1].parent_number, Some(1));
+        assert_eq!(issues[2].parent_number, Some(3));
+        let mut mirrored: Vec<i64> = g
+            .outbox()
+            .iter()
+            .filter_map(|c| match c {
+                SyncChange::IssueMirror(m) if !m.removed => Some(m.issue.gh_number),
+                _ => None,
+            })
+            .collect();
+        mirrored.sort();
+        assert_eq!(mirrored, vec![1, 3, 5]);
+        assert!(g.glab.calls().iter().all(|c| !c.contains(TOKEN)));
+
+        // Já no espelho: responde sem o glab, com o work item.
+        g.work_item(5);
+        g.glab.clear_calls();
+        let r = g.sync.add_issue(g.env.project_id, "#5").unwrap();
+        assert!(r.already && r.work_item, "{r:?}");
+        assert!(g.calls("\tapi\t").is_empty());
+
+        // O pai já espelhado interrompe a subida.
+        g.glab.set_issue(&issue(7, 7, &[]));
+        g.glab.set_hierarchy(HOST, PATH, 7, Some(3), &[]);
+        let r = g
+            .sync
+            .add_issue(
+                g.env.project_id,
+                &format!("https://{HOST}/{PATH}/-/issues/7"),
+            )
+            .unwrap();
+        assert!(r.ancestors.is_empty(), "{r:?}");
+        assert_eq!(g.numbers(), vec![1, 3, 5, 7]);
+    }
+
+    #[test]
+    fn erros_da_adicao_pelo_id_no_gitlab() {
+        let g = setup_with(false, |t| {
+            t.label_map
+                .insert("interna".into(), GitlabLabelRole::Ignore);
+        });
+        let id = g.env.project_id;
+        let err = |k: &str| g.sync.add_issue(id, k).unwrap_err().to_string();
+
+        assert!(err("ACME-1").contains("referência inválida"));
+        assert!(err("outro/projeto#1").contains("é de outro projeto"));
+        let e = err("99");
+        assert!(
+            e.contains("deep-ion-ai/demo#99 não existe no GitLab"),
+            "{e}"
+        );
+
+        g.glab.set_issue(&issue(4, 4, &["interna"]));
+        let e = err("4");
+        assert!(
+            e.contains("label \"interna\"") && e.contains("ignora"),
+            "{e}"
+        );
+
+        g.glab.set_issue(&issue(6, 6, &[]));
+        g.glab.fail_issue(6, true);
+        let e = err("6");
+        assert!(e.starts_with("GitLab, deep-ion-ai/demo#6:"), "{e}");
+        assert!(g.numbers().is_empty());
+
+        // O pai que falha vira aviso; a issue entra.
+        g.glab.set_issue(&issue(8, 8, &[]));
+        g.glab.set_hierarchy(HOST, PATH, 8, Some(6), &[]);
+        let r = g.sync.add_issue(id, "8").unwrap();
+        assert!(r.ancestors.is_empty());
+        let w = r.warning.unwrap();
+        assert!(w.contains("o pai deep-ion-ai/demo#6 não foi lido"), "{w}");
+        assert_eq!(g.numbers(), vec![8]);
     }
 
     #[test]

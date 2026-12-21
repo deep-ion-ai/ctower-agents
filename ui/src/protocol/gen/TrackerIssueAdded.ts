@@ -2,11 +2,12 @@
 
 /**
  * Resposta de `tracker.add_issue` no ambiente (#148), repassada como veio
- * pelo `hub.tracker.add_issue`: a issue do Jira trazida ao espelho pelo ID.
+ * pelo `hub.tracker.add_issue`: a issue do Jira (ou do GitLab, #466)
+ * trazida ao espelho pelo ID.
  */
 export type TrackerIssueAdded = { 
 /**
- * Chave normalizada (`ACME-123`).
+ * Chave normalizada (`ACME-123`; no GitLab, `grupo/projeto#123`).
  */
 key: string, 
 /**
@@ -14,7 +15,7 @@ key: string,
  */
 number: number, title: string, 
 /**
- * Já estava no espelho: o Jira não foi chamado.
+ * Já estava no espelho: o rastreador não foi chamado.
  */
 already: boolean, 
 /**
@@ -25,7 +26,7 @@ ancestors: Array<number>,
 /**
  * A issue já tem work item neste ambiente: o `pinned_key` a mantém no
  * espelho. `false` = sai na próxima reconciliação com poda, a menos que
- * ganhe um work item (ou entre no JQL) antes.
+ * ganhe um work item (ou entre no JQL ou no filtro) antes.
  */
 work_item: boolean, 
 /**

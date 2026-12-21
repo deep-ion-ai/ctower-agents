@@ -27,7 +27,8 @@ function Checks({ title, checks, error }: { title: string; checks: ReadinessChec
  * Prontidão do ambiente de sync para o projeto Jira + GitLab (spec §8.4):
  * o que ele conferiu no último ciclo (jira-cli, `.config.yml`, comando de
  * credencial, `jira me`, glab e API do GitLab) e, para cada item que falta,
- * a instrução de configuração. Com um ciclo lendo o Jira, o progresso
+ * a instrução de configuração. No GitLab + GitLab (#466), só o glab, a
+ * credencial, a API e o escopo `api` do token. Com um ciclo lendo o Jira, o progresso
  * (`readiness.progress`, enviado no máximo a cada 30 s; com `total` 0, ainda
  * listando as chaves). Sem relato ainda: aguardando o ambiente de
  * sync. O hub não alcança o Jira nem o GitLab; só mostra o relato.
@@ -35,20 +36,24 @@ function Checks({ title, checks, error }: { title: string; checks: ReadinessChec
 export function TrackerReadiness({
   status,
   now,
+  tracker = "jira",
 }: {
   /** Último `tracker_status` aceito; `null` = o ambiente de sync ainda não relatou. */
   status: HubTrackerStatus | null;
   now: number;
+  /** Rastreador do projeto: o GitLab não tem a coluna do Jira. */
+  tracker?: "jira" | "gitlab";
 }) {
   if (!status) {
     return (
       <p className="muted hub-card-msg" role="status">
-        Aguardando o ambiente de sync: a prontidão do jira-cli e do glab chega no primeiro ciclo de sync dele.
+        Aguardando o ambiente de sync: a prontidão {tracker === "gitlab" ? "do glab" : "do jira-cli e do glab"} chega
+        no primeiro ciclo de sync dele.
       </p>
     );
   }
   const r = status.readiness;
-  const c = readinessChecks(r);
+  const c = readinessChecks(r, tracker);
   const missing = [...c.jira, ...c.gitlab].filter((x) => !x.ok).length;
   // Ciclo lendo agora (ausente no ambiente anterior ao progresso).
   const progress = r.progress ?? null;
@@ -68,7 +73,7 @@ export function TrackerReadiness({
         </p>
       )}
       <div className="readiness-cols">
-        <Checks title="Jira" checks={c.jira} error={r.jira.error} />
+        {tracker === "jira" && <Checks title="Jira" checks={c.jira} error={r.jira.error} />}
         <Checks title="GitLab" checks={c.gitlab} error={r.gitlab.error} />
       </div>
     </div>

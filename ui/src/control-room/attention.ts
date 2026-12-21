@@ -7,7 +7,7 @@ import type { ControlRoomProject, DigestProject, HubUpdateStatus, Warning } from
 import { isBackupWarning, type MaintenanceSection } from "../maintenance/sections";
 import { askKey, type Alert, type Ask } from "../state/tower";
 import { duration } from "../util/time";
-import { isJiraProject, itemShort, trackerLabel, itemRef, itemTitle, noIssue } from "../util/item";
+import { isEnvSyncedProject, itemShort, trackerLabel, itemRef, itemTitle, noIssue } from "../util/item";
 import { permissionText } from "../terminal/permission";
 import { rcOn, rcUrl } from "../terminal/remote";
 import { DOCS_HELP_URL } from "../project/docs";
@@ -496,7 +496,8 @@ export function attention(input: AttentionInput): AttentionItem[] {
         });
         continue;
       }
-      const interval = isJiraProject(project) ? JIRA_SYNC_INTERVAL_MS : SYNC_INTERVAL_MS;
+      // O ambiente lê Jira e GitLab no mesmo laço (`jira_sync_interval_secs`, #466).
+      const interval = isEnvSyncedProject(project) ? JIRA_SYNC_INTERVAL_MS : SYNC_INTERVAL_MS;
       const late = ref === null ? sync.last_error !== null : now - ref > SYNC_LATE_FACTOR * interval;
       if (!late) continue;
       out.push({

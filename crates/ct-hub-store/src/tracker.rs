@@ -1218,6 +1218,29 @@ mod tests {
         assert_eq!(roots, vec![(1, true, vec![2, 3]), (4, true, vec![])]);
     }
 
+    /// Sala de controle do GitLab + GitLab (#466): o MR do ambiente de sync
+    /// aparece com o título e a referência da issue do GitLab.
+    #[test]
+    fn sala_de_controle_mostra_o_mr_do_projeto_gitlab() {
+        let hub = hub_com_conexoes();
+        hub.add_project_with(&novo(), &gitlab_gitlab()).unwrap();
+        hub.ingest("a", "a", &[]).unwrap();
+        hub.add_assignment(OWNER, REPO, "a", None).unwrap();
+        let lote = vec![entry(1, issue(12, "open")), entry(2, mr(12, 30))];
+        assert_eq!(hub.ingest("a", "a", &lote).unwrap().applied, 2);
+        let cr = hub.control_room_projects(1).unwrap();
+        let p = &cr.projects[0];
+        assert_eq!(
+            (p.tracker, p.forge),
+            (ct_core::TrackerKind::Gitlab, ct_core::ForgeKind::Gitlab)
+        );
+        assert_eq!(p.prs.len(), 1, "{p:?}");
+        let pr = &p.prs[0];
+        assert_eq!((pr.number, pr.issue), (30, 12));
+        assert_eq!(pr.issue_ref, "grupo/projeto/app#12");
+        assert!(pr.title.is_some(), "{pr:?}");
+    }
+
     #[test]
     fn exclusao_e_recadastro_limpam_o_espelho_e_o_ambiente_de_sync() {
         let hub = hub_jira();
@@ -1330,5 +1353,45 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("sem ambiente de sync"));
+    }
+
+    /// Saúde do GitLab + GitLab (#466): o sinal é o do rastreador lido pelo
+    /// ambiente (nunca o `github_sem_sync`), e o detalhe sem ambiente de sync
+    /// fala só do GitLab.
+    #[test]
+    fn saude_do_projeto_gitlab_e_a_do_ambiente_de_sync() {
+        let hub = hub_com_conexoes();
+        hub.add_project_with(&novo(), &gitlab_gitlab()).unwrap();
+        let created = project(&hub).created_at;
+        let s = sinais(&hub, created + MIN);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(
+            (s[0].kind, s[0].severity),
+            (HealthKind::RastreadorSemSync, Severity::Aviso)
+        );
+        let d = s[0].detail.as_deref().unwrap();
+        assert!(
+            d.contains("sem ambiente de sync") && d.contains("alcance o GitLab,"),
+            "{d}"
+        );
+        assert!(!d.contains("Jira"), "{d}");
+
+        hub.ingest("a", "a", &[]).unwrap();
+        hub.add_assignment(OWNER, REPO, "a", None).unwrap();
+        let t0 = ct_core::now_ms();
+        hub.ingest("a", "a", &[entry(1, status(Some(t0), None))])
+            .unwrap();
+        assert!(sinais(&hub, t0 + MIN).is_empty());
+        let s = sinais(&hub, t0 + 20 * MIN);
+        assert_eq!(
+            (s.len(), s[0].kind),
+            (1, HealthKind::RastreadorSemSync),
+            "{s:?}"
+        );
+        assert!(s[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("ambiente de sync a"));
     }
 }
