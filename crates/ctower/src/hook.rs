@@ -2,18 +2,21 @@
 //! `PermissionRequest`, devolve a resposta dada na UI) e aplica o
 //! guarda-corpo de branch protegida e, nas sessões do gestor
 //! (`CTOWER_SESSION_KIND=gestor`), o perfil `gestor`. Nas sessões de issue
-//! (`CTOWER_ISSUE`), exige `Closes #n` no `gh pr create` (#375). Nas
+//! (`CTOWER_ISSUE`), exige `Closes #n` no `gh pr create` (#375) e, no
+//! GitLab, no `glab mr create` (#465). Nas
 //! sessões autônomas (`CTOWER_AUTONOMY_BRANCH`, #184), `gh pr merge` só vale
 //! para PR com base na branch de integração. O
 //! `glab mr merge` é sempre bloqueado (#350), sem variável da sessão: o glab
 //! só fala com o GitLab. Nos projetos Jira (`CTOWER_TRACKER=jira`, #351),
 //! o perfil Jira bloqueia transição e edição e pede confirmação para criar
-//! issue. Nunca bloqueia o agente por falha de comunicação (spec §7.2,
+//! issue; nos projetos com rastreador GitLab (`CTOWER_TRACKER=gitlab`,
+//! #465), o perfil GitLab faz o mesmo com o `glab issue`. Nunca bloqueia o agente por falha de comunicação (spec §7.2,
 //! §7.3).
 
 use clap::ValueEnum;
 use ct_core::guard::closes::check_pr_closes;
 use ct_core::guard::gestor::{check_gestor, token_path};
+use ct_core::guard::glab_issue::check_gitlab_tracker;
 use ct_core::guard::jira::check_jira;
 use ct_core::guard::{check_command, GuardContext, Verdict};
 use ct_core::now_ms;
@@ -172,8 +175,10 @@ fn pre_tool_use(session: &str, payload: &Value) -> i32 {
     if release {
         v = v.max(ct_core::guard::release::check_release(cmd));
     }
-    if env_nonempty("CTOWER_TRACKER").as_deref() == Some("jira") {
-        v = v.max(check_jira(cmd));
+    match env_nonempty("CTOWER_TRACKER").as_deref() {
+        Some("jira") => v = v.max(check_jira(cmd)),
+        Some("gitlab") => v = v.max(check_gitlab_tracker(cmd)),
+        _ => {}
     }
     if v != Verdict::Allow {
         return verdict(session, cmd, v, hint);

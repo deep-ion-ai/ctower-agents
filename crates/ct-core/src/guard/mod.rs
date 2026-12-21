@@ -2,11 +2,13 @@
 //! HEAD atual, como descobrir o HEAD de outro diretório e a base de um PR.
 //! É uma barreira contra erro, não contra adversário. No GitLab, o
 //! `glab mr merge` é sempre bloqueado ([`glab::check_glab`]). Nos projetos
-//! Jira, o perfil [`jira::check_jira`] bloqueia transição e edição.
+//! Jira, o perfil [`jira::check_jira`] bloqueia transição e edição; nos
+//! projetos com rastreador GitLab, [`glab_issue::check_gitlab_tracker`].
 
 pub mod closes;
 pub mod gestor;
 pub mod glab;
+pub mod glab_issue;
 pub mod jira;
 pub mod release;
 pub mod tokenize;
@@ -17,7 +19,7 @@ use tokenize::split_segments;
 pub enum Verdict {
     Allow,
     /// Pede a confirmação do usuário no Claude Code (`permissionDecision:
-    /// "ask"`); os perfis `gestor` e Jira usam.
+    /// "ask"`); os perfis `gestor`, Jira e rastreador GitLab usam.
     Ask(String),
     Block(String),
 }

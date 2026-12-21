@@ -1,6 +1,6 @@
 //! Convenções de nomes de branch e diretório de worktree.
 
-use crate::{TrackerKind, WorkItemKind};
+use crate::{GitlabLabelRole, TrackerConfig, TrackerKind, WorkItemKind};
 
 /// Remove acentos dos caracteres latinos mais comuns; os demais passam inalterados.
 fn fold(c: char) -> char {
@@ -121,6 +121,30 @@ fn prefix_for(kind: WorkItemKind, labels: &[String]) -> &'static str {
         WorkItemKind::Issue if has("chore") => "chore",
         WorkItemKind::Issue => "feat",
     }
+}
+
+/// Labels da issue como o `{prefix}` as lê ([`branch_from_pattern`]): `bug` e
+/// `chore`. No GitHub e no Jira, as labels do work item como estão. No
+/// GitLab, o papel que o `label_map` do projeto dá a cada label (`Bug` vira
+/// `bug`, `Chore` vira `chore`); label sem papel ou `Ignore` não conta, e o
+/// nome cru da label não vale por si (uma label `bug` fora do mapa não faz
+/// `fix/`).
+pub fn prefix_labels(tracker: &TrackerConfig, labels: &[String]) -> Vec<String> {
+    let TrackerConfig::Gitlab(g) = tracker else {
+        return labels.to_vec();
+    };
+    let mut roles: Vec<String> = Vec::new();
+    for label in labels {
+        let role = match g.label_role(label) {
+            Some(GitlabLabelRole::Bug) => "bug",
+            Some(GitlabLabelRole::Chore) => "chore",
+            Some(GitlabLabelRole::Ignore) | None => continue,
+        };
+        if !roles.iter().any(|r| r == role) {
+            roles.push(role.to_string());
+        }
+    }
+    roles
 }
 
 /// Branch de trabalho de um work item pelo padrão do projeto (spec do Jira e
@@ -448,5 +472,45 @@ mod tests {
     #[test]
     fn slug_ignora_acentos_combinantes_nfd() {
         assert_eq!(slugify("Autenticac\u{0327}a\u{0303}o", 40), "autenticacao");
+    }
+
+    /// GitLab (#465): o prefixo sai do papel que o `label_map` dá à label.
+    #[test]
+    fn prefixo_pelo_papel_da_label_no_gitlab() {
+        let gitlab = TrackerConfig::Gitlab(crate::GitlabTrackerConfig {
+            label_map: [
+                ("defeito".to_string(), GitlabLabelRole::Bug),
+                ("Manutenção".to_string(), GitlabLabelRole::Chore),
+                ("interno".to_string(), GitlabLabelRole::Ignore),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        let prefix = |t: &TrackerConfig, l: &[&str]| {
+            let labels = prefix_labels(t, &labels(l));
+            branch_for_labels(&labels)
+        };
+        fn branch_for_labels(labels: &[String]) -> String {
+            branch_from_pattern(
+                GITHUB_BRANCH_PATTERN,
+                WorkItemKind::Issue,
+                7,
+                "7",
+                "Algo",
+                labels,
+            )
+            .unwrap()
+        }
+        assert_eq!(prefix(&gitlab, &["defeito"]), "fix/7-algo");
+        assert_eq!(prefix(&gitlab, &["MANUTENÇÃO"]), "chore/7-algo");
+        // Sem papel, `Ignore` e o nome cru `bug` fora do mapa: `feat`.
+        assert_eq!(prefix(&gitlab, &["bug", "interno", "x"]), "feat/7-algo");
+        assert_eq!(prefix(&gitlab, &[]), "feat/7-algo");
+        // Os dois papéis: `bug` vence, como no GitHub.
+        assert_eq!(prefix(&gitlab, &["Manutenção", "defeito"]), "fix/7-algo");
+        // GitHub: as labels passam como estão.
+        let github = TrackerConfig::Github(Default::default());
+        assert_eq!(prefix(&github, &["bug"]), "fix/7-algo");
+        assert_eq!(prefix(&github, &["defeito"]), "feat/7-algo");
     }
 }
