@@ -6,6 +6,7 @@ import {
   githubParams,
   gitlabParams,
   hostsOf,
+  hubSupportsGitlabTracker,
   hubSupportsJira,
   kindOf,
   providerParams,
@@ -40,6 +41,7 @@ export function NewProjectDialog({
 }) {
   const { hub, api } = useTower();
   const jiraOk = hubSupportsJira(hub.info?.protocol ?? null);
+  const gitlabTrackerOk = hubSupportsGitlabTracker(hub.info?.protocol ?? null);
   const [form, setForm] = useState<ProjectForm>({
     ...EMPTY_PROJECT_FORM,
     ...hostsOf(intent?.kind ?? "github"),
@@ -88,7 +90,7 @@ export function NewProjectDialog({
     kind === "github"
       ? !form.url.trim()
       : kind === "gitlab"
-        ? !jiraOk || !form.jira.gitlab_url.trim() || !form.jira.gitlab_conn
+        ? !gitlabTrackerOk || !form.jira.gitlab_url.trim() || !form.jira.gitlab_conn
         : kind === "jira"
           ? !jiraOk || !form.jira.jira_conn || !form.jira.jira_key.trim() || !form.jira.gitlab_url.trim() || !form.jira.gitlab_conn
         : true;

@@ -58,9 +58,22 @@ export const JIRA_PROTOCOL = "1.5";
  * (ainda carregando), não bloqueia: o hub confere de novo.
  */
 export function hubSupportsJira(protocol: string | null | undefined): boolean {
+  return protocolAtLeast(protocol, JIRA_PROTOCOL);
+}
+
+/** Protocolo do hub a partir do qual o rastreador pode ser o GitLab (épico #460). */
+export const GITLAB_TRACKER_PROTOCOL = "1.39";
+
+/** O hub aceita projeto GitLab + GitLab? Um anterior não conhece o rastreador `gitlab` e recusa o cadastro. */
+export function hubSupportsGitlabTracker(protocol: string | null | undefined): boolean {
+  return protocolAtLeast(protocol, GITLAB_TRACKER_PROTOCOL);
+}
+
+/** `protocol` é `want` ou maior; ausente ou ilegível não bloqueia. */
+function protocolAtLeast(protocol: string | null | undefined, want: string): boolean {
   if (!protocol) return true;
   const [major, minor] = protocol.split(".").map((n) => Number.parseInt(n, 10));
-  const [wantMajor, wantMinor] = JIRA_PROTOCOL.split(".").map(Number);
+  const [wantMajor, wantMinor] = want.split(".").map(Number);
   if (Number.isNaN(major)) return true;
   return major > wantMajor || (major === wantMajor && (Number.isNaN(minor) ? 0 : minor) >= wantMinor);
 }

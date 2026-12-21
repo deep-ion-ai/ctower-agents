@@ -29,6 +29,7 @@ Fora de escopo: Epics do GitLab Premium e iterations; transição de status, edi
 - O work item guarda o `iid`. A referência longa é `acme/acme-web#12`, a curta `#12` e o link `https://gitlab.example.com/acme/acme-web/-/issues/12`.
 - O padrão de branch é o do GitHub (`{prefix}/{n}-{slug}`). O `{prefix}` sai do **papel** da label no `label_map`: uma label `bug` fora do mapa não faz `fix/`.
 - Banco: `tracker_kind` aceita `gitlab` (migração 58 do `hub.db` e 31 do `ledger.db`).
+- Protocolo: hub 1.39 e ambiente 2.37. A UI só oferece as issues no GitLab com hub 1.39 ou maior. Um ambiente anterior ao 2.37 não lê a configuração do hub que traz um projeto desses: atualize-o antes da atribuição.
 
 ## 3. Sync
 

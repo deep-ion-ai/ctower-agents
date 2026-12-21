@@ -134,7 +134,11 @@ pub(crate) use ct_http::{bearer_ok, unauthorized};
 /// responder, com `hub_sent` e `hub_error` no `ProjectSync`.
 /// 2.36 (#442): texto no `session.continue` também na sessão de plano da
 /// execução de épico (o pedido de outro plano do hub).
-pub const PROTOCOL_VERSION: &str = "2.36";
+/// 2.37 (épico #460): rastreador GitLab (`tracker.kind = "gitlab"` no
+/// projeto e no `GET /sync/config`), com `tracker.add_issue` e o "Ver issue"
+/// pelo glab, e `api_scope` na prontidão do GitLab. Um ambiente anterior não
+/// lê a configuração que traz um projeto desses.
+pub const PROTOCOL_VERSION: &str = "2.37";
 
 #[derive(Clone)]
 pub struct AppState {

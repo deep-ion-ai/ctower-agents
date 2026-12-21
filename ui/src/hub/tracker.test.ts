@@ -9,6 +9,7 @@ import {
   githubConnOf,
   githubParams,
   hostsOf,
+  hubSupportsGitlabTracker,
   hubSupportsJira,
   extraFieldErrors,
   extraFieldsChanged,
@@ -252,6 +253,13 @@ test("conexão GitHub do projeto e parâmetros (#275)", () => {
 });
 
 // Rastreador GitLab (épico #460).
+test("hubSupportsGitlabTracker: protocolo 1.39 ou maior; sem hub.info não bloqueia", () => {
+  expect(hubSupportsGitlabTracker("1.38")).toBe(false);
+  expect(hubSupportsGitlabTracker("1.39")).toBe(true);
+  expect(hubSupportsGitlabTracker("2.0")).toBe(true);
+  expect(hubSupportsGitlabTracker(null)).toBe(true);
+});
+
 test("tipo do projeto: GitLab + GitLab é aceito; as outras combinações com GitLab, não", () => {
   expect(kindOf("gitlab", "gitlab")).toBe("gitlab");
   expect(kindOf("github", "gitlab")).toBeNull();

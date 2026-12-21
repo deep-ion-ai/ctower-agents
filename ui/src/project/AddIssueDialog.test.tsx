@@ -153,8 +153,12 @@ describe("checkGitlabIssueRef", () => {
     },
   );
 
-  test("recusa a issue de outro projeto", () => {
-    const r = checkGitlabIssueRef("outro/projeto#5", "grupo/projeto/app");
+  test.each([
+    "outro/projeto#5",
+    "https://gitlab.example.com/outro/projeto/-/issues/5",
+    "https://gitlab.example.com/grupo/projeto/-/work_items/5",
+  ])("recusa a issue de outro projeto: %j", (input) => {
+    const r = checkGitlabIssueRef(input, "grupo/projeto/app");
     expect((r as { error: string }).error).toContain("outro projeto");
   });
 });

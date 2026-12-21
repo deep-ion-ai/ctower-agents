@@ -36,7 +36,7 @@ Desenho completo: `docs/superpowers/specs/2026-10-18-hub-plano-de-controle.md` (
 >
 > Já existe (épico #353): projetos Jira + GitLab (rastreador e forja no cadastro, ambiente de sync, `tracker_status`, regras do agente e sprints do espelho; seção "Projetos"). Hub 1.5 e ambiente 2.4: a UI só oferece o cadastro Jira + GitLab com hub 1.5 ou maior. Na UI web, as regras do agente são só leitura (`hub.rules.get`, `hub.rules.history`, `hub.rules.proposals.list` e o push `hub.rules.changed`); editar, importar e decidir propostas ficam no desktop.
 >
-> Já existe (épico #460): projetos GitLab + GitLab, com issues e repositório no mesmo projeto do GitLab (seção 2, "Projetos"; spec `docs/superpowers/specs/2026-12-21-rastreador-gitlab.md`). Atualize o hub e os ambientes juntos.
+> Já existe (épico #460): projetos GitLab + GitLab, com issues e repositório no mesmo projeto do GitLab (seção 2, "Projetos"; spec `docs/superpowers/specs/2026-12-21-rastreador-gitlab.md`). Hub 1.39 e ambiente 2.37: a UI só oferece as issues no GitLab com hub 1.39 ou maior. **Atualize os ambientes antes de atribuir a eles um projeto desses**: um ambiente anterior ao 2.37 não conhece o rastreador `gitlab`, e a leitura da configuração inteira do hub falha nele.
 >
 > Já existe (#457, épico #456): o status `aguardando_epico` ("aguardando o épico"), da sub-issue com PR mesclado na branch do épico, à espera do merge do épico na base. Não conta como atenção nem como item parado na saúde. Hub 1.7 e ambiente 2.5: **atualize o hub antes dos ambientes**, porque um hub anterior ao 1.7 não interpreta `aguardando_epico` nos eventos de status vindos do ambiente.
 >

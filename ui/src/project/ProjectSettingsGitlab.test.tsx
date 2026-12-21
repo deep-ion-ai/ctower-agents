@@ -47,7 +47,7 @@ function setup(opts: { projects?: HubProjectView[]; protocol?: string } = {}) {
   const api = new FakeDaemonApi([{ ...FakeDaemonApi.wslEnv(), name: "WSL" }])
     .on("dashboard.get", dashboard({ projects: [] }))
     .withHub("ws://mac-mini:7879/ws", true)
-    .onHub("hub.info", hubInfo({ protocol: opts.protocol ?? "1.5" }))
+    .onHub("hub.info", hubInfo({ protocol: opts.protocol ?? "1.39" }))
     .onHub("hub.status", hubStatus())
     .onHub("hub.projects.list", () => projects)
     .onHub("hub.envs.list", [hubEnv()])
@@ -132,12 +132,16 @@ test("cadastro GitLab + GitLab recusa papel de label inválido antes de chamar o
   expect(api.hubCallsTo("hub.projects.add")).toHaveLength(0);
 });
 
-test("hub anterior ao protocolo 1.5: GitLab desabilitado no cadastro", async () => {
-  const { user } = setup({ projects: [], protocol: "1.4" });
+test("hub anterior ao protocolo 1.39: issues no GitLab desabilitadas no cadastro, com aviso", async () => {
+  const { user } = setup({ projects: [], protocol: "1.38" });
   await user.click(await screen.findByRole("button", { name: "+ Novo projeto" }));
   const form = screen.getByRole("form", { name: "Novo projeto" });
   const issues = within(form).getByLabelText("Repositório de demandas (issues)");
-  expect(within(issues).getByRole("option", { name: "GitLab" })).toBeDisabled();
+  await waitFor(() => expect(within(issues).getByRole("option", { name: "GitLab" })).toBeDisabled());
+  // O Jira + GitLab segue disponível.
+  expect(within(issues).getByRole("option", { name: "Jira" })).toBeEnabled();
+  await user.selectOptions(within(form).getByLabelText("Repositório do código-fonte"), "gitlab");
+  expect(form).toHaveTextContent("Issues no GitLab pedem o hub 1.39+ (este é o 1.38).");
 });
 
 test("editar projeto GitLab: mostra o rastreador e só envia o que mudou", async () => {

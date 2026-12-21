@@ -1,6 +1,14 @@
 import { useTower } from "../../state/tower";
 import { useHubConnections } from "../../hub/useConnections";
-import { JIRA_PROTOCOL, hubSupportsJira, kindOf, type CodeHostForm, type IssueHostForm } from "../../hub/tracker";
+import {
+  GITLAB_TRACKER_PROTOCOL,
+  JIRA_PROTOCOL,
+  hubSupportsGitlabTracker,
+  hubSupportsJira,
+  kindOf,
+  type CodeHostForm,
+  type IssueHostForm,
+} from "../../hub/tracker";
 import type { JiraFieldInfo } from "../../protocol/hub-gen";
 import type { ProjectForm } from "./form";
 import { GithubFields, GitlabFields, GitlabTrackerFields, JiraFields } from "./TrackerForm";
@@ -28,6 +36,8 @@ export function GeneralForm({
   // Hub anterior ao protocolo 1.5 (épico #353) não cadastra Jira + GitLab (ignora `tracker` e `forge`).
   const protocol = hub.info?.protocol ?? null;
   const jiraOk = hubSupportsJira(protocol);
+  // O rastreador GitLab (épico #460) é do protocolo 1.39.
+  const gitlabTrackerOk = hubSupportsGitlabTracker(protocol);
   const kind = kindOf(f.code, f.issues);
   // As conexões do cadastro (#238): o projeto escolhe a dele, sem URL nem credencial.
   const { connections } = useHubConnections();
@@ -59,7 +69,7 @@ export function GeneralForm({
           <option value="jira" disabled={withUrl && !jiraOk}>
             Jira
           </option>
-          <option value="gitlab" disabled={withUrl && !jiraOk}>
+          <option value="gitlab" disabled={withUrl && !gitlabTrackerOk}>
             GitLab
           </option>
         </select>
@@ -72,6 +82,7 @@ export function GeneralForm({
       {withUrl && !kind && (
         <p className="start-error hub-wide" role="note">
           Combinação ainda não suportada: use GitHub + GitHub, GitLab + Jira ou GitLab + GitLab.
+          {!gitlabTrackerOk && ` Issues no GitLab pedem o hub ${GITLAB_TRACKER_PROTOCOL}+ (este é o ${protocol}).`}
         </p>
       )}
       {withUrl && f.code === "github" && (
