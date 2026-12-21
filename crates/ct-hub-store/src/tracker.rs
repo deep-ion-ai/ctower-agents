@@ -1183,6 +1183,41 @@ mod tests {
         assert_eq!(project(&hub).sync_env_id.as_deref(), Some("b"));
     }
 
+    /// Critério de aceite da #464: o épico (label) e as sub-issues (itens
+    /// filhos) do espelho GitLab formam a árvore do projeto no hub.
+    #[test]
+    fn epico_e_sub_issues_do_gitlab_na_arvore_do_projeto() {
+        let hub = hub_com_conexoes();
+        hub.add_project_with(&novo(), &gitlab_gitlab()).unwrap();
+        hub.ingest("a", "a", &[]).unwrap();
+        hub.add_assignment(OWNER, REPO, "a", None).unwrap();
+        let row = |n: i64, parent: Option<i64>, subs: bool| {
+            let mut c = issue(n, "open");
+            if let SyncChange::IssueMirror(m) = &mut c {
+                m.issue.parent_number = parent;
+                m.issue.has_sub_issues = subs;
+            }
+            c
+        };
+        let lote = vec![
+            entry(1, row(1, None, true)),
+            entry(2, row(2, Some(1), false)),
+            entry(3, row(3, Some(1), false)),
+            entry(4, row(4, None, true)),
+        ];
+        assert_eq!(hub.ingest("a", "a", &lote).unwrap().applied, 4);
+        let tree = hub.tree(OWNER, REPO).unwrap().unwrap();
+        let roots: Vec<(i64, bool, Vec<i64>)> = tree
+            .roots
+            .iter()
+            .map(|n| {
+                let kids = n.children.iter().map(|c| c.issue.gh_number).collect();
+                (n.issue.gh_number, n.issue.has_sub_issues, kids)
+            })
+            .collect();
+        assert_eq!(roots, vec![(1, true, vec![2, 3]), (4, true, vec![])]);
+    }
+
     #[test]
     fn exclusao_e_recadastro_limpam_o_espelho_e_o_ambiente_de_sync() {
         let hub = hub_jira();
