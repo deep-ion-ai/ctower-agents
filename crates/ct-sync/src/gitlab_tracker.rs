@@ -13,6 +13,12 @@
 //! (com work item, fora do filtro) e as que o último ciclo não leu são
 //! lidas pelo número (`issues/<iid>` e a hierarquia).
 //!
+//! Épicos e sub-issues (#464): a issue com a `epic_label` é épico, com ou
+//! sem filhos; os itens filhos da hierarquia têm o pai no `parent_number`,
+//! e a issue com filhos tem sub-issues mesmo sem a label (a regra de pais
+//! do GitHub). A hierarquia vale dos dois lados: o pai lido no ciclo corrige
+//! o pai dos filhos já espelhados que o ciclo não releu.
+//!
 //! A marca da reconciliação (`gitlab:full:<owner>/<repo>`) leva o caminho
 //! do projeto, o host, a label de épico e o mapa de labels (mudar um deles
 //! relê todas as issues) e o filtro (labels, milestone e limite: mudar um
@@ -33,7 +39,7 @@ use ct_gitlab::{issue_row, GitlabError, Glab, Hierarchy, IssueQuery};
 use ct_jira::Secret;
 use ct_ledger::{IssueRow, Project};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::AtomicUsize;
 
 /// Versão do que a leitura extrai de cada issue do GitLab: subir o número
@@ -211,6 +217,53 @@ fn read_item(
     Ok((v, h))
 }
 
+/// O lado do pai da hierarquia (#464): a issue lida no ciclo diz os filhos
+/// dela, e os filhos já no espelho que o ciclo não leu (sem `updated_at`
+/// novo, ou fora do incremental) passam a apontar para ela; os que
+/// apontavam para ela e não estão mais entre os filhos ficam sem pai. A
+/// hierarquia lida do próprio filho prevalece. Filho fora do espelho (fora
+/// do filtro) não entra: o conjunto espelhado é o do filtro, como no Jira.
+fn adopt_children(
+    kids: &BTreeMap<i64, HashSet<i64>>,
+    read: &HashSet<i64>,
+    input: &TrackerInput,
+    applied: &HashMap<i64, IssueRow>,
+) -> Vec<IssueRow> {
+    let row = |n: i64| applied.get(&n).or_else(|| input.cached.get(&n));
+    let mut out: BTreeMap<i64, IssueRow> = BTreeMap::new();
+    for (&p, cs) in kids {
+        let mut cs: Vec<i64> = cs.iter().copied().collect();
+        cs.sort();
+        for c in cs {
+            if c == p || read.contains(&c) || out.contains_key(&c) {
+                continue;
+            }
+            if let Some(r) = row(c).filter(|r| r.parent_number != Some(p)) {
+                let mut r = r.clone();
+                r.parent_number = Some(p);
+                out.insert(c, r);
+            }
+        }
+    }
+    let mirror: BTreeSet<i64> = input.cached.keys().chain(applied.keys()).copied().collect();
+    for n in mirror {
+        if read.contains(&n) || out.contains_key(&n) {
+            continue;
+        }
+        let Some(r) = row(n) else { continue };
+        let orphan = r
+            .parent_number
+            .and_then(|p| kids.get(&p))
+            .is_some_and(|cs| !cs.contains(&n));
+        if orphan {
+            let mut r = r.clone();
+            r.parent_number = None;
+            out.insert(n, r);
+        }
+    }
+    out.into_values().collect()
+}
+
 /// Busca o projeto no GitLab: lista o recorte do ciclo e lê cada issue nova
 /// ou que mudou desde o cache, em lotes de `batch_size` entregues ao
 /// `on_batch` (que grava), como o `fetch` do Jira. A marca da
@@ -283,6 +336,9 @@ pub(crate) fn fetch(
     let mut done = 0;
     let mut applied: HashMap<i64, IssueRow> = HashMap::new();
     let mut parents = HashSet::new();
+    // Os lidos neste ciclo (com a hierarquia) e os filhos de cada um.
+    let mut read_iids = HashSet::new();
+    let mut kids: BTreeMap<i64, HashSet<i64>> = BTreeMap::new();
     for chunk in items.chunks(batch_size.max(1)) {
         let read = read_all(
             chunk,
@@ -297,13 +353,27 @@ pub(crate) fn fetch(
             failed_iids.push(it.iid);
             failed.push((it.to_string(), e.to_string()));
         }
-        let rows = read.ok.iter().filter_map(|(v, h)| issue_row(v, h, cfg));
+        let rows: Vec<IssueRow> = read
+            .ok
+            .iter()
+            .filter_map(|(v, h)| {
+                let r = issue_row(v, h, cfg)?;
+                read_iids.insert(r.gh_number);
+                kids.insert(r.gh_number, h.children.iter().copied().collect());
+                Some(r)
+            })
+            .collect();
         let rows = link_batch(rows, input, &mut applied, &mut parents);
         // O que o lote leu fica gravado mesmo se o ciclo cair agora.
         on_batch(rows, done, total)?;
         if let Some(e) = read.fatal {
             return Err(e);
         }
+    }
+    let adopted = adopt_children(&kids, &read_iids, input, &applied);
+    if !adopted.is_empty() {
+        let rows = link_batch(adopted, input, &mut applied, &mut parents);
+        on_batch(rows, done, total)?;
     }
 
     // Poda: só na reconciliação, com algo já espelhado antes do ciclo (no
@@ -787,6 +857,138 @@ mod tests {
         assert!(g.sync.sync_all().unwrap()[0].ok);
         assert_eq!(g.hierarchy_reads(), vec![1, 2]);
         assert!(g.issues()[0].labels.contains(&"chore".to_string()));
+    }
+
+    /// Critério de aceite da #464: a issue com a label de épico é o épico,
+    /// os itens filhos dela são as sub-issues, e o filho de uma issue que
+    /// não é épico segue a regra de pais (a issue com filhos também tem
+    /// sub-issues), como no GitHub. Tudo sobe ao hub.
+    #[test]
+    fn epico_com_filhos_e_neto() {
+        let g = setup(true);
+        g.glab.set_issues(&[
+            issue(1, 1, &["Epic"]),
+            issue(2, 2, &[]),
+            issue(3, 3, &["bug"]),
+            issue(4, 4, &[]),
+        ]);
+        g.glab.set_hierarchy(HOST, PATH, 1, None, &[2, 3]);
+        g.glab.set_hierarchy(HOST, PATH, 2, Some(1), &[4]);
+        g.glab.set_hierarchy(HOST, PATH, 3, Some(1), &[]);
+        g.glab.set_hierarchy(HOST, PATH, 4, Some(2), &[]);
+        assert!(g.sync.sync_all().unwrap()[0].ok);
+
+        let i = g.issues();
+        let rel: Vec<_> = i
+            .iter()
+            .map(|r| (r.gh_number, r.parent_number, r.has_sub_issues))
+            .collect();
+        assert_eq!(
+            rel,
+            vec![
+                (1, None, true),
+                (2, Some(1), true),
+                (3, Some(1), false),
+                (4, Some(2), false),
+            ]
+        );
+        let up: Vec<(i64, Option<i64>, bool)> = g
+            .outbox()
+            .iter()
+            .filter_map(|c| match c {
+                SyncChange::IssueMirror(m) if !m.removed => Some((
+                    m.issue.gh_number,
+                    m.issue.parent_number,
+                    m.issue.has_sub_issues,
+                )),
+                _ => None,
+            })
+            .collect();
+        for r in &rel {
+            assert!(up.contains(r), "{r:?} fora do outbox: {up:?}");
+        }
+    }
+
+    /// Épico sem filhos é épico (pela label).
+    #[test]
+    fn epico_vazio_e_epico() {
+        let g = setup(false);
+        g.glab
+            .set_issues(&[issue(1, 1, &["epic"]), issue(2, 2, &[])]);
+        g.glab.set_hierarchy(HOST, PATH, 1, None, &[]);
+        assert!(g.sync.sync_all().unwrap()[0].ok);
+        let i = g.issues();
+        assert!(i[0].has_sub_issues && i[0].parent_number.is_none());
+        assert!(!i[1].has_sub_issues && i[1].parent_number.is_none());
+    }
+
+    /// A label de épico removida da issue: sem filhos, ela deixa de ser
+    /// épico no próximo ciclo; com filhos, segue com sub-issues (a
+    /// hierarquia), como no GitHub.
+    #[test]
+    fn label_de_epico_removida() {
+        let g = setup(false);
+        g.glab.set_issues(&[
+            issue(1, 1, &["epic"]),
+            issue(2, 2, &["epic"]),
+            issue(3, 3, &[]),
+        ]);
+        g.glab.set_hierarchy(HOST, PATH, 2, None, &[3]);
+        g.glab.set_hierarchy(HOST, PATH, 3, Some(2), &[]);
+        assert!(g.sync.sync_all().unwrap()[0].ok);
+        assert!(g.issues()[0].has_sub_issues && g.issues()[1].has_sub_issues);
+
+        g.glab
+            .set_issues(&[issue(1, 7, &[]), issue(2, 8, &[]), issue(3, 3, &[])]);
+        assert!(g.sync.sync_all().unwrap()[0].ok);
+        let i = g.issues();
+        assert!(!i[0].has_sub_issues, "sem label nem filhos: {:?}", i[0]);
+        assert!(i[1].has_sub_issues, "com filhos: {:?}", i[1]);
+        assert_eq!(i[2].parent_number, Some(2));
+    }
+
+    /// Mudar a label de épico do cadastro relê todas as issues (como o
+    /// `type_map` no Jira): o épico passa a ser o da nova label.
+    #[test]
+    fn mudar_a_label_de_epico_rele_tudo() {
+        let g = setup(false);
+        g.glab
+            .set_issues(&[issue(1, 1, &["epic"]), issue(2, 2, &["Épico"])]);
+        assert!(g.sync.sync_all().unwrap()[0].ok);
+        assert!(g.issues()[0].has_sub_issues && !g.issues()[1].has_sub_issues);
+
+        assign(&g.env, tracker(|t| t.epic_label = "épico".into()), false, 2);
+        g.glab.clear_calls();
+        assert!(g.sync.sync_all().unwrap()[0].ok);
+        assert_eq!(g.hierarchy_reads(), vec![1, 2]);
+        assert!(!g.issues()[0].has_sub_issues && g.issues()[1].has_sub_issues);
+    }
+
+    /// A hierarquia mudada só do lado do pai (o filho sem `updated_at`
+    /// novo, fora do incremental): o filho ganha o pai e, retirado dos
+    /// filhos, o perde.
+    #[test]
+    fn hierarquia_mudada_pelo_pai_corrige_o_filho() {
+        let g = setup(false);
+        g.glab
+            .set_issues(&[issue(1, 1, &["epic"]), issue(2, 2, &[])]);
+        assert!(g.sync.sync_all().unwrap()[0].ok);
+        assert_eq!(g.issues()[1].parent_number, None);
+
+        g.glab.set_hierarchy(HOST, PATH, 1, None, &[2]);
+        g.glab
+            .set_issues(&[issue(1, 5, &["epic"]), issue(2, 2, &[])]);
+        g.glab.clear_calls();
+        assert!(g.sync.sync_all().unwrap()[0].ok);
+        assert_eq!(g.hierarchy_reads(), vec![1], "o filho não é relido");
+        assert_eq!(g.issues()[1].parent_number, Some(1));
+
+        g.glab.set_hierarchy(HOST, PATH, 1, None, &[]);
+        g.glab
+            .set_issues(&[issue(1, 6, &["epic"]), issue(2, 2, &[])]);
+        assert!(g.sync.sync_all().unwrap()[0].ok);
+        assert_eq!(g.issues()[1].parent_number, None);
+        assert!(g.issues()[0].has_sub_issues, "épico vazio pela label");
     }
 
     /// Critério de aceite da #463: o token sem o escopo `api` deixa o
