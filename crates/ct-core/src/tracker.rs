@@ -29,6 +29,15 @@ str_enum!(TrackerKind, "tracker_kind", {
 });
 str_enum!(ForgeKind, "forge_kind", { Github => "github", Gitlab => "gitlab" });
 
+impl TrackerKind {
+    /// As issues do rastreador são lidas pelo ambiente de sync do projeto
+    /// e sobem ao hub pelo espelho (`issue_mirror`, `tracker_status`): o
+    /// Jira e o GitLab (épico #460). As do GitHub, o hub lê sozinho.
+    pub fn synced_by_env(self) -> bool {
+        matches!(self, TrackerKind::Jira | TrackerKind::Gitlab)
+    }
+}
+
 // Papel de um tipo de issue do Jira no Control Tower (spec §6.3): `epic`
 // vira épico, `bug` e `chore` valem como as labels do GitHub no prefixo da
 // branch, e `ignore` tira a issue do espelho.
@@ -677,6 +686,13 @@ pub struct GitlabReadiness {
     pub credential_from_env: bool,
     /// `glab api version` respondeu com o token.
     pub api_ok: bool,
+    /// O token tem o escopo `api` (`personal_access_tokens/self`), que as
+    /// sessões precisam para criar issues pelo glab. Só no projeto com
+    /// rastreador GitLab; `None` = não conferido (rastreador Jira, ou o
+    /// GitLab não diz os escopos do token).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub api_scope: Option<bool>,
     pub error: Option<String>,
 }
 

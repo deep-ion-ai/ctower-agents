@@ -25,6 +25,10 @@
 //!   `hierarchy/<iid>.json` (a resposta do `api graphql` com o `workItems(iid:
 //!   "<iid>")`; com `after: "<cursor>"`, `hierarchy/<iid>.after-<cursor>.json`;
 //!   sem o arquivo, nenhum item);
+//! - escopos do token (#463): `scopes.json` (`personal_access_tokens/self`;
+//!   sem o arquivo, `["api"]`; com `scopes-404`, 404);
+//! - falha de uma issue (#463): `hierarchy/<iid>.fail` e `issue/<iid>.fail`
+//!   dão o 500 do GitLab na leitura da hierarquia e da issue;
 //! - falhas por arquivo: `fail-401` (o GitLab recusa o token),
 //!   `echo-token` (o erro ecoa o token, para conferir a redação) e `sleep`
 //!   (segundos antes de responder, para o prazo).
@@ -168,6 +172,26 @@ impl FakeGlab {
                 .and_then(Value::as_str)
                 .map(String::from);
         }
+    }
+
+    /// Escopos do token no `personal_access_tokens/self`; `None` = o
+    /// endpoint dá 404 (GitLab antigo).
+    pub fn set_scopes(&self, scopes: Option<&[&str]>) {
+        let _ = std::fs::remove_file(self.dir.join("scopes.json"));
+        self.flag("scopes-404", scopes.is_none());
+        if let Some(s) = scopes {
+            std::fs::write(self.dir.join("scopes.json"), json!(s).to_string()).unwrap();
+        }
+    }
+
+    /// A leitura da hierarquia da issue `iid` falha (500) enquanto `on`.
+    pub fn fail_hierarchy(&self, iid: i64, on: bool) {
+        self.flag(&format!("hierarchy/{iid}.fail"), on);
+    }
+
+    /// A leitura da issue `iid` (`issues/<iid>`) falha (500) enquanto `on`.
+    pub fn fail_issue(&self, iid: i64, on: bool) {
+        self.flag(&format!("issue/{iid}.fail"), on);
     }
 
     fn write_list(&self, dir: &str, id: i64, items: &[Value]) {
@@ -418,6 +442,9 @@ case "$1" in
               esac ;;
           esac
         done
+        if [ -f "$d/hierarchy/$iid.fail" ]; then
+          echo 'glab: 500 Internal Server Error (HTTP 500)' >&2; exit 1
+        fi
         f="$d/hierarchy/$iid.json"
         if [ -n "$after" ]; then f="$d/hierarchy/$iid.after-$after.json"; fi
         if [ -f "$f" ]; then cat "$f"; else echo '{{"data":{{"project":{{"workItems":{{"nodes":[]}}}}}}}}'; fi
@@ -455,7 +482,15 @@ case "$1" in
         f="$d/issues/$p.json"
         if [ -f "$f" ]; then cat "$f"; else echo '[]'; fi
         exit 0 ;;
+      personal_access_tokens/self)
+        if [ -f "$d/scopes-404" ]; then echo 'glab: 404 Not found (HTTP 404)' >&2; exit 1; fi
+        s='["api"]'
+        if [ -f "$d/scopes.json" ]; then s="$(cat "$d/scopes.json")"; fi
+        echo "{{\"id\":1,\"name\":\"ctower\",\"active\":true,\"scopes\":$s}}"; exit 0 ;;
       projects/*/issues/*)
+        if [ -f "$d/issue/${{ep##*/}}.fail" ]; then
+          echo 'glab: 500 Internal Server Error (HTTP 500)' >&2; exit 1
+        fi
         f="$d/issue/${{ep##*/}}.json"
         if [ -f "$f" ]; then cat "$f"; exit 0; fi
         echo 'glab: 404 Not found (HTTP 404)' >&2; exit 1 ;;

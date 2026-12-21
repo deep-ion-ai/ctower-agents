@@ -44,6 +44,15 @@
 //! (#134): o pipeline enquanto o SHA for novo ou não tiver concluído, as
 //! discussões quando o `updated_at` do MR muda.
 //!
+//! O rastreador também pode ser o GitLab (épico #460, issue #463), no
+//! mesmo GitLab da forja: o ciclo separa o lado do rastreador (Jira ou
+//! GitLab: prontidão e leitura das issues, [`crate::gitlab_tracker`]) do
+//! lado da forja GitLab (os MRs, que não mudam). As peças do ciclo valem
+//! para os dois rastreadores: a agenda da reconciliação ([`schedule`]), a
+//! leitura item a item com as falhas seguidas ([`read_all`]), os lotes
+//! ([`link_batch`]) e a poda com as issues fixadas ([`prune_plan`]). As
+//! marcas no `gh_etag` levam o tipo do rastreador (`gitlab:full:…`).
+//!
 //! No ambiente de sync do projeto (`sync_role`), as issues e os MRs que
 //! mudaram sobem como `issue_mirror` e `pr_mirror` (dentro do
 //! `apply_github`) e o fim de cada ciclo, com ou sem erro, como
@@ -51,10 +60,11 @@
 
 use crate::github::ProjectSync;
 use crate::gitlab::{project_path, GitlabRemote};
-use ct_core::provider::CredentialSource;
+use ct_core::provider::{CredentialSource, ProviderKind};
 use ct_core::{
-    now_ms, GitlabConfig, GitlabReadiness, JiraConfig, JiraReadiness, PrState, ResolvedConnections,
-    TrackerIssueAdded, TrackerKind, TrackerProgress, TrackerReadiness, WorkItemStatus,
+    now_ms, GitlabConfig, GitlabReadiness, GitlabTrackerConfig, JiraConfig, JiraReadiness, PrState,
+    ResolvedConnections, TrackerConfig, TrackerIssueAdded, TrackerKind, TrackerProgress,
+    TrackerReadiness, WorkItemStatus,
 };
 use ct_gitlab::{mr_row, Associations, Glab};
 use ct_jira::{
@@ -74,10 +84,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Intervalo entre reconciliações completas.
-const FULL_EVERY_MS: i64 = 24 * 3_600_000;
+pub(crate) const FULL_EVERY_MS: i64 = 24 * 3_600_000;
 /// Folga do recorte incremental, em minutos, além do tempo desde o último
 /// sucesso.
-const INCREMENTAL_SLACK_MIN: i64 = 5;
+pub(crate) const INCREMENTAL_SLACK_MIN: i64 = 5;
 /// `issue view` em paralelo (o primeiro ciclo lê todas as issues).
 const VIEW_WORKERS: usize = 4;
 /// Issues lidas por lote: cada lote vai ao ledger (e ao hub) quando
@@ -156,15 +166,22 @@ impl TrackerSyncConfig {
     }
 }
 
+/// Chave `<rastreador>:<what>:<owner>/<repo>` no `gh_etag` (`full`, a
+/// marca da reconciliação; `retry`, as issues a ler de novo; `pinned`, as
+/// fixadas fora do filtro).
+pub(crate) fn mark_key(tracker: TrackerKind, what: &str, owner: &str, repo: &str) -> String {
+    format!("{tracker}:{what}:{}", project_key(owner, repo))
+}
+
 /// Chave da marca da última reconciliação no `gh_etag`.
 pub fn full_mark_key(owner: &str, repo: &str) -> String {
-    format!("jira:full:{}", project_key(owner, repo))
+    mark_key(TrackerKind::Jira, "full", owner, repo)
 }
 
 /// Chave, no `gh_etag`, das issues que o último ciclo concluído não
 /// conseguiu ler (separadas por espaço): o ciclo seguinte lê de novo.
 pub fn retry_key(owner: &str, repo: &str) -> String {
-    format!("jira:retry:{}", project_key(owner, repo))
+    mark_key(TrackerKind::Jira, "retry", owner, repo)
 }
 
 /// Versão do que a leitura extrai de cada issue. Subir o número faz a
@@ -178,7 +195,7 @@ pub const MIRROR_VERSION: i64 = 5;
 /// ter work item (separadas por espaço): cada ciclo as lê pela chave, como
 /// as de `retry_key`, porque a listagem com o JQL não as traz.
 pub fn pinned_key(owner: &str, repo: &str) -> String {
-    format!("jira:pinned:{}", project_key(owner, repo))
+    mark_key(TrackerKind::Jira, "pinned", owner, repo)
 }
 
 /// Fração do espelho acima da qual a poda, com o JQL igual ao do último
@@ -228,26 +245,113 @@ fn filter_fingerprint(c: &JiraConfig) -> [serde_json::Value; 3] {
 
 /// A configuração da marca da reconciliação: a da leitura mais o filtro.
 /// Com outro valor, o ciclo é uma reconciliação.
+#[cfg(test)]
 fn fingerprint(c: &JiraConfig, url: &str) -> String {
-    let mut v = read_fingerprint(c, url);
-    for (k, f) in FILTER_KEYS.iter().zip(filter_fingerprint(c)) {
-        v[*k] = f;
+    merged_fingerprint(
+        read_fingerprint(c, url),
+        &FILTER_KEYS,
+        &filter_fingerprint(c),
+    )
+}
+
+/// A marca da leitura (`read`) com as chaves do filtro.
+pub(crate) fn merged_fingerprint(
+    mut read: serde_json::Value,
+    keys: &[&str],
+    filter: &[serde_json::Value],
+) -> String {
+    for (k, f) in keys.iter().zip(filter) {
+        read[*k] = f.clone();
     }
-    v.to_string()
+    read.to_string()
+}
+
+/// O que a marca da última reconciliação diz do ciclo de agora, para
+/// qualquer rastreador: a marca da leitura (`read`) e o filtro (`keys` e
+/// `filter`, na mesma ordem).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Schedule {
+    /// Reconciliação: primeiro ciclo, configuração mudada ou 24 h desde a
+    /// última.
+    pub full: bool,
+    /// Relê todas as issues listadas (a configuração da leitura mudou).
+    pub reread_all: bool,
+    /// Nova marca, gravada só com o sucesso do ciclo (só na reconciliação).
+    pub mark: Option<String>,
+    /// O filtro mudou desde a última reconciliação (a poda grande é
+    /// esperada).
+    pub filter_changed: bool,
+}
+
+pub(crate) fn schedule(
+    read: serde_json::Value,
+    keys: &[&str],
+    filter: &[serde_json::Value],
+    input: &TrackerInput,
+    now: i64,
+) -> Schedule {
+    let fp = merged_fingerprint(read.clone(), keys, filter);
+    // A marca de antes, em JSON; a de antes das sprints não tem `mirror` e
+    // a ilegível conta como outra configuração.
+    let old: Option<serde_json::Value> = input
+        .mark
+        .as_ref()
+        .and_then(|(_, f)| serde_json::from_str(f).ok());
+    let reread_all = input.mark.is_some()
+        && old
+            .as_ref()
+            .map(|o| {
+                let mut o = o.clone();
+                if let Some(m) = o.as_object_mut() {
+                    for k in keys {
+                        m.remove(*k);
+                    }
+                }
+                o
+            })
+            .as_ref()
+            != Some(&read);
+    // A marca anterior a uma chave do filtro não a tem: conta como filtro
+    // mudado (a primeira poda pelo limite é esperada).
+    let filter_changed = input.mark.is_some()
+        && old
+            .as_ref()
+            .map(|o| keys.iter().map(|k| o.get(*k).cloned()).collect::<Vec<_>>())
+            != Some(filter.iter().cloned().map(Some).collect());
+    let full = match (&input.mark, input.last_ok_at) {
+        (Some((at, f)), Some(_)) => *f != fp || now - at >= FULL_EVERY_MS,
+        _ => true,
+    };
+    if !full {
+        return Schedule {
+            full,
+            reread_all: false,
+            mark: None,
+            filter_changed: false,
+        };
+    }
+    Schedule {
+        full,
+        reread_all,
+        mark: Some(format!("{now} {fp}")),
+        filter_changed,
+    }
 }
 
 /// O que a busca precisa do ledger, lido de uma vez (lock curto).
-struct TrackerInput {
-    cached: HashMap<i64, IssueRow>,
+pub(crate) struct TrackerInput {
+    pub(crate) cached: HashMap<i64, IssueRow>,
     /// `(quando, configuração)` da última reconciliação.
-    mark: Option<(i64, String)>,
-    last_ok_at: Option<i64>,
-    /// Chaves que o último ciclo concluído não leu (`retry_key`).
-    retry: Vec<String>,
-    /// Chaves fora do JQL mantidas por ter work item (`pinned_key`).
-    pinned: Vec<String>,
+    pub(crate) mark: Option<(i64, String)>,
+    pub(crate) last_ok_at: Option<i64>,
+    /// Chaves que o último ciclo concluído não leu (`retry_key`; no GitLab,
+    /// os números).
+    pub(crate) retry: Vec<String>,
+    /// Chaves fora do filtro mantidas por ter work item (`pinned_key`; no
+    /// GitLab, os números).
+    pub(crate) pinned: Vec<String>,
     /// Números das issues com work item (qualquer status) neste ambiente.
-    work_items: HashSet<i64>,
+    pub(crate) work_items: HashSet<i64>,
     /// `(work item, branch)` cujos MRs o ciclo lê: com branch registrada,
     /// não concluído e com o último MR do espelho não mesclado.
     watched: Vec<(i64, String)>,
@@ -257,13 +361,30 @@ struct TrackerInput {
 }
 
 impl TrackerInput {
-    fn load(l: &Ledger, project: &Project) -> ct_ledger::Result<Self> {
-        let mark = l
-            .etag(&full_mark_key(&project.gh_owner, &project.gh_repo))?
-            .and_then(|m| {
-                let (at, fp) = m.split_once(' ')?;
-                Some((at.parse().ok()?, fp.to_string()))
-            });
+    /// Sem nada (testes do recorte).
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        TrackerInput {
+            cached: HashMap::new(),
+            mark: None,
+            last_ok_at: None,
+            retry: Vec::new(),
+            pinned: Vec::new(),
+            work_items: HashSet::new(),
+            watched: Vec::new(),
+            checks: HashMap::new(),
+        }
+    }
+
+    /// As marcas do `gh_etag` são as do rastreador do projeto
+    /// ([`mark_key`]).
+    pub(crate) fn load(l: &Ledger, project: &Project) -> ct_ledger::Result<Self> {
+        let kind = project.tracker.kind();
+        let key = |what: &str| mark_key(kind, what, &project.gh_owner, &project.gh_repo);
+        let mark = l.etag(&key("full"))?.and_then(|m| {
+            let (at, fp) = m.split_once(' ')?;
+            Some((at.parse().ok()?, fp.to_string()))
+        });
         Ok(TrackerInput {
             cached: l
                 .list_issues(project.id)?
@@ -273,11 +394,11 @@ impl TrackerInput {
             mark,
             last_ok_at: l.sync_state(project.id)?.and_then(|s| s.last_ok_at),
             retry: l
-                .etag(&retry_key(&project.gh_owner, &project.gh_repo))?
+                .etag(&key("retry"))?
                 .map(|r| r.split_whitespace().map(String::from).collect())
                 .unwrap_or_default(),
             pinned: l
-                .etag(&pinned_key(&project.gh_owner, &project.gh_repo))?
+                .etag(&key("pinned"))?
                 .map(|r| r.split_whitespace().map(String::from).collect())
                 .unwrap_or_default(),
             work_items: l
@@ -334,54 +455,27 @@ struct Plan {
 }
 
 fn plan(cfg: &JiraConfig, url: &str, input: &TrackerInput, now: i64) -> Plan {
-    let fp = fingerprint(cfg, url);
+    let s = schedule(
+        read_fingerprint(cfg, url),
+        &FILTER_KEYS,
+        &filter_fingerprint(cfg),
+        input,
+        now,
+    );
     let filter = cfg.effective_jql();
     let wrap = |cond: &str| match filter.as_str() {
         "" => cond.to_string(),
         q => format!("({q}) AND {cond}"),
     };
-    // A marca de antes, em JSON; a de antes das sprints não tem `mirror` e
-    // a ilegível conta como outra configuração.
-    let old: Option<serde_json::Value> = input
-        .mark
-        .as_ref()
-        .and_then(|(_, f)| serde_json::from_str(f).ok());
-    let reread_all = input.mark.is_some()
-        && old
-            .as_ref()
-            .map(|o| {
-                let mut o = o.clone();
-                if let Some(m) = o.as_object_mut() {
-                    for k in FILTER_KEYS {
-                        m.remove(k);
-                    }
-                }
-                o
-            })
-            .as_ref()
-            != Some(&read_fingerprint(cfg, url));
-    // A marca anterior ao modo e ao limite não tem essas chaves: conta como
-    // filtro mudado (a primeira poda pelo limite é esperada).
-    let filter_changed = input.mark.is_some()
-        && old.as_ref().map(|o| {
-            FILTER_KEYS
-                .iter()
-                .map(|k| o.get(*k).cloned())
-                .collect::<Vec<_>>()
-        }) != Some(filter_fingerprint(cfg).into_iter().map(Some).collect());
-    let full = match (&input.mark, input.last_ok_at) {
-        (Some((at, f)), Some(_)) => *f != fp || now - at >= FULL_EVERY_MS,
-        _ => true,
-    };
-    if full {
+    if s.full {
         // Abertas e fechadas nos últimos 30 dias, como no GitHub. A
         // categoria vai pelo id (3 = Done): o nome aparece traduzido.
         return Plan {
             jql: wrap("(statusCategory != 3 OR updated >= -30d)"),
-            reread_all,
-            mark: Some(format!("{now} {fp}")),
+            reread_all: s.reread_all,
+            mark: s.mark,
             prune: !filter.is_empty() || cfg.issue_limit().is_some(),
-            filter_changed,
+            filter_changed: s.filter_changed,
         };
     }
     let since = input.last_ok_at.unwrap_or(now);
@@ -479,11 +573,22 @@ fn row_refused(key: &str, v: &serde_json::Value, cfg: &JiraConfig) -> String {
 }
 
 /// Erro de um ciclo: a mensagem vai ao `sync_state` (nunca com a senha).
-type CycleError = String;
+pub(crate) type CycleError = String;
 
-/// Credenciais do ciclo: a senha do Jira e o token do GitLab (`None` sem
-/// forja GitLab).
-type Tokens = (Arc<Secret>, Option<Arc<Secret>>);
+/// Credenciais do ciclo.
+struct Tokens {
+    /// A do rastreador: a senha do Jira ou o token do GitLab.
+    tracker: Arc<Secret>,
+    /// O token do GitLab da forja (`None` sem forja GitLab; no GitLab +
+    /// GitLab, o mesmo do rastreador).
+    forge: Option<Arc<Secret>>,
+}
+
+/// O lado do rastreador de um ciclo.
+enum Side {
+    Jira(JiraConfig, JiraCli),
+    Gitlab(GitlabTrackerConfig),
+}
 
 pub struct JiraGitlabSync {
     handle: SyncHandle,
@@ -504,16 +609,17 @@ impl JiraGitlabSync {
         }
     }
 
-    /// O projeto é deste laço (rastreador Jira).
+    /// O projeto é deste laço (rastreador Jira ou GitLab,
+    /// [`TrackerKind::synced_by_env`]).
     pub fn handles(&self, project_id: i64) -> bool {
         self.handle
             .ledger()
             .get_project(project_id)
-            .is_ok_and(|p| p.tracker.kind() == TrackerKind::Jira)
+            .is_ok_and(|p| p.tracker.kind().synced_by_env())
     }
 
-    /// Prontidão de cada projeto Jira atribuído, do último ciclo (sem rodar
-    /// nada agora).
+    /// Prontidão de cada projeto Jira ou GitLab atribuído, do último ciclo
+    /// (sem rodar nada agora).
     pub fn readiness(&self) -> Vec<TrackerReadiness> {
         self.readiness
             .lock()
@@ -552,7 +658,7 @@ impl JiraGitlabSync {
             .ledger()
             .list_projects()?
             .iter()
-            .filter(|p| p.tracker.kind() == TrackerKind::Jira)
+            .filter(|p| p.tracker.kind().synced_by_env())
             .map(|p| p.id)
             .collect();
         self.readiness
@@ -566,8 +672,19 @@ impl JiraGitlabSync {
     /// issue" (#434): `{ title, description, url }`, com a `description` como
     /// o Jira a manda (wiki markup ou ADF; o hub converte). Nada é gravado.
     /// Síncrono: chame fora do runtime.
+    ///
+    /// No rastreador GitLab, a `description` já vem em Markdown
+    /// ([`ct_gitlab::description_markdown`]).
     pub fn issue_description(&self, project_id: i64, number: i64) -> Result<serde_json::Value> {
         let project = self.handle.ledger().get_project(project_id)?;
+        if let Some(gl) = project.tracker.gitlab() {
+            let (v, _) = self.gitlab_issue(&project, gl, number, false)?;
+            return Ok(json!({
+                "title": v.get("title").cloned().unwrap_or_default(),
+                "description": ct_gitlab::description_markdown(&v),
+                "url": v.get("web_url").cloned().unwrap_or_default(),
+            }));
+        }
         let (_, conns) = self.jira_of(&project)?;
         let key = ct_core::item_key(&project.tracker_ref(), number);
         let cli = JiraCli::new(&self.cfg.jira_bin, &conns.jira_config_file())
@@ -618,11 +735,30 @@ impl JiraGitlabSync {
     /// (#143). Já no espelho, não chama o Jira. `Ok(None)` = o Jira
     /// respondeu, mas a issue é de um tipo ignorado ou de outro projeto.
     /// Síncrono: chame fora do runtime.
+    ///
+    /// No rastreador GitLab, a issue e a hierarquia dela (o pai) pelo glab.
     pub fn fetch_issue(&self, project_id: i64, number: i64) -> Result<Option<IssueRow>> {
         if let Some(i) = self.handle.ledger().get_issue(project_id, number)? {
             return Ok(Some(i));
         }
         let project = self.handle.ledger().get_project(project_id)?;
+        if let Some(gl) = project.tracker.gitlab() {
+            let (v, h) = self.gitlab_issue(&project, gl, number, true)?;
+            let Some(row) = ct_gitlab::issue_row(&v, &h, gl) else {
+                return Ok(None);
+            };
+            self.handle.ledger().apply_tracker_batch(&GithubSnapshot {
+                project_id,
+                issues: vec![row.clone()],
+                synced_at: now_ms(),
+                ..GithubSnapshot::default()
+            })?;
+            tracing::info!(
+                "gitlab: {} lida direto no GitLab (fora do espelho) para a sessão",
+                ct_core::item_ref(&project.tracker_ref(), number)
+            );
+            return Ok(Some(row));
+        }
         let (jira, conns) = self.jira_of(&project)?;
         let key = ct_core::item_key(&project.tracker_ref(), number);
         let cli = JiraCli::new(&self.cfg.jira_bin, &conns.jira_config_file())
@@ -756,6 +892,36 @@ impl JiraGitlabSync {
             return Err(SessionsError::Invalid(no_connection(project, "Jira")));
         }
         Ok((jira, conns))
+    }
+
+    /// A issue `number` do rastreador GitLab, lida agora pelo glab, e a
+    /// hierarquia dela (só com `hierarchy`; senão, vazia).
+    fn gitlab_issue(
+        &self,
+        project: &Project,
+        gl: &GitlabTrackerConfig,
+        number: i64,
+        hierarchy: bool,
+    ) -> Result<(serde_json::Value, ct_gitlab::Hierarchy)> {
+        let conns = self.handle.connections.project_connections(project);
+        if conns.get(ProviderKind::Gitlab).is_none() {
+            return Err(SessionsError::Invalid(no_connection(project, "GitLab")));
+        }
+        let cli = self.gitlab_cli(&conns);
+        let path = crate::gitlab_tracker::issues_path(project, gl);
+        let item = ct_core::item_ref(&project.tracker_ref(), number);
+        let fail =
+            |e: ct_gitlab::GitlabError| SessionsError::Invalid(format!("GitLab, {item}: {e}"));
+        let v = self
+            .gitlab_call(project, |t| cli.issue(t, &path, number))
+            .map_err(fail)?;
+        let h = match hierarchy {
+            true => self
+                .gitlab_call(project, |t| cli.hierarchy(t, &path, number))
+                .map_err(fail)?,
+            false => ct_gitlab::Hierarchy::default(),
+        };
+        Ok((v, h))
     }
 
     /// Um projeto, como no laço (token em cache).
@@ -893,22 +1059,30 @@ impl JiraGitlabSync {
         let from_env = |s: Option<ct_core::EnvSource>| s.is_some_and(|s| s.from_env);
         let jira_from_env = from_env(self.handle.connections.jira_source(&project));
         let gitlab_from_env = from_env(self.handle.connections.gitlab_source(&project));
-        let Some(jira) = project.tracker.jira().cloned() else {
-            return Ok(failed("projeto sem rastreador Jira"));
-        };
         // URL, `config_file`, host e fontes vêm das conexões (#277).
         let conns = self.handle.connections.project_connections(&project);
         let now = now_ms();
-        let cli = JiraCli::new(&self.cfg.jira_bin, &conns.jira_config_file())
-            .with_deadline(self.cfg.view_deadline)
-            .with_list_deadline(self.cfg.list_deadline)
-            .with_list_retry_waits(self.cfg.list_retry_waits.clone());
+        // O lado do rastreador: o jira-cli ou o glab (#463).
+        let side = match &project.tracker {
+            TrackerConfig::Jira(jira) => {
+                let cli = JiraCli::new(&self.cfg.jira_bin, &conns.jira_config_file())
+                    .with_deadline(self.cfg.view_deadline)
+                    .with_list_deadline(self.cfg.list_deadline)
+                    .with_list_retry_waits(self.cfg.list_retry_waits.clone());
+                Side::Jira(jira.clone(), cli)
+            }
+            TrackerConfig::Gitlab(gl) => Side::Gitlab(gl.clone()),
+            TrackerConfig::Github(_) => {
+                return Ok(failed("projeto sem rastreador Jira nem GitLab"));
+            }
+        };
+        let tag = project.tracker.kind().as_str();
 
         let gitlab = project.forge.gitlab().cloned();
-        let (mut readiness, tokens) = self.check(&project, &conns, &cli, gitlab.as_ref(), now);
+        let (mut readiness, tokens) = self.check(&project, &conns, &side, gitlab.as_ref(), now);
         // Token do GitLab para as discussões dos MRs, lidas depois do
         // `apply_github` (#134).
-        let gl_token_after = tokens.as_ref().ok().and_then(|(_, g)| g.clone());
+        let gl_token_after = tokens.as_ref().ok().and_then(|t| t.forge.clone());
         readiness.jira.credential_from_env = jira_from_env;
         readiness.gitlab.credential_from_env = gitlab_from_env;
         let slug = format!("{}/{}", project.gh_owner, project.gh_repo);
@@ -917,7 +1091,7 @@ impl JiraGitlabSync {
         type Read = (GithubSnapshot, Vec<(String, String)>, Option<Pruned>);
         let fetched: std::result::Result<Read, CycleError> = match tokens {
             Err(e) => Err(e),
-            Ok((token, gl_token)) => {
+            Ok(tokens) => {
                 // Lock curto para ler; o jira-cli e o glab rodam sem ele, e
                 // cada lote toma o lock só para gravar.
                 let input = TrackerInput::load(&self.handle.ledger(), &project)?;
@@ -940,7 +1114,7 @@ impl JiraGitlabSync {
                         batched += a.issues;
                     }
                     if done > 0 && total > batch_size {
-                        tracing::info!("jira: {slug} {done} de {total} issues lidas");
+                        tracing::info!("{tag}: {slug} {done} de {total} issues lidas");
                     }
                     let progress = TrackerProgress {
                         done: done as i64,
@@ -949,21 +1123,33 @@ impl JiraGitlabSync {
                     };
                     self.progress(project_id, &readiness, progress, &mut last_sent)
                 };
-                let read = fetch(
-                    &cli,
-                    &token,
-                    &jira,
-                    &conns.jira_url(),
-                    &project,
-                    &input,
-                    now,
-                    batch_size,
-                    &mut on_batch,
-                );
+                let read = match &side {
+                    Side::Jira(jira, cli) => fetch(
+                        cli,
+                        &tokens.tracker,
+                        jira,
+                        &conns.jira_url(),
+                        &project,
+                        &input,
+                        now,
+                        batch_size,
+                        &mut on_batch,
+                    ),
+                    Side::Gitlab(gl) => crate::gitlab_tracker::fetch(
+                        &self.gitlab_cli(&conns),
+                        &tokens.tracker,
+                        gl,
+                        &project,
+                        &input,
+                        now,
+                        batch_size,
+                        &mut on_batch,
+                    ),
+                };
                 read.and_then(|f| {
                     if f.total > 0 {
                         tracing::info!(
-                            "jira: {slug} {} de {} issues lidas em {} s{}",
+                            "{tag}: {slug} {} de {} issues lidas em {} s{}",
                             f.total - f.failed.len(),
                             f.total,
                             (now_ms() - now) / 1000,
@@ -982,7 +1168,7 @@ impl JiraGitlabSync {
                         me: readiness.jira.me.clone(),
                         ..GithubSnapshot::default()
                     };
-                    if let (Some(gl), Some(t)) = (&gitlab, &gl_token) {
+                    if let (Some(gl), Some(t)) = (&gitlab, &tokens.forge) {
                         let glab = self.gitlab_cli(&conns);
                         snap.prs = fetch_mrs(&glab, t, &project, gl, &input)?;
                         snap.pr_checks = Some(fetch_mr_checks(
@@ -1023,8 +1209,12 @@ impl JiraGitlabSync {
                         .handle
                         .ledger()
                         .remove_tracker_issues(project_id, &p.removed)?;
+                    let filter = match side {
+                        Side::Jira(..) => "do JQL",
+                        Side::Gitlab(_) => "do filtro",
+                    };
                     tracing::info!(
-                        "jira: {slug} {n} issue(s) fora do JQL removidas do espelho \
+                        "{tag}: {slug} {n} issue(s) fora {filter} removidas do espelho \
                          ({} mantidas por ter work item)",
                         p.kept.len()
                     );
@@ -1039,7 +1229,7 @@ impl JiraGitlabSync {
                 // das issues não lidas, que o próximo ciclo lê de novo.
                 let warning = failed_warning(&failed);
                 if let Some(w) = &warning {
-                    tracing::warn!("jira: {slug}: {w}");
+                    tracing::warn!("{tag}: {slug}: {w}");
                     self.handle.ledger().record_sync_warning(project_id, w)?;
                 }
                 ProjectSync {
@@ -1153,17 +1343,19 @@ impl JiraGitlabSync {
         self.cfg.gitlab().cli(conns)
     }
 
-    /// Prontidão do jira-cli e do glab (§8.4) e as credenciais do ciclo
-    /// (senha do Jira; token do GitLab, se a forja for GitLab). Cada lado
-    /// para no primeiro item que impede a leitura, e os dois são conferidos
-    /// sempre, para a prontidão mostrar tudo; o ciclo só segue com os dois
-    /// prontos. `jira me` falhando só fica anotado (no jira-cli 1.7.0 ele não
-    /// fala com o servidor).
+    /// Prontidão do rastreador e da forja (§8.4) e as credenciais do
+    /// ciclo. No Jira + GitLab, o jira-cli (senha do Jira) e o glab (token
+    /// do GitLab, se a forja for GitLab): cada lado para no primeiro item
+    /// que impede a leitura, e os dois são conferidos sempre, para a
+    /// prontidão mostrar tudo; o ciclo só segue com os dois prontos. `jira
+    /// me` falhando só fica anotado (no jira-cli 1.7.0 ele não fala com o
+    /// servidor). No GitLab + GitLab (#463), o glab uma vez, com o escopo
+    /// `api` do token, e o mesmo token nos dois lados.
     fn check(
         &self,
         project: &Project,
         conns: &ResolvedConnections,
-        cli: &JiraCli,
+        side: &Side,
         gitlab: Option<&GitlabConfig>,
         now: i64,
     ) -> (TrackerReadiness, std::result::Result<Tokens, CycleError>) {
@@ -1173,36 +1365,49 @@ impl JiraGitlabSync {
             checked_at: now,
             ..TrackerReadiness::default()
         };
-        let token = self.check_jira(&mut r.jira, project, conns, cli);
-        if let Err(e) = &token {
-            r.jira.error.get_or_insert_with(|| e.clone());
-        }
-        let gl_token = match gitlab {
-            None => Ok(None),
-            Some(_) => {
-                let t = self.check_gitlab(&mut r.gitlab, project, conns);
-                if let Err(e) = &t {
-                    r.gitlab.error.get_or_insert_with(|| e.clone());
-                }
-                t.map(Some)
+        let check_gitlab = |r: &mut TrackerReadiness, scope: bool| {
+            let t = self.check_gitlab(&mut r.gitlab, project, conns, scope);
+            if let Err(e) = &t {
+                r.gitlab.error.get_or_insert_with(|| e.clone());
             }
+            t
         };
-        let tokens = token.and_then(|t| gl_token.map(|g| (t, g)));
+        let tokens = match side {
+            Side::Jira(_, cli) => {
+                let token = self.check_jira(&mut r.jira, project, conns, cli);
+                if let Err(e) = &token {
+                    r.jira.error.get_or_insert_with(|| e.clone());
+                }
+                let gl_token = match gitlab {
+                    None => Ok(None),
+                    Some(_) => check_gitlab(&mut r, false).map(Some),
+                };
+                token.and_then(|tracker| gl_token.map(|forge| Tokens { tracker, forge }))
+            }
+            Side::Gitlab(_) => check_gitlab(&mut r, true).map(|t| Tokens {
+                tracker: t.clone(),
+                forge: Some(t),
+            }),
+        };
         (r, tokens)
     }
 
     /// Prontidão do glab: versão, credencial e `glab api version` com o
     /// token (confere host e token numa chamada leve). O token vem do cache
-    /// do ambiente: a fonte não é consultada a cada ciclo (#236).
+    /// do ambiente: a fonte não é consultada a cada ciclo (#236). Com
+    /// `scope` (rastreador GitLab, #463), o token precisa do escopo `api`,
+    /// com que as sessões criam issues pelo glab; o GitLab que não diz os
+    /// escopos do token não impede.
     fn check_gitlab(
         &self,
         g: &mut GitlabReadiness,
         project: &Project,
         conns: &ResolvedConnections,
+        scope: bool,
     ) -> std::result::Result<Arc<Secret>, CycleError> {
         let cli = self.gitlab_cli(conns);
         g.cli = Some(cli.version().map_err(|e| e.to_string())?);
-        if conns.forge.is_none() {
+        if conns.get(ProviderKind::Gitlab).is_none() {
             return Err(no_connection(project, "GitLab"));
         }
         let (token, cached) = self.gitlab_token(project)?;
@@ -1210,6 +1415,28 @@ impl JiraGitlabSync {
         g.credential_cached = cached;
         cli.api_version(&token).map_err(|e| e.to_string())?;
         g.api_ok = true;
+        if scope {
+            let scopes = match cli.token_scopes(&token) {
+                Ok(s) => s,
+                // O token vale, mas não pode ler os próprios dados.
+                Err(ct_gitlab::GitlabError::Forbidden(_)) => None,
+                Err(e) => return Err(e.to_string()),
+            };
+            if let Some(scopes) = scopes {
+                let ok = scopes.iter().any(|s| s == "api");
+                g.api_scope = Some(ok);
+                if !ok {
+                    let has = match scopes.join(", ") {
+                        s if s.is_empty() => "nenhum".to_string(),
+                        s => s,
+                    };
+                    return Err(format!(
+                        "o token do GitLab não tem o escopo api (tem: {has}): as sessões criam \
+                         issues pelo glab; gere um token com o escopo api"
+                    ));
+                }
+            }
+        }
         Ok(token)
     }
 
@@ -1279,27 +1506,27 @@ fn normalize_url(u: &str) -> String {
 /// O que a leitura do Jira deixa para o fim do ciclo (os lotes já foram
 /// gravados): as ETags (marca da reconciliação e chaves a ler de novo) e as
 /// leituras que falharam (`(chave, erro)`).
-struct Fetched {
-    etags: Vec<(String, String)>,
-    failed: Vec<(String, String)>,
+pub(crate) struct Fetched {
+    pub(crate) etags: Vec<(String, String)>,
+    pub(crate) failed: Vec<(String, String)>,
     /// Issues a ler no ciclo.
-    total: usize,
+    pub(crate) total: usize,
     /// Poda da reconciliação (`None` = não houve).
-    pruned: Option<Pruned>,
+    pub(crate) pruned: Option<Pruned>,
 }
 
-/// Issues fora do JQL: as que saem do espelho e as que ficam por ter work
-/// item (lidas pela chave nos ciclos seguintes, `pinned_key`).
+/// Issues fora do filtro: as que saem do espelho e as que ficam por ter
+/// work item (lidas pela chave nos ciclos seguintes, `pinned_key`).
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Pruned {
-    removed: Vec<i64>,
-    kept: Vec<i64>,
+pub(crate) struct Pruned {
+    pub(crate) removed: Vec<i64>,
+    pub(crate) kept: Vec<i64>,
 }
 
 /// Recebe cada lote lido, com o progresso `(lidas, total)`; um lote vazio
 /// com `0` lidas marca o início. Durante a listagem, vem vazio com
 /// `(chaves listadas, 0)`.
-type OnBatch<'a> =
+pub(crate) type OnBatch<'a> =
     dyn FnMut(Vec<IssueRow>, usize, usize) -> std::result::Result<(), CycleError> + 'a;
 
 /// Busca o projeto no Jira: lista o recorte do ciclo e lê cada issue nova ou
@@ -1424,7 +1651,14 @@ fn fetch(
                     .filter_map(|v| list_entry(v, jira))
                     .map(|e| e.number)
                     .collect();
-                prune_plan(&slug, &inside, input, &applied, plan.filter_changed)
+                prune_plan(
+                    JIRA_TAG,
+                    &slug,
+                    &inside,
+                    input,
+                    &applied,
+                    plan.filter_changed,
+                )
             }
         }
     } else {
@@ -1494,21 +1728,35 @@ fn list_logged(
     })
 }
 
-/// Quais issues do espelho saem por estar fora do JQL (`inside` = o que a
-/// listagem com o JQL trouxe). Ficam as com work item e os ancestrais delas
-/// (o épico de uma sub-issue com work item). `None` = sem poda: listagem
-/// vazia (provável erro) ou, com o filtro (JQL, modo e limite) igual ao do
-/// último ciclo, poda de
+/// O rastreador nos logs do ciclo: o prefixo e o nome do filtro.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Tag {
+    pub(crate) tracker: &'static str,
+    pub(crate) filter: &'static str,
+}
+
+const JIRA_TAG: Tag = Tag {
+    tracker: "jira",
+    filter: "JQL",
+};
+
+/// Quais issues do espelho saem por estar fora do filtro (`inside` = o que
+/// a listagem com o filtro trouxe). Ficam as com work item e os ancestrais
+/// delas (o épico de uma sub-issue com work item). `None` = sem poda:
+/// listagem vazia (provável erro) ou, com o filtro (JQL, modo e limite;
+/// labels, milestone e limite no GitLab) igual ao do último ciclo, poda de
 /// mais de `PRUNE_MAX_SHARE` do espelho.
-fn prune_plan(
+pub(crate) fn prune_plan(
+    tag: Tag,
     slug: &str,
     inside: &HashSet<i64>,
     input: &TrackerInput,
     applied: &HashMap<i64, IssueRow>,
     filter_changed: bool,
 ) -> Option<Pruned> {
+    let Tag { tracker, filter } = tag;
     if inside.is_empty() {
-        tracing::warn!("jira: {slug} a listagem do JQL veio vazia, sem poda");
+        tracing::warn!("{tracker}: {slug} a listagem do {filter} veio vazia, sem poda");
         return None;
     }
     let row = |n: i64| applied.get(&n).or_else(|| input.cached.get(&n));
@@ -1541,8 +1789,8 @@ fn prune_plan(
         .partition(|n| keep.contains(n));
     if !filter_changed && removed.len() as f64 > mirror.len() as f64 * PRUNE_MAX_SHARE {
         tracing::warn!(
-            "jira: {slug} a poda tiraria {} de {} issue(s) do espelho com o filtro igual ao \
-             do último ciclo; provável listagem incompleta, sem poda",
+            "{tracker}: {slug} a poda tiraria {} de {} issue(s) do espelho com o filtro igual \
+             ao do último ciclo; provável listagem incompleta, sem poda",
             removed.len(),
             mirror.len()
         );
@@ -1563,11 +1811,21 @@ fn batch_rows(
     applied: &mut HashMap<i64, IssueRow>,
     parents: &mut HashSet<i64>,
 ) -> Vec<IssueRow> {
+    let rows = views.iter().filter_map(|v| issue_row(v, jira, url));
+    link_batch(rows, input, applied, parents)
+}
+
+/// As linhas de um lote, de qualquer rastreador, com os pais marcados
+/// ([`batch_rows`]).
+pub(crate) fn link_batch(
+    read: impl IntoIterator<Item = IssueRow>,
+    input: &TrackerInput,
+    applied: &mut HashMap<i64, IssueRow>,
+    parents: &mut HashSet<i64>,
+) -> Vec<IssueRow> {
     let mut rows: BTreeMap<i64, IssueRow> = BTreeMap::new();
-    for v in views {
-        if let Some(r) = issue_row(&v, jira, url) {
-            rows.insert(r.gh_number, r);
-        }
+    for r in read {
+        rows.insert(r.gh_number, r);
     }
     parents.extend(rows.values().filter_map(|r| r.parent_number));
     for r in rows.values_mut() {
@@ -1706,62 +1964,116 @@ fn fetch_mr_reviews(
     out
 }
 
-/// Leitura de um lote: as issues lidas, as chaves que falharam e o erro
-/// que derruba o ciclo.
-#[derive(Default)]
-struct Read {
-    ok: Vec<serde_json::Value>,
-    failed: Vec<(String, JiraError)>,
-    fatal: Option<CycleError>,
+/// Leitura de um lote: os itens lidos, os que falharam e o erro que
+/// derruba o ciclo.
+pub(crate) struct ReadOf<K, V, E> {
+    pub(crate) ok: Vec<V>,
+    pub(crate) failed: Vec<(K, E)>,
+    pub(crate) fatal: Option<CycleError>,
 }
 
-/// `issue view --raw` de cada chave, `VIEW_WORKERS` por vez. A falha de uma
-/// chave fica no `failed` e a leitura segue; senha recusada, jira-cli
-/// sumido, configuração ausente ou `MAX_FAILS_IN_A_ROW` falhas seguidas
-/// (`in_a_row`, que atravessa os lotes) param o lote e derrubam o ciclo. O
-/// 403 (a senha vale, mas não vê a issue) é só falha da chave e nem conta
-/// nas seguidas: o Jira respondeu (#265).
-fn view_all(cli: &JiraCli, token: &Secret, keys: &[String], in_a_row: &AtomicUsize) -> Read {
+impl<K, V, E> Default for ReadOf<K, V, E> {
+    fn default() -> Self {
+        ReadOf {
+            ok: Vec::new(),
+            failed: Vec::new(),
+            fatal: None,
+        }
+    }
+}
+
+/// Leitura de um lote do Jira (`issue view`).
+type Read = ReadOf<String, serde_json::Value, JiraError>;
+
+/// O que a falha de leitura de um item faz com o ciclo ([`read_all`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// Derruba o ciclo (credencial recusada, CLI sumida).
+    Fatal,
+    /// Falha do item, que conta nas falhas seguidas.
+    Counted,
+    /// Falha do item que não conta nas seguidas: o servidor respondeu
+    /// (acesso negado ao item, #265).
+    Uncounted,
+    /// O item não existe mais: sai da leitura sem falha.
+    Gone,
+}
+
+/// `read` de cada item, `VIEW_WORKERS` por vez. A falha de um item fica no
+/// `failed` e a leitura segue; a falha [`Failure::Fatal`] ou
+/// `MAX_FAILS_IN_A_ROW` falhas seguidas (`in_a_row`, que atravessa os
+/// lotes) param o lote e derrubam o ciclo.
+pub(crate) fn read_all<K, V, E>(
+    items: &[K],
+    in_a_row: &AtomicUsize,
+    read: impl Fn(&K) -> std::result::Result<V, E> + Sync,
+    failure: impl Fn(&E) -> Failure + Sync,
+) -> ReadOf<K, V, E>
+where
+    K: Clone + std::fmt::Display + Send + Sync,
+    V: Send,
+    E: std::fmt::Display + Send,
+{
     let next = AtomicUsize::new(0);
-    let read = Mutex::new(Read::default());
-    let lock = || read.lock().unwrap_or_else(|e| e.into_inner());
+    let out = Mutex::new(ReadOf::default());
+    let lock = || out.lock().unwrap_or_else(|e| e.into_inner());
     std::thread::scope(|s| {
-        for _ in 0..VIEW_WORKERS.min(keys.len()) {
+        for _ in 0..VIEW_WORKERS.min(items.len()) {
             s.spawn(|| loop {
                 if lock().fatal.is_some() {
                     return;
                 }
                 let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(key) = keys.get(i) else { return };
-                let res = cli.view(token, key);
+                let Some(key) = items.get(i) else { return };
+                let res = read(key);
                 let mut r = lock();
                 match res {
                     Ok(v) => {
                         in_a_row.store(0, Ordering::Relaxed);
                         r.ok.push(v);
                     }
-                    Err(e @ JiraError::Forbidden(_)) => r.failed.push((key.clone(), e)),
-                    Err(e) => {
-                        let n = in_a_row.fetch_add(1, Ordering::Relaxed) + 1;
-                        let fatal = match &e {
-                            JiraError::Unauthorized
-                            | JiraError::NotFound(_)
-                            | JiraError::ConfigMissing(_) => Some(e.to_string()),
-                            _ if n >= MAX_FAILS_IN_A_ROW => Some(format!(
-                                "{n} leituras de issue seguidas falharam (a última, {key}: {e})"
-                            )),
-                            _ => None,
-                        };
-                        if r.fatal.is_none() {
-                            r.fatal = fatal;
+                    Err(e) => match failure(&e) {
+                        Failure::Gone => in_a_row.store(0, Ordering::Relaxed),
+                        Failure::Uncounted => r.failed.push((key.clone(), e)),
+                        kind => {
+                            let n = in_a_row.fetch_add(1, Ordering::Relaxed) + 1;
+                            let fatal = match kind {
+                                Failure::Fatal => Some(e.to_string()),
+                                _ if n >= MAX_FAILS_IN_A_ROW => Some(format!(
+                                    "{n} leituras de issue seguidas falharam (a última, {key}: {e})"
+                                )),
+                                _ => None,
+                            };
+                            if r.fatal.is_none() {
+                                r.fatal = fatal;
+                            }
+                            r.failed.push((key.clone(), e));
                         }
-                        r.failed.push((key.clone(), e));
-                    }
+                    },
                 }
             });
         }
     });
-    read.into_inner().unwrap_or_else(|e| e.into_inner())
+    out.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `issue view --raw` de cada chave ([`read_all`]). Senha recusada,
+/// jira-cli sumido e configuração ausente derrubam o ciclo. O 403 (a senha
+/// vale, mas não vê a issue) é só falha da chave e nem conta nas seguidas:
+/// o Jira respondeu (#265).
+fn view_all(cli: &JiraCli, token: &Secret, keys: &[String], in_a_row: &AtomicUsize) -> Read {
+    read_all(
+        keys,
+        in_a_row,
+        |key| cli.view(token, key),
+        |e| match e {
+            JiraError::Forbidden(_) => Failure::Uncounted,
+            JiraError::Unauthorized | JiraError::NotFound(_) | JiraError::ConfigMissing(_) => {
+                Failure::Fatal
+            }
+            _ => Failure::Counted,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -3128,6 +3440,24 @@ mod tests {
             "{:?}",
             g.glab.calls()
         );
+    }
+
+    /// O Jira + GitLab não confere o escopo do token (#463): só o
+    /// rastreador GitLab precisa do `api`, para criar issues.
+    #[test]
+    fn jira_gitlab_nao_confere_o_escopo_do_token() {
+        let g = setup_gitlab(false, |_| {});
+        g.glab.set_scopes(Some(&["read_api"]));
+        assert!(g.j.sync.sync_all().unwrap()[0].ok);
+        assert!(
+            g.glab
+                .calls()
+                .iter()
+                .all(|c| !c.contains("personal_access_tokens")),
+            "{:?}",
+            g.glab.calls()
+        );
+        assert_eq!(g.j.sync.readiness()[0].gitlab.api_scope, None);
     }
 
     /// Critério de aceite da #350: o MR fechado sem merge dá o sinal de
