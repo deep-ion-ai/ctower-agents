@@ -33,10 +33,15 @@ export interface ProviderProject {
 
 type MaybeProject = ProviderProject | null | undefined;
 type Jira = Extract<TrackerConfig, { kind: "jira" }>;
+type GitlabTracker = Extract<TrackerConfig, { kind: "gitlab" }>;
 type Gitlab = Extract<ForgeConfig, { kind: "gitlab" }>;
 
 function jiraOf(p: MaybeProject): Jira | null {
   return p?.tracker?.kind === "jira" ? (p.tracker as Jira) : null;
+}
+
+function gitlabTrackerOf(p: MaybeProject): GitlabTracker | null {
+  return p?.tracker?.kind === "gitlab" ? (p.tracker as GitlabTracker) : null;
 }
 
 function gitlabOf(p: MaybeProject): Gitlab | null {
@@ -45,6 +50,8 @@ function gitlabOf(p: MaybeProject): Gitlab | null {
 
 /** O projeto tem as issues no Jira. */
 export const isJiraProject = (p: MaybeProject) => jiraOf(p) !== null;
+/** O projeto tem as issues no GitLab (épico #460). */
+export const isGitlabTrackerProject = (p: MaybeProject) => gitlabTrackerOf(p) !== null;
 /** O projeto tem o repositório no GitLab. */
 export const isGitlabProject = (p: MaybeProject) => gitlabOf(p) !== null;
 
@@ -56,10 +63,30 @@ const jiraUrl = (p: MaybeProject) => (p?.endpoints?.jira_url ?? "").replace(/\/+
 /** Host da conexão do GitLab do projeto (`endpoints`, #277). */
 const gitlabHost = (p: MaybeProject) => p?.endpoints?.gitlab_host ?? "";
 
-/** Referência completa: `owner/repo#12` no GitHub, `PROJ-5450` no Jira (`item_ref`). */
+/**
+ * Caminho do projeto das issues do GitLab (`grupo/projeto/app`): o do
+ * rastreador ou, vazio, o `owner/repo` do projeto (`GitlabTrackerConfig::path`).
+ */
+function trackerPath(p: ProviderProject, g: GitlabTracker): string {
+  const path = g.path.replace(/^\/+|\/+$/g, "");
+  return path || `${p.gh_owner}/${p.gh_repo}`;
+}
+
+/** Caminho do projeto das issues do GitLab (`grupo/projeto/app`); `null` fora do rastreador GitLab. */
+export function gitlabTrackerPath(p: MaybeProject): string | null {
+  const g = gitlabTrackerOf(p);
+  return p && g ? trackerPath(p, g) : null;
+}
+
+/**
+ * Referência completa: `owner/repo#12` no GitHub, `grupo/projeto#12` no
+ * GitLab, `PROJ-5450` no Jira (`item_ref`).
+ */
 export function itemFullRef(p: MaybeProject, n: number): string {
   const j = jiraOf(p);
   if (j) return jiraKey(j, n);
+  const g = gitlabTrackerOf(p);
+  if (p && g) return `${trackerPath(p, g)}#${n}`;
   return p ? `${p.gh_owner}/${p.gh_repo}#${n}` : `#${n}`;
 }
 
@@ -75,24 +102,32 @@ export function itemKey(p: MaybeProject, n: number): string {
   return j ? jiraKey(j, n) : String(n);
 }
 
-/** Link da issue: `https://github.com/owner/repo/issues/12` ou `<jira>/browse/PROJ-5450` (`item_url`). */
+/**
+ * Link da issue: `https://github.com/owner/repo/issues/12`,
+ * `<jira>/browse/PROJ-5450` ou `https://<host>/grupo/projeto/-/issues/12`
+ * (`item_url`).
+ */
 export function itemUrl(p: ProviderProject, n: number): string {
   const j = jiraOf(p);
   if (j) return `${jiraUrl(p)}/browse/${jiraKey(j, n)}`;
+  const g = gitlabTrackerOf(p);
+  if (g) return `https://${gitlabHost(p)}/${trackerPath(p, g)}/-/issues/${n}`;
   return `https://github.com/${p.gh_owner}/${p.gh_repo}/issues/${n}`;
 }
 
-/** Nome do rastreador nas telas: `GitHub` ou `Jira`. */
-export const trackerLabel = (p: MaybeProject) => (jiraOf(p) ? "Jira" : "GitHub");
+/** Nome do rastreador nas telas: `GitHub`, `Jira` ou `GitLab`. */
+export const trackerLabel = (p: MaybeProject) => (jiraOf(p) ? "Jira" : gitlabTrackerOf(p) ? "GitLab" : "GitHub");
 
 /**
  * Rastreadores de um conjunto de projetos, para o que vale para todos (o
- * sync): `GitHub`, `Jira` ou `GitHub e Jira`; sem projeto, `GitHub`.
+ * sync): `GitHub`, `Jira`, `GitHub e Jira`, `GitHub, Jira e GitLab`…; sem
+ * projeto, `GitHub`.
  */
 export function trackersText(projects: readonly MaybeProject[]): string {
   const kinds = new Set(projects.filter(Boolean).map(trackerLabel));
-  const list = (["GitHub", "Jira"] as const).filter((k) => kinds.has(k));
-  return list.length ? list.join(" e ") : "GitHub";
+  const list = (["GitHub", "Jira", "GitLab"] as const).filter((k) => kinds.has(k));
+  if (list.length === 0) return "GitHub";
+  return list.length <= 2 ? list.join(" e ") : `${list.slice(0, -1).join(", ")} e ${list[list.length - 1]}`;
 }
 
 /** Nome da forja nas telas: `GitHub` ou `GitLab` (`ForgeKind::label`). */
@@ -178,11 +213,18 @@ export function itemTitle(wi: { gh_number: number; title?: string | null }, p?: 
 }
 
 /**
- * Número de uma referência digitada na busca: `43`, `#43` ou, no Jira,
- * `PROJ-43` (o prefixo de outro projeto não casa). `null` se não é número.
+ * Número de uma referência digitada na busca: `43`, `#43`, no Jira
+ * `PROJ-43` e no GitLab `grupo/projeto#43` (o prefixo de outro projeto não
+ * casa). `null` se não é número.
  */
 export function numberQuery(q: string, p?: MaybeProject): string | null {
-  let s = q.trim().toLowerCase().replace(/^#/, "");
+  let s = q.trim().toLowerCase();
+  const g = gitlabTrackerOf(p);
+  if (g && p) {
+    const prefix = `${trackerPath(p, g).toLowerCase()}#`;
+    if (s.startsWith(prefix)) s = s.slice(prefix.length);
+  }
+  s = s.replace(/^#/, "");
   const j = jiraOf(p);
   if (j) {
     const prefix = `${j.project_key.toLowerCase()}-`;

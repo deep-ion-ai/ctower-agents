@@ -1,8 +1,8 @@
 import "./add-issue.css";
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import type { TrackerIssueAdded } from "../protocol/gen";
-import type { ProviderProject } from "../util/item";
-import { ADD_ISSUE_PRUNE_NOTE, checkIssueKey, errorText } from "./add-issue";
+import { gitlabTrackerPath, trackerLabel, type ProviderProject } from "../util/item";
+import { ADD_ISSUE_PRUNE_NOTE, checkGitlabIssueRef, checkIssueKey, errorText } from "./add-issue";
 
 const focusables = (root: HTMLElement) =>
   Array.from(
@@ -41,6 +41,9 @@ export function AddIssueDialog({
   const input = useRef<HTMLInputElement>(null);
   const ids = useId();
   const pk = project?.tracker?.kind === "jira" ? project.tracker.project_key : null;
+  // GitLab (#460): a referência é `grupo/projeto#n`, `#n`, o número ou o link.
+  const glPath = gitlabTrackerPath(project);
+  const tracker = trackerLabel(project);
   const off = reason !== null;
 
   useEffect(() => {
@@ -59,7 +62,7 @@ export function AddIssueDialog({
   const send = async (e: FormEvent) => {
     e.preventDefault();
     if (off || busy) return;
-    const checked = checkIssueKey(value, pk);
+    const checked = glPath !== null ? checkGitlabIssueRef(value, glPath) : checkIssueKey(value, pk);
     if ("error" in checked) {
       setError(checked.error);
       return;
@@ -137,14 +140,18 @@ export function AddIssueDialog({
         ) : (
           <form className="ai-form" aria-labelledby={`${ids}-title`} noValidate onSubmit={(e) => void send(e)}>
             <div className="field">
-              <label htmlFor={`${ids}-key`}>Chave da issue no Jira</label>
+              <label htmlFor={`${ids}-key`}>
+                {glPath !== null ? "Referência da issue no GitLab" : "Chave da issue no Jira"}
+              </label>
               <input
                 ref={input}
                 id={`${ids}-key`}
                 type="text"
                 autoComplete="off"
                 spellCheck={false}
-                placeholder={`${pk ?? "ACME"}-123, só o número ou o link`}
+                placeholder={
+                  glPath !== null ? `${glPath}#123, #123, só o número ou o link` : `${pk ?? "ACME"}-123, só o número ou o link`
+                }
                 value={value}
                 disabled={off || busy}
                 aria-invalid={error !== null || undefined}
@@ -156,7 +163,8 @@ export function AddIssueDialog({
               />
             </div>
             <p id={`${ids}-note`} className="muted ai-note">
-              Traz ao Control Tower uma issue que está fora do filtro (JQL) do projeto, com o épico dela.{" "}
+              Traz ao Control Tower uma issue que está fora do filtro {glPath !== null ? "(labels e milestone)" : "(JQL)"} do
+              projeto no {tracker}, com o épico dela.{" "}
               {ADD_ISSUE_PRUNE_NOTE}
             </p>
             {off && (

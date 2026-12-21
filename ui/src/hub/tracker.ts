@@ -3,6 +3,8 @@
 // sync pede para configurar. Funções puras, testadas em tracker.test.ts.
 import type {
   GitlabConfig,
+  GitlabLabelRole,
+  GitlabTrackerConfig,
   HubProject,
   HubProjectView,
   JiraConfig,
@@ -12,25 +14,34 @@ import type {
 } from "../protocol/hub-gen";
 import { projectRef, providerOf } from "./providers";
 
-/** Tipo do projeto no cadastro: GitHub, ou issues no Jira e repositório no GitLab. */
-export type ProjectKindForm = "github" | "jira";
+/**
+ * Tipo do projeto no cadastro: GitHub, issues no Jira e repositório no
+ * GitLab, ou issues e repositório no GitLab (épico #460).
+ */
+export type ProjectKindForm = "github" | "jira" | "gitlab";
 
 /** Repositório do código-fonte, escolhido no cadastro. */
 export type CodeHostForm = "github" | "gitlab";
 /** Repositório de demandas (issues), escolhido no cadastro. */
-export type IssueHostForm = "github" | "jira";
+export type IssueHostForm = "github" | "jira" | "gitlab";
 
 /** Os dois campos do cadastro a partir do tipo (edição, quarentena do GitLab). */
 export const hostsOf = (k: ProjectKindForm): { code: CodeHostForm; issues: IssueHostForm } =>
-  k === "jira" ? { code: "gitlab", issues: "jira" } : { code: "github", issues: "github" };
+  k === "jira"
+    ? { code: "gitlab", issues: "jira" }
+    : k === "gitlab"
+      ? { code: "gitlab", issues: "gitlab" }
+      : { code: "github", issues: "github" };
 
 /**
  * Tipo do projeto pelos dois campos; `null` = combinação que o hub ainda não
- * aceita (`ProjectProvider::validate`: só GitHub + GitHub ou GitLab + Jira).
+ * aceita (`ProjectProvider::validate`: GitHub + GitHub, GitLab + Jira ou
+ * GitLab + GitLab).
  */
 export function kindOf(code: CodeHostForm, issues: IssueHostForm): ProjectKindForm | null {
   if (code === "github" && issues === "github") return "github";
   if (code === "gitlab" && issues === "jira") return "jira";
+  if (code === "gitlab" && issues === "gitlab") return "gitlab";
   return null;
 }
 
@@ -118,7 +129,46 @@ export const EMPTY_JIRA: JiraForm = {
 
 const ROLES: JiraTypeRole[] = ["epic", "issue", "bug", "chore", "ignore"];
 
+/** Campos do rastreador GitLab no formulário (épico #460); a URL e a conexão da forja ficam em `jira.gitlab_*`. */
+export interface GitlabTrackerForm {
+  /** Caminho do projeto das issues (`grupo/projeto/app`); vazio = o do repositório. */
+  path: string;
+  /** Label que marca a issue como épico (vazio = `epic`). */
+  epic_label: string;
+  /** `label=papel`, separados por vírgula. */
+  label_map: string;
+  /** Filtro do sync: labels separadas por vírgula; vazio = todas as issues. */
+  labels: string;
+  /** Filtro do sync: título do milestone; vazio = qualquer um. */
+  milestone: string;
+  /** Limite de issues sincronizadas (as mais recentes). */
+  max_issues: string;
+}
+
+/** Label de épico padrão do hub (`ct_core::DEFAULT_GITLAB_EPIC_LABEL`). */
+export const DEFAULT_GITLAB_EPIC_LABEL = "epic";
+/** O mapa de labels padrão do cadastro GitLab (`ct_core::tracker::default_label_map`). */
+export const DEFAULT_LABEL_MAP = "bug=bug";
+
+export const EMPTY_GITLAB_TRACKER: GitlabTrackerForm = {
+  path: "",
+  epic_label: DEFAULT_GITLAB_EPIC_LABEL,
+  label_map: DEFAULT_LABEL_MAP,
+  labels: "",
+  milestone: "",
+  max_issues: String(DEFAULT_MAX_ISSUES),
+};
+
+const LABEL_ROLES: GitlabLabelRole[] = ["bug", "chore", "ignore"];
+
 export const isJira = (p: HubProject) => p.tracker?.kind === "jira";
+
+/** O projeto tem as issues no GitLab (épico #460). */
+export const isGitlabTracker = (p: Pick<HubProject, "tracker">) => p.tracker?.kind === "gitlab";
+
+export function gitlabTrackerOf(p: Pick<HubProject, "tracker">): GitlabTrackerConfig | null {
+  return p.tracker?.kind === "gitlab" ? (p.tracker as GitlabTrackerConfig & { kind: "gitlab" }) : null;
+}
 
 /** O que as funções de rastreador e forja leem do projeto: `HubProject` ou o `Project` do ambiente. */
 type Provider = Pick<HubProject, "tracker" | "forge">;
@@ -370,6 +420,87 @@ export function jiraFormOf(p: HubProject): JiraForm {
     sprint_field: j?.sprint_field ?? "",
     // Cadastro anterior aos campos do projeto: sem a lista.
     extra_fields: (j?.extra_fields ?? []).map(({ id, label }) => ({ id, label })),
+  };
+}
+
+/** `label=papel, ...` → mapa; erro com o trecho inválido. */
+export function parseLabelMap(s: string): { map: Record<string, GitlabLabelRole> } | { error: string } {
+  const map: Record<string, GitlabLabelRole> = {};
+  for (const part of s.split(",").map((p) => p.trim()).filter(Boolean)) {
+    const i = part.lastIndexOf("=");
+    const name = i > 0 ? part.slice(0, i).trim() : "";
+    const role = (i > 0 ? part.slice(i + 1).trim().toLowerCase() : "") as GitlabLabelRole;
+    if (!name || !LABEL_ROLES.includes(role)) {
+      return { error: `mapa de labels: "${part}" (use label=papel, com papel ${LABEL_ROLES.join(", ")})` };
+    }
+    map[name] = role;
+  }
+  return { map };
+}
+
+export const labelMapText = (m: Record<string, GitlabLabelRole | undefined>) =>
+  Object.entries(m)
+    .map(([k, v]) => `${k}=${v}`)
+    .join(", ");
+
+/** Labels separadas por vírgula → lista sem vazios nem repetidas (sem diferenciar maiúsculas). */
+export function parseLabels(s: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const l of s.split(",").map((x) => x.trim()).filter(Boolean)) {
+    if (!seen.has(l.toLowerCase())) {
+      seen.add(l.toLowerCase());
+      out.push(l);
+    }
+  }
+  return out;
+}
+
+/**
+ * `tracker` e `forge` de `hub.projects.add|update` do projeto GitLab + GitLab
+ * (épico #460). A conexão e o caminho do rastreador são os da forja: o
+ * cadastro os herda quando vão vazios (o hub recusa um caminho diferente).
+ */
+export function gitlabParams(
+  t: GitlabTrackerForm,
+  gitlab_url: string,
+  gitlab_conn: string,
+): { tracker: object; forge: object } | { error: string } {
+  const conn = connectionId(gitlab_conn);
+  if (conn === null) return { error: "escolha a conexão do GitLab (Hub › Conexões)" };
+  if (!gitlab_url.trim()) return { error: "informe a URL do repositório no GitLab" };
+  const lm = parseLabelMap(t.label_map);
+  if ("error" in lm) return lm;
+  const max = Number(t.max_issues.trim());
+  if (!Number.isInteger(max) || max < 1 || max > MAX_ISSUES_CEILING) {
+    return { error: `limite de issues sincronizadas: use um número de 1 a ${MAX_ISSUES_CEILING}` };
+  }
+  return {
+    tracker: {
+      kind: "gitlab",
+      path: t.path.trim().replace(/^\/+|\/+$/g, ""),
+      epic_label: t.epic_label.trim() || DEFAULT_GITLAB_EPIC_LABEL,
+      label_map: lm.map,
+      labels: parseLabels(t.labels),
+      milestone: t.milestone.trim(),
+      max_issues: max,
+      connection: conn,
+    },
+    forge: { kind: "gitlab", clone_url: gitlab_url.trim(), connection: conn },
+  };
+}
+
+/** Formulário do rastreador GitLab preenchido com o cadastro (edição). */
+export function gitlabTrackerFormOf(p: Pick<HubProject, "tracker">): GitlabTrackerForm {
+  const g = gitlabTrackerOf(p);
+  if (!g) return EMPTY_GITLAB_TRACKER;
+  return {
+    path: g.path ?? "",
+    epic_label: g.epic_label || DEFAULT_GITLAB_EPIC_LABEL,
+    label_map: labelMapText(g.label_map ?? {}),
+    labels: (g.labels ?? []).join(", "),
+    milestone: g.milestone ?? "",
+    max_issues: String(g.max_issues ?? DEFAULT_MAX_ISSUES),
   };
 }
 

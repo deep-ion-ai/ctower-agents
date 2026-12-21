@@ -386,6 +386,34 @@ export function jiraHubProject(p: Partial<HubProject> = {}): HubProject {
   });
 }
 
+/** Projeto GitLab + GitLab do exemplo (épico #460): issues e repositório na conexão 8. */
+export function gitlabHubProject(p: Partial<HubProject> = {}): HubProject {
+  return hubProject({
+    id: 9,
+    gh_owner: "grupo/projeto",
+    gh_repo: "app",
+    name: "app",
+    tracker: {
+      kind: "gitlab",
+      path: "grupo/projeto/app",
+      epic_label: "epic",
+      label_map: { bug: "bug" },
+      labels: [],
+      milestone: "",
+      max_issues: 100,
+      connection: 8,
+    },
+    forge: {
+      kind: "gitlab",
+      path: "grupo/projeto/app",
+      clone_url: "https://gitlab.example.com/grupo/projeto/app.git",
+      connection: 8,
+    },
+    endpoints: JIRA_GITLAB_ENDPOINTS,
+    ...p,
+  });
+}
+
 export function hubAssignment(a: Partial<HubAssignment> = {}): HubAssignment {
   return {
     project_id: 1,

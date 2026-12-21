@@ -3,7 +3,7 @@ import { useHubConnections } from "../../hub/useConnections";
 import { JIRA_PROTOCOL, hubSupportsJira, kindOf, type CodeHostForm, type IssueHostForm } from "../../hub/tracker";
 import type { JiraFieldInfo } from "../../protocol/hub-gen";
 import type { ProjectForm } from "./form";
-import { GithubFields, GitlabFields, JiraFields } from "./TrackerForm";
+import { GithubFields, GitlabFields, GitlabTrackerFields, JiraFields } from "./TrackerForm";
 
 /**
  * Os dois repositórios do projeto, cada um com os campos dele. Na edição o
@@ -59,6 +59,9 @@ export function GeneralForm({
           <option value="jira" disabled={withUrl && !jiraOk}>
             Jira
           </option>
+          <option value="gitlab" disabled={withUrl && !jiraOk}>
+            GitLab
+          </option>
         </select>
       </div>
       {withUrl && !jiraOk && (
@@ -68,7 +71,7 @@ export function GeneralForm({
       )}
       {withUrl && !kind && (
         <p className="start-error hub-wide" role="note">
-          Combinação ainda não suportada: use GitHub + GitHub ou GitLab + Jira.
+          Combinação ainda não suportada: use GitHub + GitHub, GitLab + Jira ou GitLab + GitLab.
         </p>
       )}
       {withUrl && f.code === "github" && (
@@ -85,6 +88,7 @@ export function GeneralForm({
       )}
       {kind === "github" && <GithubFields form={f} onChange={onChange} prefix={prefix} connections={connections} />}
       {f.code === "gitlab" && <GitlabFields form={f} onChange={onChange} prefix={prefix} connections={connections} />}
+      {kind === "gitlab" && <GitlabTrackerFields form={f} onChange={onChange} prefix={prefix} />}
       {f.issues === "jira" && (
         <JiraFields form={f} onChange={onChange} prefix={prefix} catalog={jiraCatalog} connections={connections} />
       )}

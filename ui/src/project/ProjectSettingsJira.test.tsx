@@ -345,7 +345,7 @@ test("cadastro: combinação não suportada avisa e não deixa cadastrar", async
   expect(within(form).getByLabelText("Conexão do Jira")).toBeInTheDocument();
   expect(within(form).queryByLabelText("Conexão do GitLab")).not.toBeInTheDocument();
   expect(within(form).getByRole("note")).toHaveTextContent(
-    "Combinação ainda não suportada: use GitHub + GitHub ou GitLab + Jira.",
+    "Combinação ainda não suportada: use GitHub + GitHub, GitLab + Jira ou GitLab + GitLab.",
   );
   await user.type(within(form).getByLabelText("URL do GitHub"), "https://github.com/o/r");
   await user.selectOptions(within(form).getByLabelText("Conexão do Jira"), "7");
@@ -367,7 +367,10 @@ test("cadastro num hub anterior ao protocolo 1.3: GitLab e Jira desabilitados, c
       "O hub (protocolo 1.4) não suporta Jira/GitLab; atualize o hub para 1.5+.",
     ),
   );
-  expect(within(form).getByRole("option", { name: "GitLab" })).toBeDisabled();
+  // GitLab é opção do código-fonte e das demandas (#460): só a do código é a primeira.
+  const gitlabOptions = within(form).getAllByRole("option", { name: "GitLab" });
+  expect(gitlabOptions).toHaveLength(2);
+  expect(gitlabOptions.every((o) => (o as HTMLOptionElement).disabled)).toBe(true);
   expect(within(form).getByRole("option", { name: "Jira" })).toBeDisabled();
   expect(within(form).getAllByRole("option", { name: "GitHub" }).every((o) => !(o as HTMLOptionElement).disabled)).toBe(
     true,
