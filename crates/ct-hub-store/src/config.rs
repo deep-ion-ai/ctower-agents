@@ -59,8 +59,8 @@ impl Default for ProjectProvider {
 }
 
 impl ProjectProvider {
-    /// Confere o cadastro sem rede: combinação suportada (GitHub + GitHub
-    /// ou Jira + GitLab), campos obrigatórios do Jira e do GitLab e o padrão
+    /// Confere o cadastro sem rede: combinação suportada (GitHub + GitHub,
+    /// Jira + GitLab ou GitLab + GitLab), campos obrigatórios do Jira e do GitLab e o padrão
     /// de branch. O Jira e o GitLab em si só o ambiente de sync confere, no
     /// primeiro ciclo (`tracker_status`).
     pub fn validate(&self) -> std::result::Result<(), String> {
@@ -75,8 +75,8 @@ impl ProjectProvider {
         let (tk, fk) = (self.tracker.kind(), self.forge.kind());
         if !ct_core::supported_combination(tk, fk) {
             return Err(format!(
-                "combinação de rastreador e forja não suportada: {tk} + {fk} (use github + \
-                 github ou jira + gitlab)"
+                "combinação de rastreador e forja não suportada: {tk} + {fk} (use {})",
+                ct_core::SUPPORTED_COMBINATIONS
             ));
         }
         // Os descritores conferem o lado do projeto de cada tipo (#234,
@@ -564,6 +564,12 @@ impl Hub {
             Some(f) => f.clone(),
             None => cur.forge.clone(),
         };
+        // Rastreador GitLab (épico #460): a edição que manda só o rastreador,
+        // sem conexão ou caminho, fica com os da forja.
+        let (mut tracker, mut forge) = (tracker, forge);
+        if tracker.gitlab().is_some() {
+            provider::share_connection(&mut tracker, &mut forge);
+        }
         let branch_pattern = match patch.branch_pattern.as_deref().map(str::trim) {
             Some("") => None,
             Some(p) => Some(p.to_string()),

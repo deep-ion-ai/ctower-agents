@@ -579,7 +579,7 @@ impl JiraGitlabSync {
         Ok(json!({
             "title": v.pointer("/fields/summary").cloned().unwrap_or_default(),
             "description": v.pointer("/fields/description").cloned().unwrap_or_default(),
-            "url": ct_core::item_url(&project.tracker_ref(), &conns.jira_url(), number),
+            "url": ct_core::item_url(&project.tracker_ref(), &conns.tracker_url(), number),
         }))
     }
 

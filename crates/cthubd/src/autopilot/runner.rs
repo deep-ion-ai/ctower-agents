@@ -349,6 +349,10 @@ pub fn snapshot(hub: &Hub, port: &dyn EnvPort, now: i64) -> ct_ledger::Result<Sn
                 format!("`gh issue view <número> -R {}/{}`", p.gh_owner, p.gh_repo)
             }
             ct_core::TrackerConfig::Jira(_) => "`jira issue view <chave>`".to_string(),
+            ct_core::TrackerConfig::Gitlab(_) => format!(
+                "`glab issue view <número> -R {}`",
+                p.tracker_ref().gitlab_path().unwrap_or_default()
+            ),
         };
         s.projects.push(plan::ProjectSnap {
             wip: hub.project_wip(p.id)?,

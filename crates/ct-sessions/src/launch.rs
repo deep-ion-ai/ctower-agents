@@ -915,8 +915,8 @@ fn epic_warning(reason: &str) -> String {
 /// sessão, e o agente roda o comando de credencial dentro do próprio
 /// comando (§8.2).
 ///
-/// - GitHub: `CTOWER_ISSUE` na sessão de issue, para o `ctower hook` exigir
-///   `Closes #n` no `gh pr create` (#375).
+/// - GitHub e rastreador GitLab: `CTOWER_ISSUE` na sessão de issue, para o
+///   `ctower hook` exigir `Closes #n` no `gh pr create` (#375).
 /// - Jira: `CTOWER_TRACKER=jira` (perfil Jira do hook) e, na sessão de issue
 ///   ou de épico, `CTOWER_ISSUE_KEY` (`PROJ-5450`); `JIRA_CONFIG_FILE` se a
 ///   conexão do Jira diz um. Sem `CTOWER_ISSUE`: o `Closes #n` é do GitHub.
@@ -940,7 +940,8 @@ fn provider_env(
     // Sessão do projeto (#0) e de release (#-1) não têm issue.
     let item = wi.gh_number > PROJECT_WORK_ITEM;
     match &project.tracker {
-        ct_core::TrackerConfig::Github(_) => {
+        // GitLab (épico #460): a issue fecha pelo `Closes #n`, como no GitHub.
+        ct_core::TrackerConfig::Github(_) | ct_core::TrackerConfig::Gitlab(_) => {
             if item && wi.kind == WorkItemKind::Issue {
                 env.push(("CTOWER_ISSUE".to_string(), wi.gh_number.to_string()));
             }

@@ -22,7 +22,7 @@ export const PROVIDER_INFOS: ProviderInfo[] = [
     "kind": "gitlab",
     "label": "GitLab",
     "capabilities": {
-      "tracker": false,
+      "tracker": true,
       "forge": true
     },
     "default_endpoint": null,

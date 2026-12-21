@@ -652,8 +652,8 @@ async fn workitem_body(st: &HubState, p: Value) -> RpcResult {
     }
     let hub = st.hub.clone();
     let (o, r) = (owner.clone(), repo.clone());
-    // O link de reserva sai com a URL da conexão do Jira (#277).
-    let (project, jira_url) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+    // O link de reserva sai com o endereço da conexão do rastreador (#277).
+    let (project, tracker_url) = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let h = hub.lock();
         let Some(p) = h.find_project(&o, &r).map_err(|e| e.to_string())? else {
             return Ok(None);
@@ -661,7 +661,7 @@ async fn workitem_body(st: &HubState, p: Value) -> RpcResult {
         let url = h
             .project_connections(&p)
             .map_err(|e| e.to_string())?
-            .jira_url();
+            .tracker_url();
         Ok(Some((p, url)))
     })
     .await
@@ -698,7 +698,7 @@ async fn workitem_body(st: &HubState, p: Value) -> RpcResult {
                 .get("html_url")
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .unwrap_or_else(|| ct_core::item_url(&project.tracker_ref(), &jira_url, number));
+                .unwrap_or_else(|| ct_core::item_url(&project.tracker_ref(), &tracker_url, number));
             let body = v
                 .get("body")
                 .and_then(Value::as_str)
@@ -721,9 +721,17 @@ async fn workitem_body(st: &HubState, p: Value) -> RpcResult {
                 .get("url")
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .unwrap_or_else(|| ct_core::item_url(&project.tracker_ref(), &jira_url, number));
+                .unwrap_or_else(|| ct_core::item_url(&project.tracker_ref(), &tracker_url, number));
             Ok(markdown(&v["title"], body, url))
         }
+        // A leitura das issues do GitLab chega com o sync dele (épico #460).
+        ct_core::TrackerKind::Gitlab => Err((
+            -32000,
+            format!(
+                "descrição de {} indisponível: a leitura de issues do GitLab ainda não chegou ao hub",
+                ct_core::item_ref(&project.tracker_ref(), number)
+            ),
+        )),
     }
 }
 
@@ -4421,6 +4429,106 @@ pub(crate) mod tests {
                 "glab_cli": r#"GITLAB_HOST=gitlab.example.com GITLAB_TOKEN="$(pass show gitlab | head -1)" glab"#,
             })
         );
+    }
+
+    /// Cadastro GitLab + GitLab (épico #460): sem o GitHub, o rastreador
+    /// fica com a conexão e o caminho da forja e ganha os padrões; as outras
+    /// combinações com o rastreador GitLab são recusadas.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cadastro_gitlab_gitlab_pelo_ws() {
+        let st = hub_com_dados();
+        assert!(st.github.is_none());
+        let (jira_id, gitlab_id) = conexoes_acme(&st);
+        let url = spawn_server(&st).await;
+        let mut ui = Ui::new(&url).await;
+        let tracker = json!({ "kind": "gitlab", "labels": [" time-a ", ""], "milestone": "v1.0" });
+        let forge = json!({
+            "kind": "gitlab", "clone_url": "https://gitlab.example.com/grupo/projeto/app.git",
+            "connection": gitlab_id
+        });
+        let combinacao = |v: &Value| {
+            assert_eq!(v["error"]["code"], -32602, "{v}");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("gitlab + gitlab"),
+                "{v}"
+            );
+        };
+        let v = ui
+            .call(
+                "hub.projects.add",
+                json!({ "url": "https://github.com/o/r", "tracker": tracker }),
+            )
+            .await;
+        combinacao(&v);
+        let v = ui
+            .call(
+                "hub.projects.add",
+                json!({ "url": "https://github.com/o/r", "forge": forge }),
+            )
+            .await;
+        combinacao(&v);
+        // A conexão do rastreador, se vier, é a da forja.
+        let v = ui
+            .call(
+                "hub.projects.add",
+                json!({ "tracker": { "kind": "gitlab", "connection": jira_id }, "forge": forge }),
+            )
+            .await;
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("usam a mesma conexão"),
+            "{v}"
+        );
+
+        let v = ui
+            .call(
+                "hub.projects.add",
+                json!({ "tracker": tracker, "forge": forge }),
+            )
+            .await;
+        let p = &v["result"]["project"];
+        assert_eq!(
+            (p["gh_owner"].as_str(), p["gh_repo"].as_str()),
+            (Some("grupo/projeto"), Some("app")),
+            "{v}"
+        );
+        assert_eq!(
+            p["tracker"],
+            json!({
+                "kind": "gitlab", "path": "grupo/projeto/app", "epic_label": "epic",
+                "label_map": { "bug": "bug" }, "labels": ["time-a"], "milestone": "v1.0",
+                "max_issues": 100, "connection": gitlab_id
+            }),
+            "{v}"
+        );
+        assert_eq!(p["forge"]["connection"], gitlab_id);
+        let lido = st
+            .hub
+            .lock()
+            .find_project("grupo/projeto", "app")
+            .unwrap()
+            .unwrap();
+        assert_eq!(lido.item_ref(12), "grupo/projeto/app#12");
+        let r = st.hub.lock().project_connections(&lido).unwrap();
+        assert_eq!(r.tracker_url(), "https://gitlab.example.com");
+        assert_eq!(r.tracker, r.forge);
+
+        // Edição só do rastreador, sem conexão nem caminho: os da forja.
+        let v = ui
+            .call(
+                "hub.projects.update",
+                json!({ "owner": "grupo/projeto", "repo": "app",
+                        "tracker": { "kind": "gitlab", "epic_label": "épico" } }),
+            )
+            .await;
+        assert_eq!(v["result"]["tracker"]["epic_label"], "épico", "{v}");
+        assert_eq!(v["result"]["tracker"]["connection"], gitlab_id, "{v}");
+        assert_eq!(v["result"]["tracker"]["path"], "grupo/projeto/app", "{v}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

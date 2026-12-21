@@ -453,6 +453,72 @@ mod tests {
         }
     }
 
+    /// Projeto GitLab + GitLab (épico #460): o rastreador usa a conexão e o
+    /// caminho da forja, e volta igual do banco.
+    fn gitlab_gitlab() -> ProjectProvider {
+        ProjectProvider {
+            tracker: TrackerConfig::Gitlab(ct_core::GitlabTrackerConfig {
+                path: "grupo/projeto/app".into(),
+                labels: vec!["time-a".into()],
+                milestone: "v1.0".into(),
+                max_issues: 200,
+                label_map: ct_core::default_label_map(),
+                connection: Some(GITLAB_CONN),
+                ..Default::default()
+            }),
+            branch_pattern: None,
+            ..jira()
+        }
+    }
+
+    #[test]
+    fn cadastro_gitlab_gitlab_guarda_e_le_de_volta() {
+        let hub = hub_com_conexoes();
+        let pv = gitlab_gitlab();
+        let p = hub.add_project_with(&novo(), &pv).unwrap().project;
+        assert_eq!(p.tracker, pv.tracker);
+        assert_eq!(p.forge, pv.forge);
+        assert_eq!(p.sync_env_id, None);
+        assert_eq!(p.item_ref(12), "grupo/projeto/app#12");
+        let lido = project(&hub);
+        assert_eq!(
+            (lido.tracker, lido.forge),
+            (pv.tracker.clone(), pv.forge.clone())
+        );
+        let (kind, cfg): (String, String) = hub
+            .conn
+            .query_row(
+                "SELECT tracker_kind, tracker_config FROM project WHERE id = ?1",
+                [p.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "gitlab");
+        let cfg: serde_json::Value = serde_json::from_str(&cfg).unwrap();
+        assert_eq!(cfg["connection"], GITLAB_CONN);
+        assert_eq!(cfg["labels"], serde_json::json!(["time-a"]));
+        assert!(
+            cfg.get("kind").is_none() && cfg.get("host").is_none(),
+            "{cfg}"
+        );
+        // A conexão do rastreador tem de ser do GitLab e a mesma da forja.
+        let mut jira_no_gitlab = gitlab_gitlab();
+        *jira_no_gitlab.tracker.connection_mut() = Some(JIRA_CONN);
+        let err = jira_no_gitlab.validate().unwrap_err();
+        assert!(err.contains("usam a mesma conexão"), "{err}");
+        let err = hub
+            .check_project_connections(&ProjectProvider {
+                forge: ForgeConfig::Gitlab(GitlabConfig {
+                    connection: Some(JIRA_CONN),
+                    ..Default::default()
+                }),
+                ..jira_no_gitlab
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("é do tipo jira"), "{err}");
+    }
+
     #[test]
     fn cadastro_recusa_combinacao_e_padrao_invalidos() {
         let hub = hub_com_conexoes();
@@ -464,7 +530,11 @@ mod tests {
             forge: ForgeConfig::Github(Default::default()),
             ..jira()
         };
-        for pv in [github_gitlab, jira_github] {
+        let gitlab_github = ProjectProvider {
+            forge: ForgeConfig::Github(Default::default()),
+            ..gitlab_gitlab()
+        };
+        for pv in [github_gitlab, jira_github, gitlab_github] {
             let err = hub.add_project_with(&novo(), &pv).unwrap_err().to_string();
             assert!(
                 err.contains("combinação de rastreador e forja não suportada"),
