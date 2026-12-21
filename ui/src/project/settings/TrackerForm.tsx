@@ -1,8 +1,12 @@
 import {
+  DEFAULT_GITLAB_EPIC_LABEL,
+  DEFAULT_LABEL_MAP,
   DEFAULT_MAX_ISSUES,
+  GITHUB_BRANCH_PATTERN,
   JIRA_BRANCH_PATTERN,
   MAX_ISSUES_CEILING,
   branchPreview,
+  type GitlabTrackerForm,
   type JiraForm,
 } from "../../hub/tracker";
 import type { JiraFieldInfo } from "../../protocol/hub-gen";
@@ -132,6 +136,102 @@ export function GitlabFields(p: FieldsProps) {
         connections={p.connections}
         onChange={(gitlab_conn) => p.onChange({ ...p.form, jira: { ...p.form.jira, gitlab_conn } })}
       />
+    </>
+  );
+}
+
+/** Campo de texto do rastreador GitLab, guardado em `f.gitlab`. */
+function GitlabText({
+  form,
+  onChange,
+  prefix,
+  k,
+  label,
+  placeholder = "",
+  wide = false,
+  hint = "",
+  type = "text",
+}: FieldsProps & {
+  k: keyof GitlabTrackerForm;
+  label: string;
+  placeholder?: string;
+  wide?: boolean;
+  hint?: string;
+  type?: "text" | "number";
+}) {
+  const id = `${prefix}-gl_${k}`;
+  return (
+    <div className={`field${wide ? " hub-wide" : ""}`}>
+      <label htmlFor={id}>{label}</label>
+      <input
+        id={id}
+        type={type}
+        {...(type === "number" ? { min: 1, max: MAX_ISSUES_CEILING, step: 1 } : {})}
+        placeholder={placeholder}
+        value={form.gitlab[k]}
+        aria-describedby={hint ? `${id}-hint` : undefined}
+        onChange={(e) => onChange({ ...form, gitlab: { ...form.gitlab, [k]: e.target.value } })}
+      />
+      {hint && (
+        <span id={`${id}-hint`} className="hint muted">
+          {hint}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Campos do rastreador GitLab (épico #460), depois da URL e da conexão do
+ * repositório (`GitlabFields`): as issues são as do próprio repositório, e o
+ * épico é a issue com a label de épico (o GitLab Free não tem Epics).
+ */
+export function GitlabTrackerFields(p: FieldsProps) {
+  const { form: f, prefix } = p;
+  return (
+    <>
+      <GitlabText
+        {...p}
+        k="path"
+        label="Projeto das issues (opcional)"
+        placeholder="vazio = o do repositório (grupo/projeto)"
+        wide
+        hint="As issues têm de ser do próprio repositório: vazio, vale o caminho dele; outro caminho o hub recusa."
+      />
+      <GitlabText
+        {...p}
+        k="epic_label"
+        label="Label de épico"
+        placeholder={DEFAULT_GITLAB_EPIC_LABEL}
+        hint="A issue com esta label é o épico; as sub-issues são os itens filhos dela."
+      />
+      <GitlabText
+        {...p}
+        k="label_map"
+        label="Mapa de labels (label=papel)"
+        placeholder={DEFAULT_LABEL_MAP}
+        hint="Papéis: bug, chore ou ignore. Labels fora do mapa não mudam nada."
+      />
+      <GitlabText
+        {...p}
+        k="labels"
+        label="Filtro do sync: labels (opcional)"
+        placeholder="ex.: time-a, backend"
+        hint="Só as issues com todas estas labels, separadas por vírgula; vazio = todas."
+      />
+      <GitlabText {...p} k="milestone" label="Filtro do sync: milestone (opcional)" placeholder="título do milestone" />
+      <GitlabText
+        {...p}
+        k="max_issues"
+        label="Limite de issues sincronizadas"
+        type="number"
+        hint={`Só as ${f.gitlab.max_issues.trim() || DEFAULT_MAX_ISSUES} issues mais recentes do filtro (por atualização) ficam no Control Tower, além das que têm work item. Padrão ${DEFAULT_MAX_ISSUES}, máximo ${MAX_ISSUES_CEILING}.`}
+      />
+      <p id={`${prefix}-gl-note`} className="muted hint hub-wide">
+        Branch das sessões: <span className="mono">{GITHUB_BRANCH_PATTERN}</span> (o número da issue do GitLab). O hub
+        não alcança o GitLab: a conexão diz onde e com qual credencial, e o ambiente de sync confere tudo no primeiro
+        ciclo e relata aqui.
+      </p>
     </>
   );
 }

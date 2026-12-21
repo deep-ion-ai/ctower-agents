@@ -40,6 +40,29 @@ export function checkIssueKey(input: string, projectKey?: string | null): { key:
   return { error: `Chave inválida: "${raw}". Use ${example} ou só o número.` };
 }
 
+/**
+ * Confere a referência de uma issue do GitLab (épico #460): `#12`, `12`,
+ * `grupo/projeto#12` (o do projeto) ou o link `…/-/issues/12`. Devolve o
+ * número (o `iid`) que vai no `key`, ou a mensagem do erro.
+ */
+export function checkGitlabIssueRef(input: string, path: string): { key: string } | { error: string } {
+  const raw = input.trim();
+  const example = `${path || "grupo/projeto"}#123`;
+  if (!raw) return { error: `Informe a referência da issue (como ${example}) ou só o número.` };
+  const bad = { error: `Referência inválida: "${raw}". Use ${example}, #123 ou só o número.` };
+  const link = /\/-\/issues\/(\d+)\/?(?:[?#].*)?$/.exec(raw);
+  if (link) return { key: link[1] };
+  const short = /^#?(\d+)$/.exec(raw);
+  if (short) return { key: short[1] };
+  const full = /^([^#\s]+)#(\d+)$/.exec(raw);
+  if (!full) return bad;
+  const prefix = full[1].replace(/^\/+|\/+$/g, "");
+  if (path && prefix.toLowerCase() !== path.toLowerCase()) {
+    return { error: `A issue ${raw} é de outro projeto: este é ${path}.` };
+  }
+  return { key: full[2] };
+}
+
 /** O botão e o diálogo: habilitado ou o motivo de não estar. */
 export function addIssueState(info: ProjectSyncInfo): { enabled: boolean; reason: string | null } {
   return info.plan.targets.length > 0

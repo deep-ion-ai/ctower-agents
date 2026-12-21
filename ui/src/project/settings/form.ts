@@ -1,10 +1,18 @@
-import { EMPTY_JIRA, hostsOf, type CodeHostForm, type IssueHostForm, type JiraForm } from "../../hub/tracker";
+import {
+  EMPTY_GITLAB_TRACKER,
+  EMPTY_JIRA,
+  hostsOf,
+  type CodeHostForm,
+  type GitlabTrackerForm,
+  type IssueHostForm,
+  type JiraForm,
+} from "../../hub/tracker";
 import type { DocsForm } from "../../hub/docs";
 
 export interface ProjectForm {
   /**
    * Repositório do código-fonte e de demandas (#348); o tipo do projeto sai
-   * dos dois (`kindOf`): GitHub + GitHub ou GitLab + Jira.
+   * dos dois (`kindOf`): GitHub + GitHub, GitLab + Jira ou GitLab + GitLab (#460).
    */
   code: CodeHostForm;
   issues: IssueHostForm;
@@ -14,6 +22,8 @@ export interface ProjectForm {
   /** Separadas por vírgula. */
   protected: string;
   jira: JiraForm;
+  /** Rastreador GitLab (#460): a URL e a conexão da forja ficam em `jira.gitlab_url` e `jira.gitlab_conn`. */
+  gitlab: GitlabTrackerForm;
   /** Conexão do GitHub (#275), o id do seletor; vazio = a conexão `github` padrão. */
   github_conn: string;
   /**
@@ -30,6 +40,7 @@ export const EMPTY_PROJECT_FORM: ProjectForm = {
   base_branch: "",
   protected: "",
   jira: EMPTY_JIRA,
+  gitlab: EMPTY_GITLAB_TRACKER,
   github_conn: "",
   docs: null,
 };
