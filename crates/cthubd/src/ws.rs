@@ -706,39 +706,44 @@ async fn workitem_body(st: &HubState, p: Value) -> RpcResult {
                 .to_string();
             Ok(markdown(&v["title"], body, url))
         }
-        ct_core::TrackerKind::Jira => {
+        // Jira e GitLab (#466): pelo ambiente de sync. A descrição do GitLab
+        // já vem em Markdown; a do Jira é convertida aqui.
+        kind @ (ct_core::TrackerKind::Jira | ct_core::TrackerKind::Gitlab) => {
             let env = project.sync_env_id.clone().ok_or_else(|| {
                 (
                     -32000,
-                    "projeto Jira sem ambiente de sync: a descrição é lida por ele".to_string(),
+                    format!(
+                        "projeto {} sem ambiente de sync: a descrição é lida por ele",
+                        kind.label()
+                    ),
                 )
             })?;
             let params =
                 json!({ "owner": project.gh_owner, "repo": project.gh_repo, "number": number });
             let v = call_env(st, env, "tracker.issue_body", params).await?;
-            let body = ct_jira::description_markdown(v.get("description"));
+            let body = match kind {
+                ct_core::TrackerKind::Jira => ct_jira::description_markdown(v.get("description")),
+                _ => v
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            };
             let url = v
                 .get("url")
                 .and_then(Value::as_str)
+                .filter(|u| !u.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| ct_core::item_url(&project.tracker_ref(), &tracker_url, number));
             Ok(markdown(&v["title"], body, url))
         }
-        // A leitura das issues do GitLab chega com o sync dele (épico #460).
-        ct_core::TrackerKind::Gitlab => Err((
-            -32000,
-            format!(
-                "descrição de {} indisponível: a leitura de issues do GitLab ainda não chegou ao hub",
-                ct_core::item_ref(&project.tracker_ref(), number)
-            ),
-        )),
     }
 }
 
 /// `hub.tracker.add_issue { owner, repo, key }` (#148): "Adicionar issue
-/// pelo ID" de projeto Jira. Vai só ao ambiente de sync do projeto
-/// (`tracker.add_issue` do canal reverso), como o "Ver issue": o hub não
-/// alcança o Jira. A issue e os pais dela chegam ao espelho do hub pelo
+/// pelo ID" de projeto Jira ou GitLab (#466). Vai só ao ambiente de sync do
+/// projeto (`tracker.add_issue` do canal reverso), como o "Ver issue": o hub
+/// não alcança o Jira nem o GitLab. A issue e os pais dela chegam ao espelho do hub pelo
 /// outbox do ambiente (`issue_mirror`), enviado antes da resposta; a
 /// resposta (`TrackerIssueAdded`) volta como o ambiente mandou.
 async fn tracker_add_issue(st: &HubState, p: Value) -> RpcResult {
@@ -762,16 +767,20 @@ async fn tracker_add_issue(st: &HubState, p: Value) -> RpcResult {
         .map_err(|e| (-32603, e.to_string()))?
         .map_err(|e| (-32000, e.to_string()))?
         .ok_or_else(|| (-32000, format!("projeto {owner}/{repo} não está no hub")))?;
-    if project.tracker.kind() != ct_core::TrackerKind::Jira {
+    let kind = project.tracker.kind();
+    if !kind.synced_by_env() {
         return Err((
             -32000,
-            "adicionar issue pelo ID só vale para projeto Jira: no GitHub o espelho já traz o repositório todo".into(),
+            "adicionar issue pelo ID só vale para projeto Jira ou GitLab: no GitHub o espelho já traz o repositório todo".into(),
         ));
     }
     let env = project.sync_env_id.clone().ok_or_else(|| {
         (
             -32000,
-            "projeto Jira sem ambiente de sync: a issue é lida por ele".to_string(),
+            format!(
+                "projeto {} sem ambiente de sync: a issue é lida por ele",
+                kind.label()
+            ),
         )
     })?;
     let params = json!({ "owner": project.gh_owner, "repo": project.gh_repo, "key": key });
@@ -804,7 +813,10 @@ async fn project_sync(st: &HubState, p: Value) -> RpcResult {
         if project.tracker.kind() != ct_core::TrackerKind::Github {
             return Err((
                 -32000,
-                "projeto Jira: as issues vêm do ambiente de sync, não do hub".to_string(),
+                format!(
+                    "projeto {}: as issues vêm do ambiente de sync, não do hub",
+                    project.tracker.kind().label()
+                ),
             ));
         }
         Ok(gh.sync_now(project.id))
@@ -6655,6 +6667,86 @@ pub(crate) mod tests {
         }
     }
 
+    /// GitLab + GitLab (#466): o "Adicionar issue pelo ID" e o "Ver issue"
+    /// vão ao ambiente de sync, como no Jira; a descrição do GitLab já vem
+    /// em Markdown e passa sem conversão.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn add_issue_e_ver_issue_do_gitlab_pelo_ambiente_de_sync() {
+        let (st, cookie) = hub_web();
+        let url = spawn_server(&st).await;
+        let mut ui = Ui::new(&url).await;
+        let mut web = web_ui(&url, &cookie).await;
+        let (_, gitlab) = conexoes_acme(&st);
+        let v = ui
+            .call(
+                "hub.projects.add",
+                json!({
+                    "tracker": { "kind": "gitlab" },
+                    "forge": { "kind": "gitlab", "clone_url": "git@gitlab.example.com:acme/app.git",
+                               "connection": gitlab }
+                }),
+            )
+            .await;
+        assert!(v["result"].is_object(), "{v}");
+        let add = |k: Value| json!({ "owner": "acme", "repo": "app", "key": k });
+        let body = |n: i64| json!({ "owner": "acme", "repo": "app", "number": n });
+        let msg = |v: &Value| v["error"]["message"].as_str().unwrap_or("").to_string();
+
+        let v = ui
+            .call("hub.tracker.add_issue", add(json!("acme/app#5")))
+            .await;
+        assert_eq!(
+            msg(&v),
+            "projeto GitLab sem ambiente de sync: a issue é lida por ele",
+            "{v}"
+        );
+        let v = ui.call("hub.workitem.body", body(7)).await;
+        assert!(
+            msg(&v).contains("projeto GitLab sem ambiente de sync"),
+            "{v}"
+        );
+
+        st.hub.lock().ingest("env-x", "x", &[]).unwrap();
+        let v = ui
+            .call(
+                "hub.assignments.add",
+                json!({ "owner": "acme", "repo": "app", "env": "env-x" }),
+            )
+            .await;
+        assert_eq!(v["result"]["sync_env"], true, "{v}");
+        let _env = fake_env(&st, &url, "env-x").await;
+        for (c, k) in [(&mut ui, json!(" acme/app#5 ")), (&mut web, json!(5))] {
+            let v = c.call("hub.tracker.add_issue", add(k.clone())).await;
+            let want = if k.is_string() {
+                json!("acme/app#5")
+            } else {
+                k
+            };
+            assert_eq!(
+                v["result"],
+                json!({ "method": "tracker.add_issue",
+                        "params": { "owner": "acme", "repo": "app", "key": want } }),
+                "{v}"
+            );
+        }
+
+        // O texto do ambiente sai como veio (Markdown do GitLab).
+        let v = web.call("hub.workitem.body", body(7)).await;
+        assert_eq!(
+            v["result"],
+            json!({ "title": "Corrigir login",
+                    "body": "h2. Contexto\n*a* <script>x</script>",
+                    "format": "markdown", "url": "https://jira.x/browse/PROJ-7" }),
+            "{v}"
+        );
+        // Sem `url` do ambiente, o link de reserva é o do GitLab.
+        let v = ui.call("hub.workitem.body", body(10)).await;
+        assert_eq!(
+            v["result"]["url"], "https://gitlab.example.com/acme/app/-/issues/10",
+            "{v}"
+        );
+    }
+
     /// "Sincronizar este projeto" (#422): sem ciclo periódico, a issue que a
     /// API devolve está na árvore quando o método responde; a falha do GitHub
     /// volta no resultado, e a web não chama.
@@ -6716,7 +6808,7 @@ pub(crate) mod tests {
             v["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("só vale para projeto Jira"),
+                .contains("só vale para projeto Jira ou GitLab"),
             "{v}"
         );
     }

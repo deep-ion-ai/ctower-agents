@@ -146,4 +146,44 @@ mod tests {
             assert!(err.to_string().contains("GitHub + GitHub"), "{err}");
         }
     }
+
+    /// GitLab + GitLab (#466): o fluxo de release segue só no GitHub, e o
+    /// campo é recusado como no Jira + GitLab; a busca de entregas não lê o
+    /// projeto.
+    #[test]
+    fn projeto_gitlab_gitlab_recusa_o_campo() {
+        let hub = Hub::open_in_memory().unwrap();
+        let conn = conexao(&hub, ct_core::provider::ProviderKind::Gitlab);
+        let pv = ProjectProvider {
+            tracker: TrackerConfig::Gitlab(ct_core::GitlabTrackerConfig {
+                path: "acme/acme-web".into(),
+                connection: Some(conn),
+                ..Default::default()
+            }),
+            forge: ForgeConfig::Gitlab(GitlabConfig {
+                connection: Some(conn),
+                path: "acme/acme-web".into(),
+                clone_url: "https://gitlab.example.com/acme/acme-web.git".into(),
+            }),
+            ..Default::default()
+        };
+        hub.add_project_with(&novo("acme", "acme-web"), &pv)
+            .unwrap();
+        let err = ligar(
+            &hub,
+            "acme",
+            "acme-web",
+            ReleaseConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("GitHub + GitHub"), "{err}");
+        let p = hub.find_project("acme", "acme-web").unwrap().unwrap();
+        assert!(hub
+            .deliveries_input(p.id, ct_core::now_ms())
+            .unwrap()
+            .is_none());
+    }
 }

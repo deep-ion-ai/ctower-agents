@@ -24,6 +24,8 @@ import {
   providerParams,
   readinessChecks,
   searchJiraFields,
+  sessionReadiness,
+  syncedByEnv,
   typedFieldId,
 } from "./tracker";
 
@@ -323,4 +325,43 @@ test("formulário do rastreador GitLab preenchido com o cadastro", () => {
   expect(gitlabTrackerFormOf(jiraHubProject())).toEqual(EMPTY_GITLAB_TRACKER);
   // O formulário da forja (URL e conexão) vem do `jiraFormOf`.
   expect(jiraFormOf(p)).toMatchObject({ gitlab_url: "https://gitlab.example.com/grupo/projeto/app.git", gitlab_conn: "8" });
+});
+
+test("prontidão do rastreador GitLab: sem o Jira, com o escopo api (#466)", () => {
+  const r = (api_scope: boolean | undefined): TrackerReadiness => ({
+    owner: "grupo/projeto",
+    repo: "app",
+    checked_at: 1,
+    jira: {
+      cli: null,
+      config_present: false,
+      server_matches: false,
+      credential_ok: false,
+      me_ok: false,
+      server_version: null,
+      error: null,
+      custom_fields: [],
+    },
+    gitlab: { cli: "1.124.0", credential_ok: true, api_ok: true, api_scope, error: null },
+  });
+  const scope = (c: ReturnType<typeof readinessChecks>) => c.gitlab.find((i) => i.label === "token do GitLab com o escopo api");
+  const ok = readinessChecks(r(true), "gitlab");
+  expect(ok.jira).toEqual([]);
+  expect(ok.gitlab.every((c) => c.ok)).toBe(true);
+  expect(scope(ok)?.value).toBeUndefined();
+  // O GitLab que não diz os escopos não impede.
+  expect(scope(readinessChecks(r(undefined), "gitlab"))).toMatchObject({ ok: true, value: "escopos não conferidos" });
+  const no = scope(readinessChecks(r(false), "gitlab"));
+  expect(no?.ok).toBe(false);
+  expect(no?.fix).toMatch(/escopo api/);
+  // No Jira + GitLab, o escopo não é conferido.
+  expect(scope(readinessChecks(r(false)))).toBeUndefined();
+
+  const p = gitlabHubProject();
+  expect(syncedByEnv(p) && syncedByEnv(jiraHubProject())).toBe(true);
+  expect(syncedByEnv({ tracker: { kind: "github" } })).toBe(false);
+  expect(sessionReadiness(p, [])).toEqual({ unknown: true });
+  expect(sessionReadiness(p, [r(true)])).toBeNull();
+  const s = sessionReadiness(p, [{ ...r(false), gitlab: { ...r(false).gitlab, error: "sem o escopo api" } }]);
+  expect(s).toEqual({ unknown: false, missing: [expect.objectContaining({ label: "token do GitLab com o escopo api" })], errors: ["sem o escopo api"] });
 });

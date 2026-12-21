@@ -13,7 +13,7 @@ import { ProposalItem, ProposalNote, useProposalDecision, type ProposalsData } f
 import { actionableSignals, warningAction, type HubSection } from "./sections";
 import { syncText } from "../project/settings";
 import { projectAt } from "../project/sections";
-import { isJira } from "./tracker";
+import { syncedByEnv } from "./tracker";
 import { DocsBackupReadOnly } from "../maintenance/DocsBackup";
 import { logsTab } from "../maintenance/sections";
 import { ExternalLink } from "../shell/ExternalLink";
@@ -379,16 +379,19 @@ function Signals({
 }
 
 /**
- * Último sync (ou o erro dele) de cada projeto Jira, relatado pelo ambiente
- * de sync (#348): o hub não sincroniza esses projetos. Some sem projeto Jira.
+ * Último sync (ou o erro dele) de cada projeto Jira ou GitLab (#466),
+ * relatado pelo ambiente de sync (#348): o hub não sincroniza esses
+ * projetos. Some sem nenhum deles.
  */
 function TrackerSync({ now }: { now: number }) {
   const { hub } = useTower();
   const nav = useNav();
-  const jira = hub.projects.filter((p) => isJira(p.project));
+  const jira = hub.projects.filter((p) => syncedByEnv(p.project));
   if (jira.length === 0) return null;
+  const has = (k: string) => jira.some((p) => p.project.tracker?.kind === k);
+  const kinds = has("jira") && has("gitlab") ? "Jira e GitLab" : has("gitlab") ? "GitLab" : "Jira";
   return (
-    <Card id="hub-ov-jira" title={`Sync dos projetos Jira · ${jira.length}`}>
+    <Card id="hub-ov-jira" title={`Sync dos projetos ${kinds} · ${jira.length}`}>
       <ul className="hub-card-list">
         {jira.map((p) => {
           const pr = p.project;

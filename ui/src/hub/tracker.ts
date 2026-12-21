@@ -166,6 +166,13 @@ export const isJira = (p: HubProject) => p.tracker?.kind === "jira";
 /** O projeto tem as issues no GitLab (épico #460). */
 export const isGitlabTracker = (p: Pick<HubProject, "tracker">) => p.tracker?.kind === "gitlab";
 
+/**
+ * As issues são lidas pelo ambiente de sync do projeto e sobem ao hub pelo
+ * espelho: Jira e GitLab (`TrackerKind::synced_by_env`, #466). As do GitHub,
+ * o hub lê sozinho.
+ */
+export const syncedByEnv = (p: Pick<HubProject, "tracker">) => p.tracker?.kind === "jira" || p.tracker?.kind === "gitlab";
+
 export function gitlabTrackerOf(p: Pick<HubProject, "tracker">): GitlabTrackerConfig | null {
   return p.tracker?.kind === "gitlab" ? (p.tracker as GitlabTrackerConfig & { kind: "gitlab" }) : null;
 }
@@ -517,8 +524,14 @@ export interface ReadinessCheck {
 /**
  * O que o ambiente de sync conferiu (§8.4), na ordem em que uma falha
  * impede a seguinte, com a instrução de configuração de cada item que falta.
+ * No rastreador GitLab (`tracker` = `"gitlab"`, #466) não há jira-cli: a
+ * lista do Jira vem vazia, e a do GitLab confere também o escopo `api` do
+ * token, com que as sessões criam issues pelo glab.
  */
-export function readinessChecks(r: TrackerReadiness): { jira: ReadinessCheck[]; gitlab: ReadinessCheck[] } {
+export function readinessChecks(
+  r: TrackerReadiness,
+  tracker: "jira" | "gitlab" = "jira",
+): { jira: ReadinessCheck[]; gitlab: ReadinessCheck[] } {
   // Credencial e URL vêm da conexão (#238), de qualquer fonte (secret,
   // comando ou arquivo, #274): a instrução fala da conexão, não do comando.
   const credFix = (kind: string) =>
@@ -527,7 +540,37 @@ export function readinessChecks(r: TrackerReadiness): { jira: ReadinessCheck[]; 
   // O laço usa o token em cache sem resolver de novo (#236); "Buscar issues
   // agora" resolve de novo (#268).
   const cached = (c: boolean | undefined) => (c ? 'token em cache; "Buscar issues agora" resolve de novo' : undefined);
+  const gitlab: ReadinessCheck[] = [
+    {
+      label: "glab instalado",
+      ok: r.gitlab.cli !== null,
+      value: r.gitlab.cli ?? undefined,
+      fix: "instale o glab no ambiente (ou aponte glab_bin no config.toml do ctowerd)",
+    },
+    {
+      label: "credencial do GitLab ok",
+      ok: r.gitlab.credential_ok,
+      value: cached(r.gitlab.credential_cached),
+      fix: credFix("GitLab"),
+    },
+    {
+      label: "API do GitLab ok",
+      ok: r.gitlab.api_ok,
+      fix: "confira o token da credencial da conexão do GitLab e o host da conexão",
+    },
+  ];
+  if (tracker === "gitlab") {
+    gitlab.push({
+      label: "token do GitLab com o escopo api",
+      // `null`/ausente: o GitLab não diz os escopos do token (não impede).
+      ok: r.gitlab.api_ok && r.gitlab.api_scope !== false,
+      value: r.gitlab.api_ok && r.gitlab.api_scope == null ? "escopos não conferidos" : undefined,
+      fix: "gere um token com o escopo api (as sessões criam issues pelo glab) e ponha-o na credencial da conexão do GitLab",
+    });
+    return { jira: [], gitlab };
+  }
   return {
+    gitlab,
     jira: [
       {
         label: "jira-cli instalado",
@@ -558,32 +601,13 @@ export function readinessChecks(r: TrackerReadiness): { jira: ReadinessCheck[]; 
         fix: "confira o usuário do .config.yml e o token da credencial da conexão do Jira",
       },
     ],
-    gitlab: [
-      {
-        label: "glab instalado",
-        ok: r.gitlab.cli !== null,
-        value: r.gitlab.cli ?? undefined,
-        fix: "instale o glab no ambiente (ou aponte glab_bin no config.toml do ctowerd)",
-      },
-      {
-        label: "credencial do GitLab ok",
-        ok: r.gitlab.credential_ok,
-        value: cached(r.gitlab.credential_cached),
-        fix: credFix("GitLab"),
-      },
-      {
-        label: "API do GitLab ok",
-        ok: r.gitlab.api_ok,
-        fix: "confira o token da credencial da conexão do GitLab e o host da conexão",
-      },
-    ],
   };
 }
 
 /**
  * Prontidão do ambiente para iniciar uma sessão num projeto Jira + GitLab
- * (spec §9.3, #351), pelo `env.info.trackers` do ambiente escolhido: `null`
- * se o projeto não é Jira ou se está tudo pronto; `unknown` se o ambiente
+ * (spec §9.3, #351) ou GitLab + GitLab (#466), pelo `env.info.trackers` do
+ * ambiente escolhido: `null` se o projeto é GitHub ou se está tudo pronto; `unknown` se o ambiente
  * ainda não conferiu (ou é anterior à #349); senão, os itens que faltam. A
  * sessão não é recusada: só avisa.
  */
@@ -591,11 +615,12 @@ export function sessionReadiness(
   p: Provider & { gh_owner: string; gh_repo: string },
   trackers: readonly TrackerReadiness[] | undefined,
 ): { unknown: true } | { unknown: false; missing: ReadinessCheck[]; errors: string[] } | null {
-  if (p.tracker?.kind !== "jira") return null;
+  const kind = p.tracker?.kind;
+  if (kind !== "jira" && kind !== "gitlab") return null;
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
   const r = trackers?.find((t) => same(t.owner, p.gh_owner) && same(t.repo, p.gh_repo));
   if (!r) return { unknown: true };
-  const c = readinessChecks(r);
+  const c = readinessChecks(r, kind);
   const missing = [...c.jira, ...c.gitlab].filter((x) => !x.ok);
   if (missing.length === 0) return null;
   const errors = [r.jira.error, r.gitlab.error].filter((e): e is string => !!e);

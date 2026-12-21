@@ -140,6 +140,7 @@ describe("checkGitlabIssueRef", () => {
     ["5", "5"],
     ["https://gitlab.example.com/grupo/projeto/app/-/issues/5", "5"],
     ["https://gitlab.example.com/grupo/projeto/app/-/issues/5?x=1#note_2", "5"],
+    ["https://gitlab.example.com/grupo/projeto/app/-/work_items/5", "5"],
   ])("aceita %j", (input, key) => {
     expect(checkGitlabIssueRef(input, "grupo/projeto/app")).toEqual({ key });
   });

@@ -549,6 +549,39 @@ fn view_error(key: &str, e: &JiraError) -> String {
     }
 }
 
+/// Falha da leitura de uma issue do GitLab na adição pelo ID (#466): o 404
+/// vira "não existe" e o 403, "sem acesso".
+fn gitlab_view_error(item: &str, e: &ct_gitlab::GitlabError) -> String {
+    match e {
+        ct_gitlab::GitlabError::Missing(_) => {
+            format!("{item} não existe no GitLab (ou o token não tem acesso a ela)")
+        }
+        ct_gitlab::GitlabError::Forbidden(_) => {
+            format!("o token do GitLab não tem acesso a {item} (403)")
+        }
+        e => format!("GitLab, {item}: {e}"),
+    }
+}
+
+/// Por que o `issue_row` do GitLab recusou a issue: label de papel
+/// `ignore` no mapa de labels, ou resposta incompleta.
+fn gitlab_row_refused(item: &str, v: &serde_json::Value, cfg: &GitlabTrackerConfig) -> String {
+    let ignored = v
+        .get("labels")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|l| {
+            l.as_str()
+                .or_else(|| l.get("name").and_then(serde_json::Value::as_str))
+        })
+        .find(|l| cfg.label_role(l) == Some(ct_core::GitlabLabelRole::Ignore));
+    match ignored {
+        Some(l) => format!("{item} tem a label \"{l}\", que o mapa de labels do projeto ignora"),
+        None => format!("GitLab, {item}: resposta sem os campos da issue"),
+    }
+}
+
 /// Por que o `issue_row` recusou a issue: movida para outro projeto, tipo
 /// ignorado pelo `type_map` ou resposta incompleta.
 fn row_refused(key: &str, v: &serde_json::Value, cfg: &JiraConfig) -> String {
@@ -795,8 +828,15 @@ impl JiraGitlabSync {
     /// que não existe, tipo ignorado pelo `type_map`, credencial que falhou
     /// ou senha recusada, e as demais falhas do jira-cli. Síncrono: chame
     /// fora do runtime.
+    ///
+    /// No rastreador GitLab (#466), a referência é `grupo/projeto#12`, `#12`,
+    /// `12` ou o link, e os pais vêm da hierarquia de work items
+    /// ([`Self::add_gitlab_issue`]).
     pub fn add_issue(&self, project_id: i64, key: &str) -> Result<TrackerIssueAdded> {
         let project = self.handle.ledger().get_project(project_id)?;
+        if let Some(gl) = project.tracker.gitlab().cloned() {
+            return self.add_gitlab_issue(&project, &gl, key);
+        }
         let (jira, conns) = self.jira_of(&project)?;
         let url = conns.jira_url();
         let (key, number) = normalize_issue_key(&jira, key).map_err(SessionsError::Invalid)?;
@@ -867,6 +907,117 @@ impl JiraGitlabSync {
         })?;
         tracing::info!(
             "jira: {key} adicionada ao espelho pelo ID (pais lidos: {})",
+            ancestors.len()
+        );
+        Ok(TrackerIssueAdded {
+            key,
+            number,
+            title: row.title,
+            already: false,
+            ancestors,
+            work_item: work_item(&l)?,
+            warning,
+        })
+    }
+
+    /// "Adicionar issue pelo ID" do rastreador GitLab (#466): a issue `input`
+    /// e os pais dela (da hierarquia de work items, até o primeiro já no
+    /// espelho), lidos pelo glab e gravados no espelho deste ambiente, como
+    /// no Jira. Fora do filtro do cadastro, sem work item, ela sai na próxima
+    /// reconciliação com poda. Já no espelho, responde sem chamar o GitLab.
+    ///
+    /// Erros (`SessionsError::Invalid`): referência inválida ou de outro
+    /// projeto, issue que não existe (ou que o token não alcança), issue com
+    /// label de papel `ignore`, sem conexão do GitLab e as demais falhas do
+    /// glab.
+    fn add_gitlab_issue(
+        &self,
+        project: &Project,
+        gl: &GitlabTrackerConfig,
+        input: &str,
+    ) -> Result<TrackerIssueAdded> {
+        let project_id = project.id;
+        let path = crate::gitlab_tracker::issues_path(project, gl);
+        let number = crate::gitlab_tracker::normalize_issue_ref(&path, input)
+            .map_err(SessionsError::Invalid)?;
+        let tref = project.tracker_ref();
+        let key = ct_core::item_ref(&tref, number);
+        let work_item =
+            |l: &Ledger| -> Result<bool> { Ok(l.find_work_item(project_id, number)?.is_some()) };
+        {
+            let l = self.handle.ledger();
+            if let Some(i) = l.get_issue(project_id, number)? {
+                return Ok(TrackerIssueAdded {
+                    key,
+                    number,
+                    title: i.title,
+                    already: true,
+                    ancestors: Vec::new(),
+                    work_item: work_item(&l)?,
+                    warning: None,
+                });
+            }
+        }
+        let conns = self.handle.connections.project_connections(project);
+        if conns.get(ProviderKind::Gitlab).is_none() {
+            return Err(SessionsError::Invalid(no_connection(project, "GitLab")));
+        }
+        let cli = self.gitlab_cli(&conns);
+        // A issue e a hierarquia dela; o 404 da hierarquia não é sumiço.
+        let read = |n: i64| -> std::result::Result<IssueRow, String> {
+            let r = ct_core::item_ref(&tref, n);
+            let v = self
+                .gitlab_call(project, |t| cli.issue(t, &path, n))
+                .map_err(|e| gitlab_view_error(&r, &e))?;
+            let h = self
+                .gitlab_call(project, |t| cli.hierarchy(t, &path, n))
+                .map_err(|e| match e {
+                    ct_gitlab::GitlabError::Missing(m) => format!("GitLab, {r}: {m}"),
+                    e => gitlab_view_error(&r, &e),
+                })?;
+            ct_gitlab::issue_row(&v, &h, gl).ok_or_else(|| gitlab_row_refused(&r, &v, gl))
+        };
+        let row = read(number).map_err(SessionsError::Invalid)?;
+
+        // Pais: até o primeiro que já está no espelho. A falha de um deles
+        // não impede a issue (fica no aviso).
+        let mut rows = vec![row.clone()];
+        let mut ancestors = Vec::new();
+        let mut warning = None;
+        let mut parent = row.parent_number;
+        while let Some(p) = parent.filter(|_| ancestors.len() < ADD_MAX_ANCESTORS) {
+            if p == number
+                || ancestors.contains(&p)
+                || self.handle.ledger().get_issue(project_id, p)?.is_some()
+            {
+                break;
+            }
+            match read(p) {
+                Ok(r) => {
+                    parent = r.parent_number;
+                    ancestors.push(p);
+                    rows.push(r);
+                }
+                Err(e) => {
+                    tracing::warn!("gitlab: pai de {key} não lido: {e}");
+                    warning = Some(format!(
+                        "o pai {} não foi lido: {e}",
+                        ct_core::item_ref(&tref, p)
+                    ));
+                    break;
+                }
+            }
+        }
+
+        let l = self.handle.ledger();
+        l.apply_tracker_batch(&GithubSnapshot {
+            project_id,
+            issues: rows,
+            synced_at: now_ms(),
+            ..GithubSnapshot::default()
+        })?;
+        tracing::info!(
+            "gitlab: {key} adicionada ao espelho pelo ID (pais lidos: {})",
             ancestors.len()
         );
         Ok(TrackerIssueAdded {

@@ -52,6 +52,8 @@ function gitlabOf(p: MaybeProject): Gitlab | null {
 export const isJiraProject = (p: MaybeProject) => jiraOf(p) !== null;
 /** O projeto tem as issues no GitLab (épico #460). */
 export const isGitlabTrackerProject = (p: MaybeProject) => gitlabTrackerOf(p) !== null;
+/** As issues vêm do ambiente de sync (Jira ou GitLab, #466), não do hub. */
+export const isEnvSyncedProject = (p: MaybeProject) => isJiraProject(p) || isGitlabTrackerProject(p);
 /** O projeto tem o repositório no GitLab. */
 export const isGitlabProject = (p: MaybeProject) => gitlabOf(p) !== null;
 
