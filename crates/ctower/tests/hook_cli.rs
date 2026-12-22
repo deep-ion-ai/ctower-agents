@@ -21,6 +21,7 @@ fn ctower() -> Command {
         "CTOWER_ISSUE",
         "CTOWER_TRACKER",
         "CTOWER_ISSUE_KEY",
+        "CTOWER_ISSUE_REF",
         "CTOWER_AUTONOMY_BRANCH",
         "CLAUDE_CODE_BRIDGE_SESSION_ID",
     ] {
@@ -895,6 +896,74 @@ fn projeto_jira_bloqueia_transicao_e_pede_confirmacao_para_criar() {
     }
     // Sem CTOWER_TRACKER (projeto GitHub), o perfil não se aplica.
     run("jira issue move PROJ-5450 Done", false)
+        .success()
+        .stdout(predicate::str::is_empty());
+    // O push para a protegida continua com o complemento de branch.
+    run("git push origin develop", true)
+        .code(2)
+        .stderr(contains("o merge na base é feito pelo humano"));
+}
+
+/// Perfil do rastreador GitLab (#465): com `CTOWER_TRACKER=gitlab`, editar,
+/// fechar e apagar issue bloqueia, criar pede confirmação, ler e anotar
+/// passam e o `glab mr create` da sessão de issue exige o `Closes #n`; sem a
+/// variável (projeto GitHub), o perfil não se aplica.
+#[test]
+fn projeto_gitlab_bloqueia_edicao_de_issue_e_exige_closes_no_mr() {
+    let r = repo_on("feat/465-x");
+    let spool = TempDir::new().unwrap();
+    let token = "GITLAB_HOST=gitlab.example.com GITLAB_TOKEN=\"$(pass show gitlab)\"";
+    let run = |cmd: &str, gitlab: bool| {
+        let mut c = ctower();
+        c.args(["hook", "pre-tool-use"])
+            .env("CTOWER_SESSION", "s-gitlab")
+            .env("CTOWER_SPOOL_DIR", spool.path())
+            .write_stdin(bash_payload(cmd, r.path()));
+        if gitlab {
+            c.env("CTOWER_TRACKER", "gitlab")
+                .env("CTOWER_ISSUE", "465")
+                .env("CTOWER_ISSUE_REF", "acme/web#465");
+        }
+        c.assert()
+    };
+    for cmd in [
+        format!("{token} glab issue update 465 --label bug"),
+        "glab issue close 465".to_string(),
+        "glab issue reopen 465 -R acme/web".to_string(),
+        "glab issue delete 465".to_string(),
+        "glab api -X PUT projects/acme%2Fweb/issues/465 -f state_event=close".to_string(),
+    ] {
+        run(&cmd, true)
+            .code(2)
+            .stderr(contains("não edita nem move issues"))
+            .stderr(contains("o merge na base é feito pelo humano").not());
+    }
+    for cmd in [
+        format!("{token} glab issue create -t 'Nova' -d 'corpo' -R acme/web"),
+        "glab api -X POST projects/acme%2Fweb/issues -f title=x".to_string(),
+    ] {
+        run(&cmd, true)
+            .success()
+            .stdout(contains("\"permissionDecision\":\"ask\""))
+            .stdout(contains("ok do usuário"));
+    }
+    for cmd in [
+        format!("{token} glab issue view 465 --comments -R acme/web"),
+        format!("{token} glab issue note 465 -m 'MR aberto'"),
+        format!("{token} glab mr create -t x -d 'Closes #465'"),
+    ] {
+        run(&cmd, true).success().stdout(predicate::str::is_empty());
+    }
+    run(
+        &format!("{token} glab mr create -t x -d 'Fecha #465'"),
+        true,
+    )
+    .code(2)
+    .stderr(contains("sem `Closes #465`"));
+    // `glab mr merge` segue bloqueado em qualquer projeto.
+    run("glab mr merge 3", true).code(2);
+    // Sem CTOWER_TRACKER (projeto GitHub), o perfil não se aplica.
+    run("glab issue close 465", false)
         .success()
         .stdout(predicate::str::is_empty());
     // O push para a protegida continua com o complemento de branch.

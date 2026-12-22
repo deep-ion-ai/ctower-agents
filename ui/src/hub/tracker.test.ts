@@ -1,24 +1,32 @@
 import type { HubTrackerStatus, TrackerReadiness } from "../protocol/hub-gen";
-import { jiraHubProject } from "../test/fixtures";
+import { gitlabHubProject, jiraHubProject } from "../test/fixtures";
 import {
   DEFAULT_TYPE_MAP,
+  EMPTY_GITLAB_TRACKER,
   EMPTY_JIRA,
   branchPreview,
   connectionId,
   githubConnOf,
   githubParams,
   hostsOf,
+  hubSupportsGitlabTracker,
   hubSupportsJira,
   extraFieldErrors,
   extraFieldsChanged,
   extraFieldsParam,
+  gitlabParams,
+  gitlabTrackerFormOf,
   jiraFieldCatalog,
   jiraFormOf,
   kindOf,
+  parseLabelMap,
+  parseLabels,
   parseTypeMap,
   providerParams,
   readinessChecks,
   searchJiraFields,
+  sessionReadiness,
+  syncedByEnv,
   typedFieldId,
 } from "./tracker";
 
@@ -242,4 +250,126 @@ test("conexão GitHub do projeto e parâmetros (#275)", () => {
     tracker: { kind: "github", connection: null },
     forge: { kind: "github", connection: null },
   });
+});
+
+// Rastreador GitLab (épico #460).
+test("hubSupportsGitlabTracker: protocolo 1.39 ou maior; sem hub.info não bloqueia", () => {
+  expect(hubSupportsGitlabTracker("1.38")).toBe(false);
+  expect(hubSupportsGitlabTracker("1.39")).toBe(true);
+  expect(hubSupportsGitlabTracker("2.0")).toBe(true);
+  expect(hubSupportsGitlabTracker(null)).toBe(true);
+});
+
+test("tipo do projeto: GitLab + GitLab é aceito; as outras combinações com GitLab, não", () => {
+  expect(kindOf("gitlab", "gitlab")).toBe("gitlab");
+  expect(kindOf("github", "gitlab")).toBeNull();
+  expect(hostsOf("gitlab")).toEqual({ code: "gitlab", issues: "gitlab" });
+  expect(kindOf(hostsOf("gitlab").code, hostsOf("gitlab").issues)).toBe("gitlab");
+});
+
+test("mapa de labels: label=papel, só bug, chore e ignore", () => {
+  expect(parseLabelMap("bug=bug, Manutenção = chore , x=IGNORE")).toEqual({
+    map: { bug: "bug", Manutenção: "chore", x: "ignore" },
+  });
+  expect(parseLabelMap("")).toEqual({ map: {} });
+  expect(parseLabelMap("bug=epic")).toEqual({ error: expect.stringContaining('"bug=epic"') });
+  expect(parseLabelMap("bug")).toHaveProperty("error");
+  expect(parseLabelMap("=bug")).toHaveProperty("error");
+});
+
+test("labels do filtro: sem vazias nem repetidas", () => {
+  expect(parseLabels(" a, ,b,A, c ")).toEqual(["a", "b", "c"]);
+  expect(parseLabels("")).toEqual([]);
+});
+
+test("gitlabParams: conexão e URL obrigatórias, rastreador com a conexão da forja", () => {
+  const form = { ...EMPTY_GITLAB_TRACKER, path: "/grupo/projeto/", labels: "time-a", milestone: " v1 " };
+  expect(gitlabParams(form, "", "8")).toHaveProperty("error");
+  expect(gitlabParams(form, "https://gitlab.example.com/grupo/projeto.git", "")).toEqual({
+    error: expect.stringContaining("conexão do GitLab"),
+  });
+  expect(gitlabParams(form, " https://gitlab.example.com/grupo/projeto.git ", "8")).toEqual({
+    tracker: {
+      kind: "gitlab",
+      path: "grupo/projeto",
+      epic_label: "epic",
+      label_map: { bug: "bug" },
+      labels: ["time-a"],
+      milestone: "v1",
+      max_issues: 100,
+      connection: 8,
+    },
+    forge: { kind: "gitlab", clone_url: "https://gitlab.example.com/grupo/projeto.git", connection: 8 },
+  });
+  expect(gitlabParams({ ...form, epic_label: "  " }, "u", "8")).toMatchObject({ tracker: { epic_label: "epic" } });
+  expect(gitlabParams({ ...form, max_issues: "0" }, "u", "8")).toEqual({
+    error: expect.stringContaining("de 1 a 5000"),
+  });
+  expect(gitlabParams({ ...form, max_issues: "5001" }, "u", "8")).toHaveProperty("error");
+  expect(gitlabParams({ ...form, label_map: "x=epic" }, "u", "8")).toHaveProperty("error");
+});
+
+test("formulário do rastreador GitLab preenchido com o cadastro", () => {
+  const p = gitlabHubProject({
+    tracker: {
+      kind: "gitlab",
+      path: "grupo/projeto/app",
+      epic_label: "épico",
+      label_map: { bug: "bug", tarefa: "chore" },
+      labels: ["a", "b"],
+      milestone: "v1",
+      max_issues: 40,
+      connection: 8,
+    },
+  });
+  expect(gitlabTrackerFormOf(p)).toEqual({
+    path: "grupo/projeto/app",
+    epic_label: "épico",
+    label_map: "bug=bug, tarefa=chore",
+    labels: "a, b",
+    milestone: "v1",
+    max_issues: "40",
+  });
+  expect(gitlabTrackerFormOf(jiraHubProject())).toEqual(EMPTY_GITLAB_TRACKER);
+  // O formulário da forja (URL e conexão) vem do `jiraFormOf`.
+  expect(jiraFormOf(p)).toMatchObject({ gitlab_url: "https://gitlab.example.com/grupo/projeto/app.git", gitlab_conn: "8" });
+});
+
+test("prontidão do rastreador GitLab: sem o Jira, com o escopo api (#466)", () => {
+  const r = (api_scope: boolean | undefined): TrackerReadiness => ({
+    owner: "grupo/projeto",
+    repo: "app",
+    checked_at: 1,
+    jira: {
+      cli: null,
+      config_present: false,
+      server_matches: false,
+      credential_ok: false,
+      me_ok: false,
+      server_version: null,
+      error: null,
+      custom_fields: [],
+    },
+    gitlab: { cli: "1.124.0", credential_ok: true, api_ok: true, api_scope, error: null },
+  });
+  const scope = (c: ReturnType<typeof readinessChecks>) => c.gitlab.find((i) => i.label === "token do GitLab com o escopo api");
+  const ok = readinessChecks(r(true), "gitlab");
+  expect(ok.jira).toEqual([]);
+  expect(ok.gitlab.every((c) => c.ok)).toBe(true);
+  expect(scope(ok)?.value).toBeUndefined();
+  // O GitLab que não diz os escopos não impede.
+  expect(scope(readinessChecks(r(undefined), "gitlab"))).toMatchObject({ ok: true, value: "escopos não conferidos" });
+  const no = scope(readinessChecks(r(false), "gitlab"));
+  expect(no?.ok).toBe(false);
+  expect(no?.fix).toMatch(/escopo api/);
+  // No Jira + GitLab, o escopo não é conferido.
+  expect(scope(readinessChecks(r(false)))).toBeUndefined();
+
+  const p = gitlabHubProject();
+  expect(syncedByEnv(p) && syncedByEnv(jiraHubProject())).toBe(true);
+  expect(syncedByEnv({ tracker: { kind: "github" } })).toBe(false);
+  expect(sessionReadiness(p, [])).toEqual({ unknown: true });
+  expect(sessionReadiness(p, [r(true)])).toBeNull();
+  const s = sessionReadiness(p, [{ ...r(false), gitlab: { ...r(false).gitlab, error: "sem o escopo api" } }]);
+  expect(s).toEqual({ unknown: false, missing: [expect.objectContaining({ label: "token do GitLab com o escopo api" })], errors: ["sem o escopo api"] });
 });

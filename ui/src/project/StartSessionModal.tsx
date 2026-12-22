@@ -36,7 +36,7 @@ import { useTower, type Tower } from "../state/tower";
 import { lastTermSize } from "../terminal/size";
 import { changeLabel, itemKey, itemShort, PROJECT_ITEM, RELEASE_ITEM } from "../util/item";
 import { awaitingApproval, isApprovalRefusal } from "./approval";
-import { branchFor, branchFromPattern, patternOf, worktreeDirName } from "./branch";
+import { branchFor, branchFromPattern, patternOf, worktreeDirName, prefixLabels } from "./branch";
 import { STATE_SUFFIX, hubClones, liveSessions, localClone, type Clone } from "./clones";
 import { projectAt } from "./sections";
 import { itemTab, projectKey } from "./tabs";
@@ -338,10 +338,10 @@ function ItemStartModal({
               issue.gh_number,
               itemKey(project, issue.gh_number),
               issue.title,
-              issue.labels,
+              prefixLabels(project.tracker, issue.labels),
             )
           : null) ??
-        branchFor(kind, issue.gh_number, issue.title, issue.labels))
+        branchFor(kind, issue.gh_number, issue.title, prefixLabels(project.tracker, issue.labels)))
       : project.base_branch
     : "";
   const cloneEnv = clone?.env;

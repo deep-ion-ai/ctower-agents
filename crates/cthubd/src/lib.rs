@@ -154,7 +154,11 @@ use tokio::sync::broadcast;
 /// sensíveis, também na web).
 /// 1.38 (#128): `hub.ideas.list|get|decide` (ideias das Discussions, também
 /// na web), relidas no push `hub.proposals.changed`.
-pub const PROTOCOL_VERSION: &str = "1.38";
+/// 1.39 (épico #460): projetos GitLab + GitLab (`tracker.kind = "gitlab"` em
+/// `HubProject`, `hub.projects.add` e `hub.projects.update`), com
+/// `hub.tracker.add_issue` e `hub.workitem.body` pelo ambiente de sync, e
+/// `api_scope` na prontidão do GitLab.
+pub const PROTOCOL_VERSION: &str = "1.39";
 
 /// Push `hub.control_room.changed` (#354): os PRs/MRs abertos, os checks
 /// ou uma execução de épico mudaram; a UI relê `hub.control_room.projects`.

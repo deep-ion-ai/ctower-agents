@@ -1,5 +1,5 @@
 import { itemLabel } from "../control-room/attention";
-import { jiraProject, project, workItem } from "../test/fixtures";
+import { gitlabHubProject, jiraProject, project, workItem } from "../test/fixtures";
 import {
   changeLabel,
   changeNewUrl,
@@ -7,6 +7,7 @@ import {
   changeShort,
   changeUrl,
   forgeLabel,
+  gitlabTrackerPath,
   itemFullRef,
   itemKey,
   itemRef,
@@ -17,6 +18,7 @@ import {
   numberQuery,
   repoUrl,
   trackerLabel,
+  trackersText,
 } from "./item";
 
 test("work item #0 é a sessão do projeto", () => {
@@ -76,6 +78,33 @@ test("Jira + GitLab: chave, /browse/, MR e !iid", () => {
   expect(repoUrl(p)).toBe("https://gitlab.example.com/grupo/projeto/app");
   expect(trackerLabel(p)).toBe("Jira");
   expect(forgeLabel(p)).toBe("GitLab");
+});
+
+// Mesmos casos de `ct_core::tracker` do rastreador GitLab (épico #460).
+test("GitLab + GitLab: grupo/projeto#n, /-/issues/n e MR no mesmo host", () => {
+  const p = gitlabHubProject();
+  expect(itemFullRef(p, 12)).toBe("grupo/projeto/app#12");
+  expect(itemShort(p, 12)).toBe("#12");
+  expect(itemKey(p, 12)).toBe("12");
+  expect(itemUrl(p, 12)).toBe("https://gitlab.example.com/grupo/projeto/app/-/issues/12");
+  expect(trackerLabel(p)).toBe("GitLab");
+  expect(forgeLabel(p)).toBe("GitLab");
+  expect(changeRef(p, 7)).toBe("MR !7");
+  expect(gitlabTrackerPath(p)).toBe("grupo/projeto/app");
+  expect(gitlabTrackerPath(project())).toBeNull();
+  expect(trackersText([project(), jiraProject(), p])).toBe("GitHub, Jira e GitLab");
+  expect(trackersText([p])).toBe("GitLab");
+});
+
+test("rastreador GitLab sem caminho usa owner/repo; busca por número aceita grupo/projeto#n", () => {
+  const p = gitlabHubProject({
+    tracker: { kind: "gitlab", path: "", epic_label: "epic", label_map: {}, labels: [], milestone: "" },
+  });
+  expect(itemUrl(p, 3)).toBe("https://gitlab.example.com/grupo/projeto/app/-/issues/3");
+  expect(itemFullRef(p, 3)).toBe("grupo/projeto/app#3");
+  expect(numberQuery("#43", p)).toBe("43");
+  expect(numberQuery("Grupo/Projeto/App#43", p)).toBe("43");
+  expect(numberQuery("outro/projeto#43", p)).toBeNull();
 });
 
 test("GitLab sem caminho no cadastro usa owner/repo", () => {

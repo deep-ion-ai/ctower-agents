@@ -46,12 +46,14 @@ pub use repo_url::{github_repo_from_url, repo_from_url, RepoRef};
 pub use sensitive::{default_sensitive_paths, is_sensitive, normalize_sensitive_paths};
 pub use session_templates::SessionTemplates;
 pub use tracker::{
-    body_hash, change_label, change_ref, change_short, change_url, default_type_map,
-    github_connection, is_assignee, issue_view_cmd, item_key, item_ref, item_short, item_url,
-    same_identity, supported_combination, ForgeConfig, ForgeKind, GithubConfig, GitlabConfig,
-    GitlabReadiness, JiraConfig, JiraExtraField, JiraFieldInfo, JiraReadiness, JiraTypeRole,
-    Sprint, SprintState, TrackerConfig, TrackerKind, TrackerProgress, TrackerReadiness, TrackerRef,
-    ACTIVE_SPRINT_JQL, DEFAULT_MAX_ISSUES, MAX_ISSUES_CEILING, MAX_JIRA_EXTRA_FIELDS,
+    body_hash, change_label, change_ref, change_short, change_url, default_label_map,
+    default_type_map, github_connection, is_assignee, issue_view_cmd, item_key, item_ref,
+    item_short, item_url, same_identity, same_label, supported_combination, ForgeConfig, ForgeKind,
+    GithubConfig, GitlabConfig, GitlabLabelRole, GitlabReadiness, GitlabTrackerConfig, JiraConfig,
+    JiraExtraField, JiraFieldInfo, JiraReadiness, JiraTypeRole, Sprint, SprintState, TrackerConfig,
+    TrackerKind, TrackerProgress, TrackerReadiness, TrackerRef, ACTIVE_SPRINT_JQL,
+    DEFAULT_GITLAB_EPIC_LABEL, DEFAULT_MAX_ISSUES, MAX_ISSUES_CEILING, MAX_JIRA_EXTRA_FIELDS,
+    SUPPORTED_COMBINATIONS,
 };
 pub use wip::{WipLimits, WipUsage, WIP_LIMIT_REACHED};
 

@@ -15,18 +15,23 @@ use ct_core::{now_ms, PrState, TrackerKind, TrackerReadiness};
 use rusqlite::OptionalExtension;
 
 impl Ledger {
-    /// Este ambiente envia o espelho do projeto: é o de sync e o projeto é
-    /// Jira (o hub sincroniza os GitHub sozinho).
+    /// Este ambiente envia o espelho do projeto: é o de sync e o rastreador
+    /// é lido pelo ambiente, Jira ou GitLab ([`TrackerKind::synced_by_env`];
+    /// o hub sincroniza os GitHub sozinho).
     pub(crate) fn mirrors_tracker(&self, project_id: i64) -> Result<bool> {
-        Ok(self
+        let row: Option<(bool, String)> = self
             .conn
             .query_row(
-                "SELECT sync_role = 1 AND tracker_kind = ?2 FROM project WHERE id = ?1",
-                rusqlite::params![project_id, TrackerKind::Jira.as_str()],
-                |r| r.get::<_, bool>(0),
+                "SELECT sync_role = 1, tracker_kind FROM project WHERE id = ?1",
+                [project_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?
-            .unwrap_or(false))
+            .optional()?;
+        Ok(row.is_some_and(|(sync, kind)| {
+            sync && kind
+                .parse::<TrackerKind>()
+                .is_ok_and(TrackerKind::synced_by_env)
+        }))
     }
 
     pub(crate) fn enqueue_issue_row(&self, owner: &str, repo: &str, i: &IssueRow) -> Result<()> {
@@ -229,16 +234,20 @@ mod tests {
     }
 
     fn set_role(l: &Ledger, id: i64, jira: bool, sync: bool) {
+        set_kind(l, id, if jira { "jira" } else { "github" }, sync);
+    }
+
+    fn set_kind(l: &Ledger, id: i64, kind: &str, sync: bool) {
+        let config = match kind {
+            "jira" => r#"{"project_key":"P"}"#,
+            "gitlab" => r#"{"path":"grupo/app"}"#,
+            _ => "{}",
+        };
         l.conn
             .execute(
                 "UPDATE project SET tracker_kind = ?2, tracker_config = ?3, sync_role = ?4
                  WHERE id = ?1",
-                rusqlite::params![
-                    id,
-                    if jira { "jira" } else { "github" },
-                    if jira { r#"{"project_key":"P"}"# } else { "{}" },
-                    sync
-                ],
+                rusqlite::params![id, kind, config, sync],
             )
             .unwrap();
     }
@@ -266,6 +275,21 @@ mod tests {
             let r = TrackerReadiness::default();
             assert_eq!(l.enqueue_tracker_status(p.id, &r).unwrap(), expected == 1);
             assert_eq!(l.enqueue_issue_mirror(p.id).unwrap(), expected);
+        }
+    }
+
+    /// Rastreador GitLab (épico #460): o ambiente de sync também envia o
+    /// espelho.
+    #[test]
+    fn ambiente_de_sync_de_projeto_gitlab_enfileira() {
+        for (sync, expected) in [(true, 1), (false, 0)] {
+            let (l, p) = ledger_with_project();
+            set_kind(&l, p.id, "gitlab", sync);
+            l.outbox_ack(i64::MAX).unwrap();
+            let a = l.apply_github(&snap(p.id, vec![issue(5, "a")])).unwrap();
+            assert_eq!(a.mirrored, expected, "sync={sync}");
+            let r = TrackerReadiness::default();
+            assert_eq!(l.enqueue_tracker_status(p.id, &r).unwrap(), expected == 1);
         }
     }
 

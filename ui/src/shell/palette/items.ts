@@ -264,7 +264,7 @@ function commands(src: PaletteSources, interrupted: number, projects: ProjectRef
       kind: "command",
       label: "Buscar issues agora",
       detail: `${trackersText(projects.map((p) => p.provider))}, nos ambientes conectados`,
-      keywords: "sync sincronizar github jira",
+      keywords: "sync sincronizar github jira gitlab",
       action: { type: "sync" },
     },
   ];
@@ -382,13 +382,13 @@ function projectCommands(src: PaletteSources, projects: ProjectRef[]): PaletteIt
       at("docs", "Docs", "docs pasta documentação", "settings", "docs"),
     );
     // Release (#204): só GitHub + GitHub.
-    if (p.provider.tracker?.kind !== "jira") {
+    if (p.provider.tracker?.kind !== "jira" && p.provider.tracker?.kind !== "gitlab") {
       out.push(at("release", "Release", "release criar release-please promoção back-merge token", "settings", "release"));
     }
-    // Só no projeto Jira (#150); também na web (o hub repassa ao ambiente de sync).
-    if (p.provider.tracker?.kind === "jira") {
+    // Só no projeto Jira (#150) e no GitLab (#460); também na web (o hub repassa ao ambiente de sync).
+    if (p.provider.tracker?.kind === "jira" || p.provider.tracker?.kind === "gitlab") {
       out.push(
-        item("add-issue", `Projeto: ${ADD_ISSUE_COMMAND} — ${p.name}`, "adicionar issue id chave jira fora do filtro jql trazer", {
+        item("add-issue", `Projeto: ${ADD_ISSUE_COMMAND} — ${p.name}`, "adicionar issue id chave jira gitlab fora do filtro jql labels trazer", {
           type: "add-issue",
           screen: projectScreen(p),
         }),
@@ -424,7 +424,7 @@ export const SYNC_WEB_NOTE = "Fica no app desktop";
  */
 function syncCommands(src: PaletteSources, projects: ProjectRef[]): PaletteItem[] {
   const off = src.web ? { disabled: true, detail: SYNC_WEB_NOTE } : {};
-  const kw = "sync sincronizar buscar issues rastreador github jira atualizar";
+  const kw = "sync sincronizar buscar issues rastreador github jira gitlab atualizar";
   const out: PaletteItem[] = [];
   const a = src.activeProject;
   if (a) {

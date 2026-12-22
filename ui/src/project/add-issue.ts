@@ -15,7 +15,7 @@ export const ADD_ISSUE_LABEL = "Adicionar issue";
 export const ADD_ISSUE_COMMAND = "Adicionar issue pelo ID…";
 /** Aviso do diálogo: a issue sem work item não fica no espelho. */
 export const ADD_ISSUE_PRUNE_NOTE =
-  "Sem work item, a issue sai do espelho na próxima reconciliação do sync. Para mantê-la, inicie uma sessão nela (ou inclua-a no JQL do projeto).";
+  "Sem work item, a issue sai do espelho na próxima reconciliação do sync. Para mantê-la, inicie uma sessão nela (ou inclua-a no filtro do sync do projeto).";
 
 /**
  * Confere o formato da chave antes do envio: `ACME-123`, `acme-123`, só o
@@ -38,6 +38,29 @@ export function checkIssueKey(input: string, projectKey?: string | null): { key:
     return { key: /^\d+$/.test(last) ? last : last.toUpperCase() };
   }
   return { error: `Chave inválida: "${raw}". Use ${example} ou só o número.` };
+}
+
+/**
+ * Confere a referência de uma issue do GitLab (épico #460): `#12`, `12`,
+ * `grupo/projeto#12` (o do projeto) ou o link `…/-/issues/12`. Devolve o
+ * número (o `iid`) que vai no `key`, ou a mensagem do erro.
+ */
+export function checkGitlabIssueRef(input: string, path: string): { key: string } | { error: string } {
+  const raw = input.trim();
+  const example = `${path || "grupo/projeto"}#123`;
+  if (!raw) return { error: `Informe a referência da issue (como ${example}) ou só o número.` };
+  const bad = { error: `Referência inválida: "${raw}". Use ${example}, #123 ou só o número.` };
+  const other = { error: `A issue ${raw} é de outro projeto: este é ${path}.` };
+  // O número sozinho vai no `key`: o link de outro projeto tem de parar aqui.
+  const link = /^(?:[a-z]+:\/\/)?[^/\s]+\/([^\s?#]+?)\/-\/(?:issues|work_items)\/(\d+)\/?(?:[?#].*)?$/i.exec(raw);
+  if (link) return path && link[1].toLowerCase() !== path.toLowerCase() ? other : { key: link[2] };
+  const short = /^#?(\d+)$/.exec(raw);
+  if (short) return { key: short[1] };
+  const full = /^([^#\s]+)#(\d+)$/.exec(raw);
+  if (!full) return bad;
+  const prefix = full[1].replace(/^\/+|\/+$/g, "");
+  if (path && prefix.toLowerCase() !== path.toLowerCase()) return other;
+  return { key: full[2] };
 }
 
 /** O botão e o diálogo: habilitado ou o motivo de não estar. */

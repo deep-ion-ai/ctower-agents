@@ -10,7 +10,7 @@ import type { SyncState } from "../protocol/gen";
 import type { Screen } from "../state/nav";
 import type { Tower } from "../state/tower";
 import { errorKind, toApiError } from "../api/errors";
-import { isJira } from "../hub/tracker";
+import { syncedByEnv } from "../hub/tracker";
 import { changeLabel } from "../util/item";
 import { hubClones, localClone, type Clone } from "./clones";
 import { pickSync, syncFeedback, syncPlan, type HubOutcome, type SyncOutcome, type SyncPlan } from "./overview";
@@ -73,7 +73,7 @@ const envSync = (t: Src, c: Clone): SyncState | null =>
 
 /**
  * Plano, rótulo e estado do sync do projeto `a`. Na visão do hub, o projeto
- * Jira sincroniza só no ambiente de sync (id do daemon → ambiente da UI); o
+ * Jira ou GitLab (#466) sincroniza só no ambiente de sync (id do daemon → ambiente da UI); o
  * estado é o pior entre o do hub e o de cada ambiente conectado com o
  * projeto (a falha do sync de um ambiente não chega ao `sync_state` do hub
  * num projeto GitHub, que o hub espelha por conta própria).
@@ -97,7 +97,7 @@ export function projectSyncInfo(t: Src, a: SyncAddr): ProjectSyncInfo {
   const view = hub.projects.find((x) => same(x.project.gh_owner, a.owner) && same(x.project.gh_repo, a.repo)) ?? null;
   const hp = view?.project;
   const jira =
-    hp && isJira(hp)
+    hp && syncedByEnv(hp)
       ? {
           env: hp.sync_env_id ? (hub.envByDaemon[hp.sync_env_id] ?? null) : null,
           name: hp.sync_env_id

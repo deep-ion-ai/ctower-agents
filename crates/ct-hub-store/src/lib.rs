@@ -1221,6 +1221,18 @@ CREATE TABLE idea_source (
   denied_at  INTEGER
 );
 "#,
+    // 58: rastreador GitLab (épico #460): `tracker_kind` aceita `gitlab`,
+    // como a migração 31 do `ledger.db` (mesmo procedimento e motivo).
+    r#"
+PRAGMA writable_schema = ON;
+UPDATE sqlite_master
+   SET sql = replace(sql, 'tracker_kind IN (''github'', ''jira'')',
+                     'tracker_kind IN (''github'', ''jira'', ''gitlab'')')
+ WHERE type = 'table' AND name = 'project';
+PRAGMA writable_schema = RESET;
+CREATE TABLE schema_bump_tracker_gitlab (x);
+DROP TABLE schema_bump_tracker_gitlab;
+"#,
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -5879,6 +5891,50 @@ mod tests {
     /// de entrega de secrets de um ambiente) sobe para as migrações do
     /// gestor (11 a 14) sem perder dados, e a revogação do token de sync
     /// apaga na mesma transação o token de agente e a chave do ambiente.
+    /// Migração 58 (épico #460): o banco anterior passa a aceitar o
+    /// rastreador `gitlab` sem perder os projetos; outro tipo segue recusado.
+    #[test]
+    fn migracao_58_aceita_rastreador_gitlab() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("hub.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.pragma_update(None, "foreign_keys", true).unwrap();
+            migrate_with(&conn, &HUB_MIGRATIONS[..57]).unwrap();
+            conn.execute_batch(
+                "INSERT INTO project (key, gh_owner, gh_repo, name, created_at, rev, tracker_kind)
+                   VALUES ('o/r', 'o', 'r', 'r', 1, 1, 'jira')",
+            )
+            .unwrap();
+            assert!(conn
+                .execute("UPDATE project SET tracker_kind = 'gitlab'", [])
+                .is_err());
+        }
+        let hub = Hub::open(&db).unwrap();
+        let ok: String = hub
+            .conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok");
+        hub.conn
+            .execute(
+                "UPDATE project SET tracker_kind = 'gitlab', forge_kind = 'gitlab'",
+                [],
+            )
+            .unwrap();
+        assert!(hub
+            .conn
+            .execute("UPDATE project SET tracker_kind = 'linear'", [])
+            .is_err());
+        let n: i64 = hub
+            .conn
+            .query_row("SELECT count(*) FROM project WHERE key = 'o/r'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
     #[test]
     fn banco_da_develop_sobe_para_as_migracoes_do_gestor() {
         let d = tempfile::tempdir().unwrap();
@@ -5904,7 +5960,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, HUB_MIGRATIONS.len() as i64);
-        assert_eq!(v, 57);
+        assert_eq!(v, 58);
         let k = hub.env_pubkey("env-nb").unwrap().unwrap();
         assert_eq!(k.pubkey, "age1chave");
         assert_eq!(k.delivered.as_deref(), Some("age1chave"));

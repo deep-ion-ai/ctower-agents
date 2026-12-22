@@ -3,6 +3,8 @@
 // sync pede para configurar. Funções puras, testadas em tracker.test.ts.
 import type {
   GitlabConfig,
+  GitlabLabelRole,
+  GitlabTrackerConfig,
   HubProject,
   HubProjectView,
   JiraConfig,
@@ -12,25 +14,34 @@ import type {
 } from "../protocol/hub-gen";
 import { projectRef, providerOf } from "./providers";
 
-/** Tipo do projeto no cadastro: GitHub, ou issues no Jira e repositório no GitLab. */
-export type ProjectKindForm = "github" | "jira";
+/**
+ * Tipo do projeto no cadastro: GitHub, issues no Jira e repositório no
+ * GitLab, ou issues e repositório no GitLab (épico #460).
+ */
+export type ProjectKindForm = "github" | "jira" | "gitlab";
 
 /** Repositório do código-fonte, escolhido no cadastro. */
 export type CodeHostForm = "github" | "gitlab";
 /** Repositório de demandas (issues), escolhido no cadastro. */
-export type IssueHostForm = "github" | "jira";
+export type IssueHostForm = "github" | "jira" | "gitlab";
 
 /** Os dois campos do cadastro a partir do tipo (edição, quarentena do GitLab). */
 export const hostsOf = (k: ProjectKindForm): { code: CodeHostForm; issues: IssueHostForm } =>
-  k === "jira" ? { code: "gitlab", issues: "jira" } : { code: "github", issues: "github" };
+  k === "jira"
+    ? { code: "gitlab", issues: "jira" }
+    : k === "gitlab"
+      ? { code: "gitlab", issues: "gitlab" }
+      : { code: "github", issues: "github" };
 
 /**
  * Tipo do projeto pelos dois campos; `null` = combinação que o hub ainda não
- * aceita (`ProjectProvider::validate`: só GitHub + GitHub ou GitLab + Jira).
+ * aceita (`ProjectProvider::validate`: GitHub + GitHub, GitLab + Jira ou
+ * GitLab + GitLab).
  */
 export function kindOf(code: CodeHostForm, issues: IssueHostForm): ProjectKindForm | null {
   if (code === "github" && issues === "github") return "github";
   if (code === "gitlab" && issues === "jira") return "jira";
+  if (code === "gitlab" && issues === "gitlab") return "gitlab";
   return null;
 }
 
@@ -47,9 +58,22 @@ export const JIRA_PROTOCOL = "1.5";
  * (ainda carregando), não bloqueia: o hub confere de novo.
  */
 export function hubSupportsJira(protocol: string | null | undefined): boolean {
+  return protocolAtLeast(protocol, JIRA_PROTOCOL);
+}
+
+/** Protocolo do hub a partir do qual o rastreador pode ser o GitLab (épico #460). */
+export const GITLAB_TRACKER_PROTOCOL = "1.39";
+
+/** O hub aceita projeto GitLab + GitLab? Um anterior não conhece o rastreador `gitlab` e recusa o cadastro. */
+export function hubSupportsGitlabTracker(protocol: string | null | undefined): boolean {
+  return protocolAtLeast(protocol, GITLAB_TRACKER_PROTOCOL);
+}
+
+/** `protocol` é `want` ou maior; ausente ou ilegível não bloqueia. */
+function protocolAtLeast(protocol: string | null | undefined, want: string): boolean {
   if (!protocol) return true;
   const [major, minor] = protocol.split(".").map((n) => Number.parseInt(n, 10));
-  const [wantMajor, wantMinor] = JIRA_PROTOCOL.split(".").map(Number);
+  const [wantMajor, wantMinor] = want.split(".").map(Number);
   if (Number.isNaN(major)) return true;
   return major > wantMajor || (major === wantMajor && (Number.isNaN(minor) ? 0 : minor) >= wantMinor);
 }
@@ -118,7 +142,53 @@ export const EMPTY_JIRA: JiraForm = {
 
 const ROLES: JiraTypeRole[] = ["epic", "issue", "bug", "chore", "ignore"];
 
+/** Campos do rastreador GitLab no formulário (épico #460); a URL e a conexão da forja ficam em `jira.gitlab_*`. */
+export interface GitlabTrackerForm {
+  /** Caminho do projeto das issues (`grupo/projeto/app`); vazio = o do repositório. */
+  path: string;
+  /** Label que marca a issue como épico (vazio = `epic`). */
+  epic_label: string;
+  /** `label=papel`, separados por vírgula. */
+  label_map: string;
+  /** Filtro do sync: labels separadas por vírgula; vazio = todas as issues. */
+  labels: string;
+  /** Filtro do sync: título do milestone; vazio = qualquer um. */
+  milestone: string;
+  /** Limite de issues sincronizadas (as mais recentes). */
+  max_issues: string;
+}
+
+/** Label de épico padrão do hub (`ct_core::DEFAULT_GITLAB_EPIC_LABEL`). */
+export const DEFAULT_GITLAB_EPIC_LABEL = "epic";
+/** O mapa de labels padrão do cadastro GitLab (`ct_core::tracker::default_label_map`). */
+export const DEFAULT_LABEL_MAP = "bug=bug";
+
+export const EMPTY_GITLAB_TRACKER: GitlabTrackerForm = {
+  path: "",
+  epic_label: DEFAULT_GITLAB_EPIC_LABEL,
+  label_map: DEFAULT_LABEL_MAP,
+  labels: "",
+  milestone: "",
+  max_issues: String(DEFAULT_MAX_ISSUES),
+};
+
+const LABEL_ROLES: GitlabLabelRole[] = ["bug", "chore", "ignore"];
+
 export const isJira = (p: HubProject) => p.tracker?.kind === "jira";
+
+/** O projeto tem as issues no GitLab (épico #460). */
+export const isGitlabTracker = (p: Pick<HubProject, "tracker">) => p.tracker?.kind === "gitlab";
+
+/**
+ * As issues são lidas pelo ambiente de sync do projeto e sobem ao hub pelo
+ * espelho: Jira e GitLab (`TrackerKind::synced_by_env`, #466). As do GitHub,
+ * o hub lê sozinho.
+ */
+export const syncedByEnv = (p: Pick<HubProject, "tracker">) => p.tracker?.kind === "jira" || p.tracker?.kind === "gitlab";
+
+export function gitlabTrackerOf(p: Pick<HubProject, "tracker">): GitlabTrackerConfig | null {
+  return p.tracker?.kind === "gitlab" ? (p.tracker as GitlabTrackerConfig & { kind: "gitlab" }) : null;
+}
 
 /** O que as funções de rastreador e forja leem do projeto: `HubProject` ou o `Project` do ambiente. */
 type Provider = Pick<HubProject, "tracker" | "forge">;
@@ -373,6 +443,87 @@ export function jiraFormOf(p: HubProject): JiraForm {
   };
 }
 
+/** `label=papel, ...` → mapa; erro com o trecho inválido. */
+export function parseLabelMap(s: string): { map: Record<string, GitlabLabelRole> } | { error: string } {
+  const map: Record<string, GitlabLabelRole> = {};
+  for (const part of s.split(",").map((p) => p.trim()).filter(Boolean)) {
+    const i = part.lastIndexOf("=");
+    const name = i > 0 ? part.slice(0, i).trim() : "";
+    const role = (i > 0 ? part.slice(i + 1).trim().toLowerCase() : "") as GitlabLabelRole;
+    if (!name || !LABEL_ROLES.includes(role)) {
+      return { error: `mapa de labels: "${part}" (use label=papel, com papel ${LABEL_ROLES.join(", ")})` };
+    }
+    map[name] = role;
+  }
+  return { map };
+}
+
+export const labelMapText = (m: Record<string, GitlabLabelRole | undefined>) =>
+  Object.entries(m)
+    .map(([k, v]) => `${k}=${v}`)
+    .join(", ");
+
+/** Labels separadas por vírgula → lista sem vazios nem repetidas (sem diferenciar maiúsculas). */
+export function parseLabels(s: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const l of s.split(",").map((x) => x.trim()).filter(Boolean)) {
+    if (!seen.has(l.toLowerCase())) {
+      seen.add(l.toLowerCase());
+      out.push(l);
+    }
+  }
+  return out;
+}
+
+/**
+ * `tracker` e `forge` de `hub.projects.add|update` do projeto GitLab + GitLab
+ * (épico #460). A conexão e o caminho do rastreador são os da forja: o
+ * cadastro os herda quando vão vazios (o hub recusa um caminho diferente).
+ */
+export function gitlabParams(
+  t: GitlabTrackerForm,
+  gitlab_url: string,
+  gitlab_conn: string,
+): { tracker: object; forge: object } | { error: string } {
+  const conn = connectionId(gitlab_conn);
+  if (conn === null) return { error: "escolha a conexão do GitLab (Hub › Conexões)" };
+  if (!gitlab_url.trim()) return { error: "informe a URL do repositório no GitLab" };
+  const lm = parseLabelMap(t.label_map);
+  if ("error" in lm) return lm;
+  const max = Number(t.max_issues.trim());
+  if (!Number.isInteger(max) || max < 1 || max > MAX_ISSUES_CEILING) {
+    return { error: `limite de issues sincronizadas: use um número de 1 a ${MAX_ISSUES_CEILING}` };
+  }
+  return {
+    tracker: {
+      kind: "gitlab",
+      path: t.path.trim().replace(/^\/+|\/+$/g, ""),
+      epic_label: t.epic_label.trim() || DEFAULT_GITLAB_EPIC_LABEL,
+      label_map: lm.map,
+      labels: parseLabels(t.labels),
+      milestone: t.milestone.trim(),
+      max_issues: max,
+      connection: conn,
+    },
+    forge: { kind: "gitlab", clone_url: gitlab_url.trim(), connection: conn },
+  };
+}
+
+/** Formulário do rastreador GitLab preenchido com o cadastro (edição). */
+export function gitlabTrackerFormOf(p: Pick<HubProject, "tracker">): GitlabTrackerForm {
+  const g = gitlabTrackerOf(p);
+  if (!g) return EMPTY_GITLAB_TRACKER;
+  return {
+    path: g.path ?? "",
+    epic_label: g.epic_label || DEFAULT_GITLAB_EPIC_LABEL,
+    label_map: labelMapText(g.label_map ?? {}),
+    labels: (g.labels ?? []).join(", "),
+    milestone: g.milestone ?? "",
+    max_issues: String(g.max_issues ?? DEFAULT_MAX_ISSUES),
+  };
+}
+
 /** Um item conferido pelo ambiente de sync, com a instrução quando falta. */
 export interface ReadinessCheck {
   label: string;
@@ -386,8 +537,14 @@ export interface ReadinessCheck {
 /**
  * O que o ambiente de sync conferiu (§8.4), na ordem em que uma falha
  * impede a seguinte, com a instrução de configuração de cada item que falta.
+ * No rastreador GitLab (`tracker` = `"gitlab"`, #466) não há jira-cli: a
+ * lista do Jira vem vazia, e a do GitLab confere também o escopo `api` do
+ * token, com que as sessões criam issues pelo glab.
  */
-export function readinessChecks(r: TrackerReadiness): { jira: ReadinessCheck[]; gitlab: ReadinessCheck[] } {
+export function readinessChecks(
+  r: TrackerReadiness,
+  tracker: "jira" | "gitlab" = "jira",
+): { jira: ReadinessCheck[]; gitlab: ReadinessCheck[] } {
   // Credencial e URL vêm da conexão (#238), de qualquer fonte (secret,
   // comando ou arquivo, #274): a instrução fala da conexão, não do comando.
   const credFix = (kind: string) =>
@@ -396,7 +553,37 @@ export function readinessChecks(r: TrackerReadiness): { jira: ReadinessCheck[]; 
   // O laço usa o token em cache sem resolver de novo (#236); "Buscar issues
   // agora" resolve de novo (#268).
   const cached = (c: boolean | undefined) => (c ? 'token em cache; "Buscar issues agora" resolve de novo' : undefined);
+  const gitlab: ReadinessCheck[] = [
+    {
+      label: "glab instalado",
+      ok: r.gitlab.cli !== null,
+      value: r.gitlab.cli ?? undefined,
+      fix: "instale o glab no ambiente (ou aponte glab_bin no config.toml do ctowerd)",
+    },
+    {
+      label: "credencial do GitLab ok",
+      ok: r.gitlab.credential_ok,
+      value: cached(r.gitlab.credential_cached),
+      fix: credFix("GitLab"),
+    },
+    {
+      label: "API do GitLab ok",
+      ok: r.gitlab.api_ok,
+      fix: "confira o token da credencial da conexão do GitLab e o host da conexão",
+    },
+  ];
+  if (tracker === "gitlab") {
+    gitlab.push({
+      label: "token do GitLab com o escopo api",
+      // `null`/ausente: o GitLab não diz os escopos do token (não impede).
+      ok: r.gitlab.api_ok && r.gitlab.api_scope !== false,
+      value: r.gitlab.api_ok && r.gitlab.api_scope == null ? "escopos não conferidos" : undefined,
+      fix: "gere um token com o escopo api (as sessões criam issues pelo glab) e ponha-o na credencial da conexão do GitLab",
+    });
+    return { jira: [], gitlab };
+  }
   return {
+    gitlab,
     jira: [
       {
         label: "jira-cli instalado",
@@ -427,32 +614,13 @@ export function readinessChecks(r: TrackerReadiness): { jira: ReadinessCheck[]; 
         fix: "confira o usuário do .config.yml e o token da credencial da conexão do Jira",
       },
     ],
-    gitlab: [
-      {
-        label: "glab instalado",
-        ok: r.gitlab.cli !== null,
-        value: r.gitlab.cli ?? undefined,
-        fix: "instale o glab no ambiente (ou aponte glab_bin no config.toml do ctowerd)",
-      },
-      {
-        label: "credencial do GitLab ok",
-        ok: r.gitlab.credential_ok,
-        value: cached(r.gitlab.credential_cached),
-        fix: credFix("GitLab"),
-      },
-      {
-        label: "API do GitLab ok",
-        ok: r.gitlab.api_ok,
-        fix: "confira o token da credencial da conexão do GitLab e o host da conexão",
-      },
-    ],
   };
 }
 
 /**
  * Prontidão do ambiente para iniciar uma sessão num projeto Jira + GitLab
- * (spec §9.3, #351), pelo `env.info.trackers` do ambiente escolhido: `null`
- * se o projeto não é Jira ou se está tudo pronto; `unknown` se o ambiente
+ * (spec §9.3, #351) ou GitLab + GitLab (#466), pelo `env.info.trackers` do
+ * ambiente escolhido: `null` se o projeto é GitHub ou se está tudo pronto; `unknown` se o ambiente
  * ainda não conferiu (ou é anterior à #349); senão, os itens que faltam. A
  * sessão não é recusada: só avisa.
  */
@@ -460,11 +628,12 @@ export function sessionReadiness(
   p: Provider & { gh_owner: string; gh_repo: string },
   trackers: readonly TrackerReadiness[] | undefined,
 ): { unknown: true } | { unknown: false; missing: ReadinessCheck[]; errors: string[] } | null {
-  if (p.tracker?.kind !== "jira") return null;
+  const kind = p.tracker?.kind;
+  if (kind !== "jira" && kind !== "gitlab") return null;
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
   const r = trackers?.find((t) => same(t.owner, p.gh_owner) && same(t.repo, p.gh_repo));
   if (!r) return { unknown: true };
-  const c = readinessChecks(r);
+  const c = readinessChecks(r, kind);
   const missing = [...c.jira, ...c.gitlab].filter((x) => !x.ok);
   if (missing.length === 0) return null;
   const errors = [r.jira.error, r.gitlab.error].filter((e): e is string => !!e);

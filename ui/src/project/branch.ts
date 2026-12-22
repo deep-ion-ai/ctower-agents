@@ -1,6 +1,6 @@
 // Mesma regra de crates/ct-core/src/branch.rs (prévia antes de iniciar a
 // sessão; quem cria a branch é o daemon). Os testes repetem os casos do Rust.
-import type { WorkItemKind } from "../protocol/gen";
+import type { TrackerConfig, WorkItemKind } from "../protocol/gen";
 
 const FOLD: Record<string, string> = {};
 for (const [to, from] of [
@@ -32,6 +32,18 @@ export function slugify(title: string, maxLen: number): string {
     }
   }
   return out.slice(0, maxLen).replace(/-+$/, "");
+}
+
+/**
+ * Labels que valem no prefixo (`prefix_labels` do Rust): no GitLab, o papel
+ * que o `label_map` do projeto dá a cada uma (a label crua `bug` fora do
+ * mapa não conta); no GitHub e no Jira, as da issue.
+ */
+export function prefixLabels(tracker: TrackerConfig | null | undefined, labels: string[]): string[] {
+  if (tracker?.kind !== "gitlab") return labels;
+  const norm = (s: string) => s.trim().toLowerCase();
+  const map = new Map(Object.entries(tracker.label_map ?? {}).map(([k, v]) => [norm(k), v]));
+  return labels.map((l) => map.get(norm(l))).filter((r): r is "bug" | "chore" => r === "bug" || r === "chore");
 }
 
 export function branchFor(kind: WorkItemKind, number: number, title: string, labels: string[]): string {

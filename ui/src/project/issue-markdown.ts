@@ -1,7 +1,7 @@
 // Descrição da issue em Markdown → HTML seguro, para o "Ver issue" (#434).
 // O corpo vem de fora (GitHub ou Jira, convertido no hub): o HTML do marked
 // passa pelo DOMPurify antes de ir para a tela. Referências do mesmo projeto
-// (`#12` no GitHub, `PROJ-5450` no Jira) viram links com `data-issue`, que
+// (`#12` no GitHub e no GitLab, `PROJ-5450` no Jira) viram links com `data-issue`, que
 // o painel abre na aba do item.
 import DOMPurify from "dompurify";
 import { Marked, type TokenizerAndRendererExtension, type Tokens } from "marked";

@@ -1,7 +1,16 @@
 import { useState } from "react";
 import { useTower } from "../state/tower";
 import type { ProjectAdded } from "../protocol/hub-gen";
-import { connectionId, githubParams, hostsOf, hubSupportsJira, kindOf, providerParams } from "../hub/tracker";
+import {
+  connectionId,
+  githubParams,
+  gitlabParams,
+  hostsOf,
+  hubSupportsGitlabTracker,
+  hubSupportsJira,
+  kindOf,
+  providerParams,
+} from "../hub/tracker";
 import type { ProjectRef } from "../hub/sections";
 import { EMPTY_PROJECT_FORM, GeneralForm, branches, type ProjectForm, type SettingsRun } from "./settings";
 
@@ -12,7 +21,7 @@ import { EMPTY_PROJECT_FORM, GeneralForm, branches, type ProjectForm, type Setti
 export interface RegisterIntent {
   url: string;
   /** Tipo do projeto no formulário; ausente = GitHub. Jira + GitLab vem sem URL (#352). */
-  kind?: "github" | "jira";
+  kind?: "github" | "jira" | "gitlab";
 }
 
 /**
@@ -32,6 +41,7 @@ export function NewProjectDialog({
 }) {
   const { hub, api } = useTower();
   const jiraOk = hubSupportsJira(hub.info?.protocol ?? null);
+  const gitlabTrackerOk = hubSupportsGitlabTracker(hub.info?.protocol ?? null);
   const [form, setForm] = useState<ProjectForm>({
     ...EMPTY_PROJECT_FORM,
     ...hostsOf(intent?.kind ?? "github"),
@@ -47,7 +57,13 @@ export function NewProjectDialog({
         url: form.url.trim(),
         ...(connectionId(form.github_conn) === null ? {} : githubParams(form.github_conn)),
       };
-      if (kindOf(form.code, form.issues) === "jira") {
+      if (kindOf(form.code, form.issues) === "gitlab") {
+        // GitLab + GitLab (#460): sem URL do GitHub; o repositório vem da
+        // URL do GitLab e o rastreador herda a conexão e o caminho dele.
+        const gv = gitlabParams(form.gitlab, form.jira.gitlab_url, form.jira.gitlab_conn);
+        if ("error" in gv) throw new Error(gv.error);
+        source = gv;
+      } else if (kindOf(form.code, form.issues) === "jira") {
         const pv = providerParams(form.jira);
         if ("error" in pv) throw new Error(pv.error);
         source = {
@@ -73,8 +89,10 @@ export function NewProjectDialog({
   const incomplete =
     kind === "github"
       ? !form.url.trim()
-      : kind === "jira"
-        ? !jiraOk || !form.jira.jira_conn || !form.jira.jira_key.trim() || !form.jira.gitlab_url.trim() || !form.jira.gitlab_conn
+      : kind === "gitlab"
+        ? !gitlabTrackerOk || !form.jira.gitlab_url.trim() || !form.jira.gitlab_conn
+        : kind === "jira"
+          ? !jiraOk || !form.jira.jira_conn || !form.jira.jira_key.trim() || !form.jira.gitlab_url.trim() || !form.jira.gitlab_conn
         : true;
 
   return (

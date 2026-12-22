@@ -12,7 +12,7 @@ Estado: o descritor por tipo, a conexão no hub, a migração dos cadastros anti
 | Lados do projeto | `crates/ct-core/src/provider.rs` (`project_sides`, `project_ref`, `connection_of`, `project_connection`, `uses_connection`, `share_connection`, `validate_project`) e `crates/ct-core/src/tracker.rs` (`TrackerConfig::provider`/`connection`, `ForgeConfig::provider`/`connection`) | o rastreador e a forja como pares (tipo, conexão referenciada), sem `match` por tipo: qual conexão o projeto usa (a referenciada ou a padrão do tipo), quem usa uma conexão, a validação de cada lado pelo descritor |
 | Cadastro da conexão no hub | `crates/ct-hub-store/src/connection.rs` | `add`, `update`, `delete` (recusa conexão em uso), `test` (sem rede), `check_project_connections`, `env_connections` (o que vai no `GET /sync/config`) |
 | RPC | `crates/cthubd/src/ws.rs` (`connections_call`) e `crates/cthubd/src/methods.rs` | `hub.connections.list|add|update|delete|test`. O cadastro do projeto (`provider_param`) normaliza cada lado pelo descritor (`normalize_tracker`, `normalize_forge`) |
-| Referência no projeto | `crates/ct-core/src/tracker.rs` | `JiraConfig.connection`, `GitlabConfig.connection` e `GithubConfig.connection` (`Option<i64>`; o GitHub usa a mesma no rastreador e na forja, `share_connection`). Jira e GitLab exigem a conexão (`validate_tracker`/`validate_forge` do descritor) |
+| Referência no projeto | `crates/ct-core/src/tracker.rs` | `JiraConfig.connection`, `GitlabTrackerConfig.connection`, `GitlabConfig.connection` e `GithubConfig.connection` (`Option<i64>`; o GitHub e o GitLab usam a mesma no rastreador e na forja, `share_connection`). Jira e GitLab exigem a conexão (`validate_tracker`/`validate_forge` do descritor) |
 | Leitura da conexão | `crates/ct-core/src/provider.rs` (`resolve_connections`, `ResolvedConnections`, `ProjectEndpoints`) | o ponto único de leitura dos tipos com prefixo de sessão: dá a URL do Jira, o host do GitLab, o `config_file`, os prefixos da sessão (`prefix(kind)`) e os `endpoints` da UI a partir das conexões e da fonte de quem lê. O hub usa `Hub::project_connections` e `Hub::with_endpoints` (`crates/ct-hub-store/src/connection.rs`); o ambiente, `SharedCredentials::resolve` (`crates/ct-core/src/credentials.rs`) e `Sessions::project_connections` |
 | Migração dos cadastros antigos | `crates/ct-hub-store/src/legacy_connections.rs` | cria as conexões a partir de `url`/`host` e `credential_cmd`, idempotente, com cópia do `hub.db` antes |
 | Conexões no ambiente | `crates/ct-ledger/src/hub_config.rs` (`hub_connection_cache`, `connection_warnings`) e `crates/ct-server/src/hub_config.rs` (`apply_connections`) | no pull, guarda as conexões no cache, põe em uso no `SharedCredentials` e avisa o que falta (projeto sem conexão, conexão ausente, fonte sem comando, sobrescrita órfã). O cadastro do projeto não muda |
@@ -51,9 +51,18 @@ Estado: o descritor por tipo, a conexão no hub, a migração dos cadastros anti
 
 O comando do token no prefixo vem de `source_cmd`: o próprio comando, `ctower secret get NOME` para o `secret` e a leitura da primeira linha não vazia do arquivo (`file_cmd`, com `~` como `"$HOME"`) para o `file`, o mesmo token que o resolvedor lê.
 
+## Projeto GitLab: cadastro e prontidão
+
+O GitLab serve de rastreador e de forja (`Capabilities { tracker: true, forge: true }`), e um projeto GitLab + GitLab usa **uma conexão** para os dois lados.
+
+1. **Conexão** (Hub › Conexões): tipo `gitlab`, `endpoint` com o host (ex.: `gitlab.example.com`) e credencial `command`, `secret` ou `file`. O token precisa do escopo `api`.
+2. **Projeto:** código e issues **GitLab**, com a URL de clone (ex.: `https://gitlab.example.com/acme/acme-web.git`). Campos, épicos e filtros em [`hub.md`](hub.md), seção 2, "Projetos". As combinações aceitas estão em `supported_combination`.
+3. **Ambiente de sync:** a primeira atribuição o elege. Ele precisa do `glab` e da credencial.
+4. **Prontidão:** `hub.connections.test` confere só o cadastro, sem rede. A de rede (glab, credencial, API e escopo `api`) é do ambiente de sync (`GitlabReadiness`, em `check_gitlab` de `crates/ct-sync/src/tracker_sync.rs`) e aparece em Configurações do projeto › Repositório e rastreador › Ambiente de sync.
+
 ## Passo a passo para um tipo novo
 
-Use o Jira como modelo: `JiraDescriptor` em `provider.rs`. Para um tipo de conexão (cadastro no hub, credencial no ambiente, tela de Conexões e sobrescrita), bastam os passos 1 a 4. Os passos 5 e 6 são do projeto que usa o tipo.
+Use o Jira como modelo (`JiraDescriptor` em `provider.rs`); o `GitlabDescriptor` é o exemplo de um tipo que serve aos dois papéis. Para um tipo de conexão (cadastro no hub, credencial no ambiente, tela de Conexões e sobrescrita), bastam os passos 1 a 4. Os passos 5 e 6 são do projeto que usa o tipo.
 
 1. **Tipo.** Acrescente a variante em `ProviderKind`, pela macro `str_enum!`, com o nome do fio. A tabela `connection` guarda `kind` como `TEXT` sem `CHECK`, então o hub não precisa de migração para o tipo novo. A validação é do descritor.
 

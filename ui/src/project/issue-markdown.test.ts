@@ -11,6 +11,14 @@ const JIRA = {
   endpoints: { jira_url: "https://jira.example.com", gitlab_host: "", jira_cli: "", glab_cli: "" },
 } as unknown as ProviderProject;
 
+// O host vem da conexão (`endpoints`); as issues do GitLab são `#n`, como no GitHub.
+const GITLAB = {
+  gh_owner: "grupo/projeto",
+  gh_repo: "app",
+  tracker: { kind: "gitlab", path: "grupo/projeto/app", connection: 8 },
+  endpoints: { jira_url: "", gitlab_host: "gitlab.example.com", jira_cli: "", glab_cli: "" },
+} as unknown as ProviderProject;
+
 const dom = (html: string) => {
   const d = document.createElement("div");
   d.innerHTML = html;
@@ -76,6 +84,19 @@ test("chave do Jira do projeto vira link; de outro projeto, não", () => {
   const refs = [...d.querySelectorAll("a[data-issue]")].map((a) => a.textContent);
   expect(refs).toEqual(["PROJ-5450"]);
   expect(d.querySelector("a")?.getAttribute("href")).toBe("https://jira.example.com/browse/PROJ-5450");
+});
+
+test("#n do GitLab vira link para a issue do projeto, e o link dela abre no app", () => {
+  const d = dom(renderIssueMarkdown("Ver #12 e `#4`; PROJ-5", GITLAB));
+  const refs = [...d.querySelectorAll("a[data-issue]")].map((a) => a.textContent);
+  expect(refs).toEqual(["#12"]);
+  const a = d.querySelector("a[data-issue]") as HTMLAnchorElement;
+  expect(a.getAttribute("href")).toBe("https://gitlab.example.com/grupo/projeto/app/-/issues/12");
+  const link = document.createElement("a");
+  link.setAttribute("href", "https://gitlab.example.com/grupo/projeto/app/-/issues/40#note_3");
+  expect(linkedIssue(link, GITLAB)).toBe(40);
+  link.setAttribute("href", "https://gitlab.example.com/outro/projeto/-/issues/40");
+  expect(linkedIssue(link, GITLAB)).toBeNull();
 });
 
 test("linkedIssue: URL da issue do mesmo repositório abre no app; outra, não", () => {

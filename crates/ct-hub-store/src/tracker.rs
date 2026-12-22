@@ -39,8 +39,8 @@ pub struct HubTrackerStatus {
 impl Hub {
     /// Aplica uma linha do espelho do rastreador (`issue_mirror`,
     /// `pr_mirror`, `tracker_status`) se `env` é o ambiente de sync do
-    /// projeto Jira. `false` = descartada (outro ambiente, projeto GitHub ou
-    /// sem ambiente de sync).
+    /// projeto Jira ou GitLab. `false` = descartada (outro ambiente, projeto
+    /// GitHub ou sem ambiente de sync).
     pub(super) fn apply_mirror(&self, env: &str, change: &SyncChange) -> Result<bool> {
         let (owner, repo) = match change {
             SyncChange::IssueMirror(m) => (&m.owner, &m.repo),
@@ -60,7 +60,10 @@ impl Hub {
         let Some((pid, kind, sync_env)) = row else {
             return Ok(false);
         };
-        if kind != TrackerKind::Jira.as_str() || sync_env.as_deref() != Some(env) {
+        let by_env = kind
+            .parse::<TrackerKind>()
+            .is_ok_and(TrackerKind::synced_by_env);
+        if !by_env || sync_env.as_deref() != Some(env) {
             return Ok(false);
         }
         let now = now_ms();
@@ -195,7 +198,8 @@ impl Hub {
     }
 
     /// `sync_env_id` = `env_id` no projeto, na transação de quem chama:
-    /// confere que o projeto é Jira e que o ambiente está atribuído a ele.
+    /// confere que o rastreador é lido pelo ambiente (Jira ou GitLab) e que o
+    /// ambiente está atribuído a ele.
     /// Devolve `false` se já era o ambiente de sync (nada muda).
     pub(super) fn set_sync_env_in_tx(
         &self,
@@ -204,7 +208,7 @@ impl Hub {
         env_label: &str,
         rev: i64,
     ) -> Result<bool> {
-        if p.tracker.kind() != TrackerKind::Jira {
+        if !p.tracker.kind().synced_by_env() {
             return Err(LedgerError::Conflict(format!(
                 "{}/{} é um projeto GitHub: o hub sincroniza, sem ambiente de sync",
                 p.gh_owner, p.gh_repo
@@ -453,6 +457,72 @@ mod tests {
         }
     }
 
+    /// Projeto GitLab + GitLab (épico #460): o rastreador usa a conexão e o
+    /// caminho da forja, e volta igual do banco.
+    fn gitlab_gitlab() -> ProjectProvider {
+        ProjectProvider {
+            tracker: TrackerConfig::Gitlab(ct_core::GitlabTrackerConfig {
+                path: "grupo/projeto/app".into(),
+                labels: vec!["time-a".into()],
+                milestone: "v1.0".into(),
+                max_issues: 200,
+                label_map: ct_core::default_label_map(),
+                connection: Some(GITLAB_CONN),
+                ..Default::default()
+            }),
+            branch_pattern: None,
+            ..jira()
+        }
+    }
+
+    #[test]
+    fn cadastro_gitlab_gitlab_guarda_e_le_de_volta() {
+        let hub = hub_com_conexoes();
+        let pv = gitlab_gitlab();
+        let p = hub.add_project_with(&novo(), &pv).unwrap().project;
+        assert_eq!(p.tracker, pv.tracker);
+        assert_eq!(p.forge, pv.forge);
+        assert_eq!(p.sync_env_id, None);
+        assert_eq!(p.item_ref(12), "grupo/projeto/app#12");
+        let lido = project(&hub);
+        assert_eq!(
+            (lido.tracker, lido.forge),
+            (pv.tracker.clone(), pv.forge.clone())
+        );
+        let (kind, cfg): (String, String) = hub
+            .conn
+            .query_row(
+                "SELECT tracker_kind, tracker_config FROM project WHERE id = ?1",
+                [p.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "gitlab");
+        let cfg: serde_json::Value = serde_json::from_str(&cfg).unwrap();
+        assert_eq!(cfg["connection"], GITLAB_CONN);
+        assert_eq!(cfg["labels"], serde_json::json!(["time-a"]));
+        assert!(
+            cfg.get("kind").is_none() && cfg.get("host").is_none(),
+            "{cfg}"
+        );
+        // A conexão do rastreador tem de ser do GitLab e a mesma da forja.
+        let mut jira_no_gitlab = gitlab_gitlab();
+        *jira_no_gitlab.tracker.connection_mut() = Some(JIRA_CONN);
+        let err = jira_no_gitlab.validate().unwrap_err();
+        assert!(err.contains("usam a mesma conexão"), "{err}");
+        let err = hub
+            .check_project_connections(&ProjectProvider {
+                forge: ForgeConfig::Gitlab(GitlabConfig {
+                    connection: Some(JIRA_CONN),
+                    ..Default::default()
+                }),
+                ..jira_no_gitlab
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("é do tipo jira"), "{err}");
+    }
+
     #[test]
     fn cadastro_recusa_combinacao_e_padrao_invalidos() {
         let hub = hub_com_conexoes();
@@ -464,7 +534,11 @@ mod tests {
             forge: ForgeConfig::Github(Default::default()),
             ..jira()
         };
-        for pv in [github_gitlab, jira_github] {
+        let gitlab_github = ProjectProvider {
+            forge: ForgeConfig::Github(Default::default()),
+            ..gitlab_gitlab()
+        };
+        for pv in [github_gitlab, jira_github, gitlab_github] {
             let err = hub.add_project_with(&novo(), &pv).unwrap_err().to_string();
             assert!(
                 err.contains("combinação de rastreador e forja não suportada"),
@@ -1062,6 +1136,111 @@ mod tests {
         assert_eq!((r.applied, r.mirror_rejected), (0, 1));
     }
 
+    /// Rastreador GitLab (#463): como no Jira, a primeira atribuição vira o
+    /// ambiente de sync, e só o espelho dele entra no hub (issue, remoção e
+    /// prontidão).
+    #[test]
+    fn espelho_de_projeto_gitlab_vem_do_ambiente_de_sync() {
+        let hub = hub_com_conexoes();
+        hub.add_project_with(&novo(), &gitlab_gitlab()).unwrap();
+        for e in ["a", "b"] {
+            hub.ingest(e, e, &[]).unwrap();
+        }
+        assert!(hub.add_assignment(OWNER, REPO, "a", None).unwrap().sync_env);
+        assert!(!hub.add_assignment(OWNER, REPO, "b", None).unwrap().sync_env);
+        let p = project(&hub);
+        assert_eq!(p.sync_env_id.as_deref(), Some("a"));
+        let ep = Some(hub.config_epoch().unwrap());
+        assert!(hub.env_config("a", None, ep).unwrap().projects.unwrap()[0].sync);
+
+        let lote = vec![
+            entry(1, issue(12, "open")),
+            entry(2, status(Some(30), None)),
+        ];
+        let r = hub.ingest("b", "b", &lote).unwrap();
+        assert_eq!((r.applied, r.mirror_rejected), (0, 2));
+        let r = hub.ingest("a", "a", &lote).unwrap();
+        assert_eq!((r.applied, r.mirror_rejected), (2, 0));
+        assert!(hub.get_issue(p.id, 12).unwrap().is_some());
+        assert!(hub.tracker_status(p.id).unwrap().is_some());
+        let mut removed = issue(12, "open");
+        if let SyncChange::IssueMirror(m) = &mut removed {
+            m.removed = true;
+        }
+        hub.ingest("a", "a", &[entry(3, removed)]).unwrap();
+        assert!(hub.get_issue(p.id, 12).unwrap().is_none());
+
+        // A troca do ambiente de sync vale também.
+        hub.update_project(
+            OWNER,
+            REPO,
+            &HubProjectPatch {
+                sync_env: Some("b".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(project(&hub).sync_env_id.as_deref(), Some("b"));
+    }
+
+    /// Critério de aceite da #464: o épico (label) e as sub-issues (itens
+    /// filhos) do espelho GitLab formam a árvore do projeto no hub.
+    #[test]
+    fn epico_e_sub_issues_do_gitlab_na_arvore_do_projeto() {
+        let hub = hub_com_conexoes();
+        hub.add_project_with(&novo(), &gitlab_gitlab()).unwrap();
+        hub.ingest("a", "a", &[]).unwrap();
+        hub.add_assignment(OWNER, REPO, "a", None).unwrap();
+        let row = |n: i64, parent: Option<i64>, subs: bool| {
+            let mut c = issue(n, "open");
+            if let SyncChange::IssueMirror(m) = &mut c {
+                m.issue.parent_number = parent;
+                m.issue.has_sub_issues = subs;
+            }
+            c
+        };
+        let lote = vec![
+            entry(1, row(1, None, true)),
+            entry(2, row(2, Some(1), false)),
+            entry(3, row(3, Some(1), false)),
+            entry(4, row(4, None, true)),
+        ];
+        assert_eq!(hub.ingest("a", "a", &lote).unwrap().applied, 4);
+        let tree = hub.tree(OWNER, REPO).unwrap().unwrap();
+        let roots: Vec<(i64, bool, Vec<i64>)> = tree
+            .roots
+            .iter()
+            .map(|n| {
+                let kids = n.children.iter().map(|c| c.issue.gh_number).collect();
+                (n.issue.gh_number, n.issue.has_sub_issues, kids)
+            })
+            .collect();
+        assert_eq!(roots, vec![(1, true, vec![2, 3]), (4, true, vec![])]);
+    }
+
+    /// Sala de controle do GitLab + GitLab (#466): o MR do ambiente de sync
+    /// aparece com o título e a referência da issue do GitLab.
+    #[test]
+    fn sala_de_controle_mostra_o_mr_do_projeto_gitlab() {
+        let hub = hub_com_conexoes();
+        hub.add_project_with(&novo(), &gitlab_gitlab()).unwrap();
+        hub.ingest("a", "a", &[]).unwrap();
+        hub.add_assignment(OWNER, REPO, "a", None).unwrap();
+        let lote = vec![entry(1, issue(12, "open")), entry(2, mr(12, 30))];
+        assert_eq!(hub.ingest("a", "a", &lote).unwrap().applied, 2);
+        let cr = hub.control_room_projects(1).unwrap();
+        let p = &cr.projects[0];
+        assert_eq!(
+            (p.tracker, p.forge),
+            (ct_core::TrackerKind::Gitlab, ct_core::ForgeKind::Gitlab)
+        );
+        assert_eq!(p.prs.len(), 1, "{p:?}");
+        let pr = &p.prs[0];
+        assert_eq!((pr.number, pr.issue), (30, 12));
+        assert_eq!(pr.issue_ref, "grupo/projeto/app#12");
+        assert!(pr.title.is_some(), "{pr:?}");
+    }
+
     #[test]
     fn exclusao_e_recadastro_limpam_o_espelho_e_o_ambiente_de_sync() {
         let hub = hub_jira();
@@ -1174,5 +1353,45 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("sem ambiente de sync"));
+    }
+
+    /// Saúde do GitLab + GitLab (#466): o sinal é o do rastreador lido pelo
+    /// ambiente (nunca o `github_sem_sync`), e o detalhe sem ambiente de sync
+    /// fala só do GitLab.
+    #[test]
+    fn saude_do_projeto_gitlab_e_a_do_ambiente_de_sync() {
+        let hub = hub_com_conexoes();
+        hub.add_project_with(&novo(), &gitlab_gitlab()).unwrap();
+        let created = project(&hub).created_at;
+        let s = sinais(&hub, created + MIN);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(
+            (s[0].kind, s[0].severity),
+            (HealthKind::RastreadorSemSync, Severity::Aviso)
+        );
+        let d = s[0].detail.as_deref().unwrap();
+        assert!(
+            d.contains("sem ambiente de sync") && d.contains("alcance o GitLab,"),
+            "{d}"
+        );
+        assert!(!d.contains("Jira"), "{d}");
+
+        hub.ingest("a", "a", &[]).unwrap();
+        hub.add_assignment(OWNER, REPO, "a", None).unwrap();
+        let t0 = ct_core::now_ms();
+        hub.ingest("a", "a", &[entry(1, status(Some(t0), None))])
+            .unwrap();
+        assert!(sinais(&hub, t0 + MIN).is_empty());
+        let s = sinais(&hub, t0 + 20 * MIN);
+        assert_eq!(
+            (s.len(), s[0].kind),
+            (1, HealthKind::RastreadorSemSync),
+            "{s:?}"
+        );
+        assert!(s[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("ambiente de sync a"));
     }
 }

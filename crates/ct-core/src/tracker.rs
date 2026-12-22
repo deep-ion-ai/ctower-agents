@@ -11,7 +11,8 @@
 //!
 //! O work item guarda só o número (`gh_number`). No Jira, é o número da
 //! chave (`PROJ-5450` → `5450`), e a chave em texto é sempre derivada do
-//! projeto (`{project_key}-{n}`), nunca gravada. As referências saem todas
+//! projeto (`{project_key}-{n}`), nunca gravada. No GitLab, é o `iid` da
+//! issue no projeto (`grupo/projeto#12` → `12`). As referências saem todas
 //! de [`item_ref`], [`item_short`], [`item_key`] e [`item_url`].
 
 use crate::provider::{ProviderKind, ResolvedConnections};
@@ -21,8 +22,21 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-str_enum!(TrackerKind, "tracker_kind", { Github => "github", Jira => "jira" });
+str_enum!(TrackerKind, "tracker_kind", {
+    Github => "github",
+    Jira => "jira",
+    Gitlab => "gitlab",
+});
 str_enum!(ForgeKind, "forge_kind", { Github => "github", Gitlab => "gitlab" });
+
+impl TrackerKind {
+    /// As issues do rastreador são lidas pelo ambiente de sync do projeto
+    /// e sobem ao hub pelo espelho (`issue_mirror`, `tracker_status`): o
+    /// Jira e o GitLab (épico #460). As do GitHub, o hub lê sozinho.
+    pub fn synced_by_env(self) -> bool {
+        matches!(self, TrackerKind::Jira | TrackerKind::Gitlab)
+    }
+}
 
 // Papel de um tipo de issue do Jira no Control Tower (spec §6.3): `epic`
 // vira épico, `bug` e `chore` valem como as labels do GitHub no prefixo da
@@ -30,6 +44,15 @@ str_enum!(ForgeKind, "forge_kind", { Github => "github", Gitlab => "gitlab" });
 str_enum!(JiraTypeRole, "jira_type_role", {
     Epic => "epic",
     Issue => "issue",
+    Bug => "bug",
+    Chore => "chore",
+    Ignore => "ignore",
+});
+
+// Papel de uma label do GitLab no Control Tower (épico #460): `bug` e
+// `chore` valem como as labels do GitHub no prefixo da branch, e `ignore`
+// tira a issue do espelho. O épico não entra aqui: é a `epic_label`.
+str_enum!(GitlabLabelRole, "gitlab_label_role", {
     Bug => "bug",
     Chore => "chore",
     Ignore => "ignore",
@@ -186,6 +209,86 @@ impl JiraConfig {
     }
 }
 
+/// Label de épico padrão do rastreador GitLab.
+pub const DEFAULT_GITLAB_EPIC_LABEL: &str = "epic";
+
+/// `tracker_config` do projeto GitLab (épico #460). O GitLab Free não tem
+/// Epics: o épico é uma issue com a `epic_label`, e as sub-issues são os
+/// itens filhos dela na hierarquia de work items. Host e credencial vêm da
+/// conexão, a mesma da forja.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(default)]
+pub struct GitlabTrackerConfig {
+    /// Caminho do projeto das issues (`grupo/projeto/app`): o da forja (o
+    /// cadastro preenche quando vem vazio e recusa outro).
+    pub path: String,
+    /// Label que marca a issue como épico. Ausente = `epic`.
+    pub epic_label: String,
+    /// Label → papel. Labels fora dele não mudam nada.
+    pub label_map: BTreeMap<String, GitlabLabelRole>,
+    /// Filtro do sync: só as issues com todas estas labels; vazio = todas.
+    pub labels: Vec<String>,
+    /// Filtro do sync: só as issues deste milestone (título); vazio =
+    /// qualquer um.
+    pub milestone: String,
+    /// Quantas issues do filtro ficam no espelho: as mais recentes por
+    /// `updated_at` (mais as com work item e os pais delas). Ausente = 100.
+    #[serde(default = "default_max_issues")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<u32>", optional))]
+    pub max_issues: u32,
+    /// Conexão do hub com o GitLab (`tracker.connection`), a mesma da
+    /// forja ([`crate::provider::share_connection`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(type = "number", optional))]
+    pub connection: Option<i64>,
+}
+
+impl Default for GitlabTrackerConfig {
+    fn default() -> Self {
+        GitlabTrackerConfig {
+            path: String::new(),
+            epic_label: DEFAULT_GITLAB_EPIC_LABEL.to_string(),
+            label_map: BTreeMap::new(),
+            labels: Vec::new(),
+            milestone: String::new(),
+            max_issues: DEFAULT_MAX_ISSUES,
+            connection: None,
+        }
+    }
+}
+
+impl GitlabTrackerConfig {
+    /// Quantas issues o sync espelha (as mais recentes), entre 1 e o teto.
+    pub fn issue_limit(&self) -> usize {
+        self.max_issues.clamp(1, MAX_ISSUES_CEILING) as usize
+    }
+
+    /// Papel da label (sem diferenciar maiúsculas, como o GitLab).
+    pub fn label_role(&self, label: &str) -> Option<GitlabLabelRole> {
+        self.label_map
+            .iter()
+            .find(|(k, _)| same_label(k, label))
+            .map(|(_, v)| *v)
+    }
+
+    /// A label é a de épico (sem diferenciar maiúsculas).
+    pub fn is_epic_label(&self, label: &str) -> bool {
+        same_label(&self.epic_label, label)
+    }
+}
+
+/// Duas labels do GitLab são a mesma: iguais sem diferenciar maiúsculas
+/// (inclusive as acentuadas), sem os espaços das pontas. Vazia nunca bate.
+pub fn same_label(a: &str, b: &str) -> bool {
+    same_identity(a, b)
+}
+
+/// Mapa de labels padrão do cadastro GitLab.
+pub fn default_label_map() -> BTreeMap<String, GitlabLabelRole> {
+    [("bug".to_string(), GitlabLabelRole::Bug)].into()
+}
+
 /// `forge_config` do projeto GitLab.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -225,6 +328,7 @@ pub struct GithubConfig {
 pub enum TrackerConfig {
     Github(GithubConfig),
     Jira(JiraConfig),
+    Gitlab(GitlabTrackerConfig),
 }
 
 impl Default for TrackerConfig {
@@ -310,6 +414,7 @@ impl TrackerConfig {
         match self {
             TrackerConfig::Github(_) => TrackerKind::Github,
             TrackerConfig::Jira(_) => TrackerKind::Jira,
+            TrackerConfig::Gitlab(_) => TrackerKind::Gitlab,
         }
     }
 
@@ -323,6 +428,7 @@ impl TrackerConfig {
         match self {
             TrackerConfig::Github(c) => c.connection,
             TrackerConfig::Jira(c) => c.connection,
+            TrackerConfig::Gitlab(c) => c.connection,
         }
     }
 
@@ -330,20 +436,28 @@ impl TrackerConfig {
         match self {
             TrackerConfig::Github(c) => &mut c.connection,
             TrackerConfig::Jira(c) => &mut c.connection,
+            TrackerConfig::Gitlab(c) => &mut c.connection,
         }
     }
 
     pub fn jira(&self) -> Option<&JiraConfig> {
         match self {
             TrackerConfig::Jira(c) => Some(c),
-            TrackerConfig::Github(_) => None,
+            _ => None,
         }
     }
 
     pub fn github(&self) -> Option<&GithubConfig> {
         match self {
             TrackerConfig::Github(c) => Some(c),
-            TrackerConfig::Jira(_) => None,
+            _ => None,
+        }
+    }
+
+    pub fn gitlab(&self) -> Option<&GitlabTrackerConfig> {
+        match self {
+            TrackerConfig::Gitlab(c) => Some(c),
+            _ => None,
         }
     }
 
@@ -352,6 +466,7 @@ impl TrackerConfig {
         match self {
             TrackerConfig::Github(g) => config_json(Some(g)),
             TrackerConfig::Jira(j) => config_json(Some(j)),
+            TrackerConfig::Gitlab(g) => config_json(Some(g)),
         }
     }
 
@@ -364,6 +479,7 @@ impl TrackerConfig {
         Ok(match kind {
             TrackerKind::Github => TrackerConfig::Github(github_config(json)),
             TrackerKind::Jira => TrackerConfig::Jira(parse_config("tracker_config", json)?),
+            TrackerKind::Gitlab => TrackerConfig::Gitlab(parse_config("tracker_config", json)?),
         })
     }
 }
@@ -445,15 +561,20 @@ pub fn default_type_map() -> BTreeMap<String, JiraTypeRole> {
     .collect()
 }
 
-/// Par rastreador + forja que o cadastro aceita (spec §2): GitHub + GitHub
-/// e Jira + GitLab. O modelo comporta os outros, recusados até haver um
-/// projeto real.
+/// Par rastreador + forja que o cadastro aceita (spec §2, épico #460):
+/// GitHub + GitHub, Jira + GitLab e GitLab + GitLab. O modelo comporta os
+/// outros, recusados até haver um projeto real.
 pub fn supported_combination(tracker: TrackerKind, forge: ForgeKind) -> bool {
     matches!(
         (tracker, forge),
-        (TrackerKind::Github, ForgeKind::Github) | (TrackerKind::Jira, ForgeKind::Gitlab)
+        (TrackerKind::Github, ForgeKind::Github)
+            | (TrackerKind::Jira, ForgeKind::Gitlab)
+            | (TrackerKind::Gitlab, ForgeKind::Gitlab)
     )
 }
+
+/// As combinações de [`supported_combination`], para as mensagens.
+pub const SUPPORTED_COMBINATIONS: &str = "github + github, jira + gitlab ou gitlab + gitlab";
 
 /// Prontidão de um ambiente para um projeto Jira + GitLab (spec §8.4):
 /// calculada pelo ambiente no boot e a cada ciclo de sync, sem rodar nada na
@@ -565,6 +686,13 @@ pub struct GitlabReadiness {
     pub credential_from_env: bool,
     /// `glab api version` respondeu com o token.
     pub api_ok: bool,
+    /// O token tem o escopo `api` (`personal_access_tokens/self`), que as
+    /// sessões precisam para criar issues pelo glab. Só no projeto com
+    /// rastreador GitLab; `None` = não conferido (rastreador Jira, ou o
+    /// GitLab não diz os escopos do token).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub api_scope: Option<bool>,
     pub error: Option<String>,
 }
 
@@ -595,40 +723,67 @@ impl<'a> TrackerRef<'a> {
     }
 }
 
-/// Referência completa: `owner/repo#12` no GitHub, `PROJ-5450` no Jira.
+impl TrackerRef<'_> {
+    /// Caminho do projeto GitLab das issues (`grupo/projeto`): o do
+    /// cadastro ou, vazio, o `owner/repo` da forja. `None` fora do GitLab.
+    pub fn gitlab_path(&self) -> Option<String> {
+        self.tracker.gitlab().map(|c| self.path_of(c))
+    }
+
+    fn path_of(&self, c: &GitlabTrackerConfig) -> String {
+        match c.path.trim().trim_matches('/') {
+            "" => format!("{}/{}", self.owner, self.repo),
+            p => p.to_string(),
+        }
+    }
+}
+
+/// Referência completa: `owner/repo#12` no GitHub, `PROJ-5450` no Jira,
+/// `grupo/projeto#12` no GitLab.
 pub fn item_ref(t: &TrackerRef, n: i64) -> String {
     match t.tracker {
         TrackerConfig::Github(_) => format!("{}/{}#{n}", t.owner, t.repo),
         TrackerConfig::Jira(c) => c.key(n),
+        TrackerConfig::Gitlab(c) => format!("{}#{n}", t.path_of(c)),
     }
 }
 
-/// Referência curta, dentro do projeto: `#12` no GitHub, `PROJ-5450` no
-/// Jira.
+/// Referência curta, dentro do projeto: `#12` no GitHub e no GitLab,
+/// `PROJ-5450` no Jira.
 pub fn item_short(t: &TrackerRef, n: i64) -> String {
     match t.tracker {
-        TrackerConfig::Github(_) => format!("#{n}"),
+        TrackerConfig::Github(_) | TrackerConfig::Gitlab(_) => format!("#{n}"),
         TrackerConfig::Jira(c) => c.key(n),
     }
 }
 
-/// O `{key}` do padrão de branch: `12` no GitHub, `PROJ-5450` no Jira.
+/// O `{key}` do padrão de branch: `12` no GitHub e no GitLab, `PROJ-5450`
+/// no Jira.
 pub fn item_key(t: &TrackerRef, n: i64) -> String {
     match t.tracker {
-        TrackerConfig::Github(_) => n.to_string(),
+        TrackerConfig::Github(_) | TrackerConfig::Gitlab(_) => n.to_string(),
         TrackerConfig::Jira(c) => c.key(n),
     }
 }
 
-/// Link da issue: `https://github.com/owner/repo/issues/12` ou
-/// `<jira>/browse/PROJ-5450`, com `jira_url` a URL da conexão do Jira
-/// ([`crate::provider::ResolvedConnections::jira_url`]; ignorada no GitHub).
-pub fn item_url(t: &TrackerRef, jira_url: &str, n: i64) -> String {
+/// Link da issue: `https://github.com/owner/repo/issues/12`,
+/// `<jira>/browse/PROJ-5450` ou `<gitlab>/grupo/projeto/-/issues/12`, com
+/// `tracker_url` o endereço web da conexão do rastreador
+/// ([`crate::provider::ResolvedConnections::tracker_url`]; ignorado no
+/// GitHub).
+pub fn item_url(t: &TrackerRef, tracker_url: &str, n: i64) -> String {
+    let base = tracker_url.trim().trim_end_matches('/');
     match t.tracker {
         TrackerConfig::Github(_) => format!("https://github.com/{}/{}/issues/{n}", t.owner, t.repo),
-        TrackerConfig::Jira(c) => {
-            format!("{}/browse/{}", jira_url.trim_end_matches('/'), c.key(n))
-        }
+        TrackerConfig::Jira(c) => format!("{base}/browse/{}", c.key(n)),
+        TrackerConfig::Gitlab(c) => format!("{base}/{}/-/issues/{n}", t.path_of(c)),
+    }
+}
+
+impl TrackerKind {
+    /// Nome do rastreador nas mensagens: `GitHub`, `Jira` ou `GitLab`.
+    pub fn label(self) -> &'static str {
+        crate::provider::descriptor(self.into()).label()
     }
 }
 
@@ -688,7 +843,8 @@ pub fn change_url(
 /// Como ler uma issue do projeto, para o gestor (spec §13): `gh issue view
 /// <n> -R owner/repo` no GitHub; no Jira, o prefixo do jira-cli da conexão
 /// ([`ResolvedConnections::jira_prefix`]) com `issue view <KEY>-<n>
-/// --plain`. `<n>` fica para o agente trocar.
+/// --plain`; no GitLab, o do glab ([`ResolvedConnections::glab_prefix`])
+/// com `issue view <n> -R grupo/projeto`. `<n>` fica para o agente trocar.
 pub fn issue_view_cmd(
     owner: &str,
     repo: &str,
@@ -702,27 +858,33 @@ pub fn issue_view_cmd(
             conns.jira_prefix(),
             j.project_key
         ),
+        TrackerConfig::Gitlab(g) => format!(
+            "{} issue view <n> -R {}",
+            conns.glab_prefix(),
+            TrackerRef::new(owner, repo, tracker).path_of(g)
+        ),
     }
 }
 
 /// Resposta de `tracker.add_issue` no ambiente (#148), repassada como veio
-/// pelo `hub.tracker.add_issue`: a issue do Jira trazida ao espelho pelo ID.
+/// pelo `hub.tracker.add_issue`: a issue do Jira (ou do GitLab, #466)
+/// trazida ao espelho pelo ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct TrackerIssueAdded {
-    /// Chave normalizada (`ACME-123`).
+    /// Chave normalizada (`ACME-123`; no GitLab, `grupo/projeto#123`).
     pub key: String,
     /// Número da issue no espelho (o `number` do work item).
     pub number: i64,
     pub title: String,
-    /// Já estava no espelho: o Jira não foi chamado.
+    /// Já estava no espelho: o rastreador não foi chamado.
     pub already: bool,
     /// Pais lidos e gravados junto (do mais próximo ao épico); vazio = sem
     /// pai ou pai já no espelho.
     pub ancestors: Vec<i64>,
     /// A issue já tem work item neste ambiente: o `pinned_key` a mantém no
     /// espelho. `false` = sai na próxima reconciliação com poda, a menos que
-    /// ganhe um work item (ou entre no JQL) antes.
+    /// ganhe um work item (ou entre no JQL ou no filtro) antes.
     pub work_item: bool,
     /// A issue foi gravada, mas um pai não foi lido (o motivo).
     pub warning: Option<String>,
@@ -901,13 +1063,124 @@ mod tests {
         assert_eq!(f.gitlab().unwrap().path, "");
     }
 
+    fn gitlab() -> TrackerConfig {
+        TrackerConfig::Gitlab(GitlabTrackerConfig {
+            path: "grupo/projeto/app".into(),
+            epic_label: "épico".into(),
+            label_map: [
+                ("bug".to_string(), GitlabLabelRole::Bug),
+                ("Manutenção".to_string(), GitlabLabelRole::Chore),
+            ]
+            .into(),
+            labels: vec!["time-a".into()],
+            milestone: "v1.0".into(),
+            max_issues: 50,
+            connection: Some(8),
+        })
+    }
+
     #[test]
-    fn so_github_github_e_jira_gitlab_sao_suportados() {
+    fn referencias_do_gitlab_usam_o_caminho_do_projeto() {
+        let cfg = gitlab();
+        let t = TrackerRef::new("grupo/projeto", "app", &cfg);
+        assert_eq!(item_ref(&t, 12), "grupo/projeto/app#12");
+        assert_eq!(item_short(&t, 12), "#12");
+        assert_eq!(item_key(&t, 12), "12");
+        assert_eq!(
+            item_url(&t, "https://gitlab.example.com/", 12),
+            "https://gitlab.example.com/grupo/projeto/app/-/issues/12"
+        );
+        assert_eq!(t.gitlab_path().as_deref(), Some("grupo/projeto/app"));
+        assert_eq!(TrackerRef::github("o", "r").gitlab_path(), None);
+        // Sem caminho no cadastro, o `owner/repo` da forja.
+        let vazio = TrackerConfig::Gitlab(GitlabTrackerConfig::default());
+        let t = TrackerRef::new("grupo", "app", &vazio);
+        assert_eq!(item_ref(&t, 3), "grupo/app#3");
+        assert_eq!(
+            item_url(&t, "https://gitlab.example.com", 3),
+            "https://gitlab.example.com/grupo/app/-/issues/3"
+        );
+    }
+
+    #[test]
+    fn rastreador_gitlab_no_fio_e_nas_colunas() {
+        let cfg = gitlab();
+        assert_eq!(cfg.kind(), TrackerKind::Gitlab);
+        assert_eq!(cfg.provider(), ProviderKind::Gitlab);
+        assert_eq!(cfg.connection(), Some(8));
+        assert!(cfg.jira().is_none() && cfg.github().is_none());
+        let v = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "kind": "gitlab",
+                "path": "grupo/projeto/app",
+                "epic_label": "épico",
+                "label_map": { "Manutenção": "chore", "bug": "bug" },
+                "labels": ["time-a"],
+                "milestone": "v1.0",
+                "max_issues": 50,
+                "connection": 8,
+            })
+        );
+        assert_eq!(serde_json::from_value::<TrackerConfig>(v).unwrap(), cfg);
+        let (k, j) = (cfg.kind().as_str(), cfg.config_json());
+        assert_eq!(k, "gitlab");
+        assert!(!j.contains("\"kind\""), "{j}");
+        assert_eq!(TrackerConfig::from_columns(k, &j).unwrap(), cfg);
+        // Campos ausentes: os padrões.
+        let min = TrackerConfig::from_columns("gitlab", "{}").unwrap();
+        let g = min.gitlab().unwrap();
+        assert_eq!(g, &GitlabTrackerConfig::default());
+        assert_eq!(
+            (g.epic_label.as_str(), g.max_issues, g.connection),
+            ("epic", DEFAULT_MAX_ISSUES, None)
+        );
+        assert!(g.label_map.is_empty() && g.labels.is_empty() && g.milestone.is_empty());
+        assert!(!min.config_json().contains("connection"));
+        let err = TrackerConfig::from_columns("gitlab", "[").unwrap_err();
+        assert_eq!(err.column, "tracker_config");
+        // Papel desconhecido no mapa é recusado.
+        assert!(serde_json::from_value::<TrackerConfig>(
+            json!({ "kind": "gitlab", "label_map": { "x": "epic" } })
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn papeis_das_labels_do_gitlab_sem_caixa() {
+        let cfg = gitlab();
+        let g = cfg.gitlab().unwrap();
+        assert_eq!(g.label_role("BUG"), Some(GitlabLabelRole::Bug));
+        assert_eq!(g.label_role(" manutenção "), Some(GitlabLabelRole::Chore));
+        assert_eq!(g.label_role("épico"), None);
+        assert!(g.is_epic_label("Épico") && !g.is_epic_label("bug"));
+        assert_eq!(g.issue_limit(), 50);
+        let grande = GitlabTrackerConfig {
+            max_issues: 1_000_000,
+            ..g.clone()
+        };
+        assert_eq!(grande.issue_limit(), MAX_ISSUES_CEILING as usize);
+        let sem = GitlabTrackerConfig {
+            epic_label: String::new(),
+            ..g.clone()
+        };
+        assert!(!sem.is_epic_label(""));
+        assert_eq!(
+            default_label_map(),
+            [("bug".to_string(), GitlabLabelRole::Bug)].into()
+        );
+    }
+
+    #[test]
+    fn combinacoes_suportadas() {
         use ForgeKind as F;
         use TrackerKind as T;
         assert!(supported_combination(T::Github, F::Github));
         assert!(supported_combination(T::Jira, F::Gitlab));
+        assert!(supported_combination(T::Gitlab, F::Gitlab));
         assert!(!supported_combination(T::Github, F::Gitlab));
+        assert!(!supported_combination(T::Gitlab, F::Github));
         assert!(!supported_combination(T::Jira, F::Github));
         let m = default_type_map();
         assert_eq!(m.get("Épico"), Some(&JiraTypeRole::Epic));

@@ -16,7 +16,8 @@
 
 use crate::model::ParseEnumError;
 use crate::tracker::{
-    ForgeConfig, GitlabConfig, JiraConfig, TrackerConfig, MAX_ISSUES_CEILING, MAX_JIRA_EXTRA_FIELDS,
+    ForgeConfig, GitlabConfig, GitlabTrackerConfig, JiraConfig, TrackerConfig, MAX_ISSUES_CEILING,
+    MAX_JIRA_EXTRA_FIELDS,
 };
 use crate::JiraExtraField;
 use serde::{Deserialize, Serialize};
@@ -381,8 +382,10 @@ pub fn github_connection(conns: &[Connection], id: Option<i64>) -> Option<&Conne
     connection_of(conns, ProviderKind::Github, id)
 }
 
-/// Rastreador e forja do mesmo tipo usam uma conexão só (o GitHub, #275):
-/// a dada num lado vale para os dois.
+/// Rastreador e forja do mesmo tipo usam uma conexão só (o GitHub, #275, e
+/// o GitLab, épico #460): a dada num lado vale para os dois. No GitLab, as
+/// issues são do próprio repositório: o caminho do rastreador vazio vale o
+/// da forja.
 pub fn share_connection(tracker: &mut TrackerConfig, forge: &mut ForgeConfig) {
     if tracker.provider() != forge.provider() {
         return;
@@ -390,6 +393,11 @@ pub fn share_connection(tracker: &mut TrackerConfig, forge: &mut ForgeConfig) {
     let (t, f) = (tracker.connection(), forge.connection());
     *tracker.connection_mut() = t.or(f);
     *forge.connection_mut() = f.or(t);
+    if let (TrackerConfig::Gitlab(t), ForgeConfig::Gitlab(f)) = (tracker, forge) {
+        if t.path.trim().trim_matches('/').is_empty() {
+            t.path = f.path.clone();
+        }
+    }
 }
 
 /// Confere os dois lados do projeto pelos descritores dos tipos, o
@@ -401,6 +409,18 @@ pub fn validate_project(
 ) -> std::result::Result<(), String> {
     descriptor(tracker.provider()).validate_tracker(tracker)?;
     descriptor(forge.provider()).validate_forge(forge)?;
+    if let (TrackerConfig::Gitlab(t), ForgeConfig::Gitlab(f)) = (tracker, forge) {
+        // A issue fecha pelo `Closes #n` do MR, que só vale no mesmo projeto.
+        let (tp, fp) = (
+            t.path.trim().trim_matches('/'),
+            f.path.trim().trim_matches('/'),
+        );
+        if !tp.eq_ignore_ascii_case(fp) {
+            return Err(format!(
+                "as issues do GitLab têm de ser do próprio repositório: rastreador {tp}, forja {fp}"
+            ));
+        }
+    }
     let [t, f] = project_sides(tracker, forge);
     if t.kind == f.kind {
         if let (Some(a), Some(b)) = (t.connection, f.connection) {
@@ -566,6 +586,23 @@ impl ResolvedConnections {
             .unwrap_or_default()
     }
 
+    /// Endereço web do rastreador, sem barra final, para os links das
+    /// issues ([`crate::item_url`]): a URL do Jira ou `https://<host>` do
+    /// GitLab; vazio no GitHub ou sem conexão.
+    pub fn tracker_url(&self) -> String {
+        let Some(c) = &self.tracker else {
+            return String::new();
+        };
+        match c.kind {
+            ProviderKind::Jira => self.jira_url(),
+            ProviderKind::Gitlab => match self.gitlab_host() {
+                h if h.is_empty() => h,
+                h => format!("https://{h}"),
+            },
+            ProviderKind::Github => String::new(),
+        }
+    }
+
     /// Host do GitLab; vazio sem conexão.
     pub fn gitlab_host(&self) -> String {
         self.get(ProviderKind::Gitlab)
@@ -656,7 +693,13 @@ pub fn resolve_connections(
     };
     let [t, f] = project_sides(tracker, forge);
     let tracker = pick(&t);
-    let forge = pick(&f);
+    // Rastreador e forja do mesmo tipo com a mesma conexão (o GitLab, épico
+    // #460): resolvida uma vez, sem repetir o que faltou.
+    let forge = if t.kind == f.kind && t.connection == f.connection {
+        tracker.clone()
+    } else {
+        pick(&f)
+    };
     (ResolvedConnections { tracker, forge }, gaps)
 }
 
@@ -722,7 +765,7 @@ impl ProviderDescriptor for GitlabDescriptor {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            tracker: false,
+            tracker: true,
             forge: true,
         }
     }
@@ -780,6 +823,44 @@ impl ProviderDescriptor for GitlabDescriptor {
         f.gitlab().map_or(Ok(()), |g| self.validate_project(g))
     }
 
+    fn validate_tracker(&self, t: &TrackerConfig) -> std::result::Result<(), String> {
+        t.gitlab()
+            .map_or(Ok(()), |g| self.validate_tracker_project(g))
+    }
+
+    fn validate_sync(&self, t: &TrackerConfig) -> std::result::Result<(), String> {
+        t.gitlab().map_or(Ok(()), |g| self.validate_sync_filter(g))
+    }
+
+    /// Textos aparados, labels do filtro sem vazias nem repetidas, a label
+    /// de épico padrão e o mapa de labels padrão quando vazios.
+    fn normalize_tracker(&self, t: &mut TrackerConfig) {
+        let TrackerConfig::Gitlab(g) = t else {
+            return;
+        };
+        g.path = g.path.trim().trim_matches('/').to_string();
+        g.epic_label = match g.epic_label.trim() {
+            "" => crate::tracker::DEFAULT_GITLAB_EPIC_LABEL.to_string(),
+            l => l.to_string(),
+        };
+        g.milestone = g.milestone.trim().to_string();
+        let mut labels: Vec<String> = Vec::new();
+        for l in g.labels.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+            if !labels.iter().any(|x| crate::tracker::same_label(x, l)) {
+                labels.push(l.to_string());
+            }
+        }
+        g.labels = labels;
+        g.label_map = std::mem::take(&mut g.label_map)
+            .into_iter()
+            .map(|(k, v)| (k.trim().to_string(), v))
+            .filter(|(k, _)| !k.is_empty())
+            .collect();
+        if g.label_map.is_empty() {
+            g.label_map = crate::tracker::default_label_map();
+        }
+    }
+
     /// O repositório pela URL de clone (`clone_url`, ou a `url` do
     /// cadastro): o `path` sai dela e, quando veio, tem de bater.
     fn normalize_forge(
@@ -811,6 +892,45 @@ impl ProviderDescriptor for GitlabDescriptor {
 }
 
 impl GitlabDescriptor {
+    /// Rastreador GitLab: a conexão (a da forja) e o caminho do projeto das
+    /// issues. A label de épico não pode estar também no mapa de labels.
+    pub fn validate_tracker_project(
+        &self,
+        g: &GitlabTrackerConfig,
+    ) -> std::result::Result<(), String> {
+        if g.connection.is_none() {
+            return Err("escolha a conexão do GitLab do projeto (Hub › Conexões)".into());
+        }
+        if !g.path.trim().trim_matches('/').contains('/') {
+            return Err(format!(
+                "projeto das issues do GitLab inválido: caminho {:?}",
+                g.path
+            ));
+        }
+        if g.epic_label.trim().is_empty() {
+            return Err("informe a label de épico do GitLab".into());
+        }
+        if let Some(role) = g.label_role(&g.epic_label) {
+            return Err(format!(
+                "a label de épico {:?} não pode ter outro papel ({role})",
+                g.epic_label.trim()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Filtro do sync: limite de issues entre 1 e o teto. Labels e
+    /// milestone vazios = sem filtro.
+    pub fn validate_sync_filter(&self, g: &GitlabTrackerConfig) -> std::result::Result<(), String> {
+        if g.max_issues == 0 || g.max_issues > MAX_ISSUES_CEILING {
+            return Err(format!(
+                "limite de issues sincronizadas inválido: {} (de 1 a {})",
+                g.max_issues, MAX_ISSUES_CEILING
+            ));
+        }
+        Ok(())
+    }
+
     /// Repositório do GitLab: a conexão (de onde vêm o host e a
     /// credencial, #277) e o caminho (`grupo/projeto`), que fica no cadastro
     /// do projeto.
@@ -1131,7 +1251,7 @@ mod tests {
         assert_eq!(
             GITLAB.capabilities(),
             Capabilities {
-                tracker: false,
+                tracker: true,
                 forge: true
             }
         );
@@ -1763,9 +1883,8 @@ mod tests {
         assert!(check_role(&jira_c, Role::Forge)
             .unwrap_err()
             .contains("não serve de forja"));
-        assert!(check_role(&gitlab_c, Role::Tracker)
-            .unwrap_err()
-            .contains("não serve de rastreador"));
+        // GitLab também rastreia issues (épico #460).
+        assert!(check_role(&gitlab_c, Role::Tracker).is_ok());
         assert!(check_role(&gitlab_c, Role::Forge).is_ok());
         assert!(check_role(&github_c, Role::Tracker).is_ok());
         assert!(check_role(&github_c, Role::Forge).is_ok());
@@ -1870,6 +1989,156 @@ mod tests {
         );
         // O cadastro do projeto não muda.
         assert_eq!(projeto(), (tracker, forge));
+    }
+
+    /// Épico #460: rastreador e forja GitLab com a mesma conexão, resolvida
+    /// uma vez; os links das issues saem do host dela.
+    #[test]
+    fn rastreador_gitlab_usa_a_conexao_da_forja() {
+        let mut t = TrackerConfig::Gitlab(GitlabTrackerConfig::default());
+        let mut f = ForgeConfig::Gitlab(GitlabConfig {
+            path: "grupo/app".into(),
+            connection: Some(8),
+            ..Default::default()
+        });
+        share_connection(&mut t, &mut f);
+        let g = t.gitlab().unwrap();
+        assert_eq!((g.connection, g.path.as_str()), (Some(8), "grupo/app"));
+        assert!(validate_project(&t, &f).is_ok());
+
+        let conns = conexoes(
+            CredentialSource::None,
+            CredentialSource::Secret {
+                name: "GITLAB_TOKEN_ACME".into(),
+            },
+        );
+        let (r, gaps) = resolve_connections(&t, &f, &conns, |c| c.credential.clone());
+        assert!(gaps.is_empty(), "{gaps:?}");
+        assert_eq!(r.tracker, r.forge);
+        assert_eq!(r.tracker.as_ref().map(|c| c.id), Some(8));
+        assert_eq!(r.tracker_url(), "https://gitlab.example.com");
+        assert_eq!(r.jira_url(), "");
+        assert_eq!(
+            crate::issue_view_cmd("grupo", "app", &t, &r),
+            format!("{} issue view <n> -R grupo/app", r.glab_prefix())
+        );
+        // Sem conexão: uma lacuna só, não uma por lado.
+        let sem = TrackerConfig::Gitlab(GitlabTrackerConfig::default());
+        let (r, gaps) = resolve_connections(
+            &sem,
+            &ForgeConfig::Gitlab(GitlabConfig::default()),
+            &conns,
+            |c| c.credential.clone(),
+        );
+        assert_eq!(
+            gaps,
+            vec![ConnectionGap::Unlinked {
+                kind: ProviderKind::Gitlab
+            }]
+        );
+        assert_eq!(r.tracker_url(), "");
+        // Jira: a URL da conexão do Jira.
+        let (tj, fg) = projeto();
+        let (r, _) = resolve_connections(&tj, &fg, &conns, |c| c.credential.clone());
+        assert_eq!(r.tracker_url(), "https://jira.example.com");
+    }
+
+    #[test]
+    fn rastreador_gitlab_validado_pelo_descritor() {
+        let ok = GitlabTrackerConfig {
+            path: "grupo/app".into(),
+            connection: Some(8),
+            ..Default::default()
+        };
+        let forja = ForgeConfig::Gitlab(GitlabConfig {
+            path: "grupo/app".into(),
+            connection: Some(8),
+            ..Default::default()
+        });
+        let t = |g: GitlabTrackerConfig| TrackerConfig::Gitlab(g);
+        assert!(validate_project(&t(ok.clone()), &forja).is_ok());
+        assert!(GITLAB.validate_sync(&t(ok.clone())).is_ok());
+        let erro = |g: GitlabTrackerConfig| validate_project(&t(g), &forja).unwrap_err();
+        assert!(erro(GitlabTrackerConfig {
+            connection: None,
+            ..ok.clone()
+        })
+        .contains("conexão do GitLab"));
+        assert!(erro(GitlabTrackerConfig {
+            path: "app".into(),
+            ..ok.clone()
+        })
+        .contains("projeto das issues do GitLab inválido"));
+        assert!(erro(GitlabTrackerConfig {
+            path: "grupo/outro".into(),
+            ..ok.clone()
+        })
+        .contains("do próprio repositório"));
+        assert!(erro(GitlabTrackerConfig {
+            epic_label: " ".into(),
+            ..ok.clone()
+        })
+        .contains("label de épico"));
+        assert!(erro(GitlabTrackerConfig {
+            epic_label: "Epic".into(),
+            label_map: [("epic".to_string(), crate::GitlabLabelRole::Ignore)].into(),
+            ..ok.clone()
+        })
+        .contains("não pode ter outro papel (ignore)"));
+        // Caixa do caminho não importa.
+        assert!(validate_project(
+            &t(GitlabTrackerConfig {
+                path: "Grupo/App".into(),
+                ..ok.clone()
+            }),
+            &forja
+        )
+        .is_ok());
+        for max_issues in [0, MAX_ISSUES_CEILING + 1] {
+            assert!(GITLAB
+                .validate_sync(&t(GitlabTrackerConfig {
+                    max_issues,
+                    ..ok.clone()
+                }))
+                .unwrap_err()
+                .contains("limite de issues"));
+        }
+    }
+
+    #[test]
+    fn normalizacao_do_rastreador_gitlab() {
+        let mut t = TrackerConfig::Gitlab(GitlabTrackerConfig {
+            path: " /grupo/app/ ".into(),
+            epic_label: "  ".into(),
+            labels: vec![" time-a ".into(), "".into(), "Time-A".into(), "web".into()],
+            milestone: " v1.0 ".into(),
+            ..Default::default()
+        });
+        GITLAB.normalize_tracker(&mut t);
+        let g = t.gitlab().unwrap();
+        assert_eq!(g.path, "grupo/app");
+        assert_eq!(g.epic_label, "epic");
+        assert_eq!(g.labels, ["time-a", "web"]);
+        assert_eq!(g.milestone, "v1.0");
+        assert_eq!(g.label_map, crate::default_label_map());
+        // Mapa dado fica, com as chaves aparadas e sem as vazias.
+        let mut t = TrackerConfig::Gitlab(GitlabTrackerConfig {
+            label_map: [
+                (" tarefa ".to_string(), crate::GitlabLabelRole::Chore),
+                (" ".to_string(), crate::GitlabLabelRole::Bug),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        GITLAB.normalize_tracker(&mut t);
+        assert_eq!(
+            t.gitlab().unwrap().label_map,
+            [("tarefa".to_string(), crate::GitlabLabelRole::Chore)].into()
+        );
+        // O descritor do Jira não mexe no rastreador GitLab.
+        let antes = t.clone();
+        JIRA.normalize_tracker(&mut t);
+        assert_eq!(t, antes);
     }
 
     #[test]

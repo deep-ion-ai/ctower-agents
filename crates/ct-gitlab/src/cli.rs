@@ -182,6 +182,29 @@ impl Glab {
             .ok_or_else(|| GitlabError::Parse("version sem \"version\"".into()))
     }
 
+    /// Escopos do token (`personal_access_tokens/self`, GitLab 15.5 em
+    /// diante; vale para os tokens de projeto e de grupo também). `Ok(None)`
+    /// = o GitLab não diz (404: versão antiga ou token OAuth).
+    pub fn token_scopes(&self, token: &Secret) -> Result<Option<Vec<String>>, GitlabError> {
+        let out = match self.api(token, "personal_access_tokens/self", &[]) {
+            Ok(o) => o,
+            Err(GitlabError::Missing(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let v = parse_json(&out)?;
+        let scopes = v
+            .get("scopes")
+            .and_then(Value::as_array)
+            .ok_or_else(|| GitlabError::Parse("token sem \"scopes\"".into()))?;
+        Ok(Some(
+            scopes
+                .iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect(),
+        ))
+    }
+
     /// MRs da branch, abertos, mesclados e fechados: `glab mr list -R
     /// <path> --all -s <branch> -F json -P 100` (os objetos da API v4).
     pub fn merge_requests(
@@ -423,6 +446,26 @@ mod tests {
             g.branch_sha(&t, PATH, "develop").unwrap().as_deref(),
             Some("aaa")
         );
+    }
+
+    /// Escopos do token (#463): a lista do GitLab; o 404 (GitLab antigo)
+    /// é "não sei", não erro.
+    #[test]
+    fn escopos_do_token() {
+        let d = tempfile::tempdir().unwrap();
+        let f = FakeGlab::new(d.path(), HOST, "tok");
+        let g = Glab::new(f.bin().to_str().unwrap(), HOST);
+        let t = Secret::new("tok");
+        assert_eq!(g.token_scopes(&t).unwrap(), Some(vec!["api".to_string()]));
+        f.set_scopes(Some(&["read_api", "read_repository"]));
+        assert_eq!(
+            g.token_scopes(&t).unwrap(),
+            Some(vec!["read_api".to_string(), "read_repository".to_string()])
+        );
+        f.set_scopes(None);
+        assert_eq!(g.token_scopes(&t).unwrap(), None);
+        f.fail_401(true);
+        assert_eq!(g.token_scopes(&t).unwrap_err(), GitlabError::Unauthorized);
     }
 
     #[test]

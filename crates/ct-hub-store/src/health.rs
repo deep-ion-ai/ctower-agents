@@ -44,8 +44,8 @@ pub struct HealthThresholds {
     pub untriaged_info: u64,
     pub env_silent_hours: u64,
     pub env_silent_critical_hours: u64,
-    /// Projeto Jira: último sync bem-sucedido do ambiente de sync mais velho
-    /// que isto vira aviso (spec do Jira e GitLab §5.4: 3 ×
+    /// Projeto Jira ou GitLab (#466): último sync bem-sucedido do ambiente de
+    /// sync mais velho que isto vira aviso (spec do Jira e GitLab §5.4: 3 ×
     /// `jira_sync_interval_secs`, 300 s no ambiente).
     pub tracker_sync_minutes: u64,
     pub tracker_sync_critical_hours: u64,
@@ -135,8 +135,9 @@ pub enum HealthKind {
     NaoTriado,
     AmbienteMudo,
     GithubSemSync,
-    /// Projeto Jira sem ambiente de sync, com o sync parado ou em erro
-    /// (spec do Jira e GitLab §5.4).
+    /// Projeto Jira ou GitLab (rastreador lido pelo ambiente, #466) sem
+    /// ambiente de sync, com o sync parado ou em erro (spec do Jira e GitLab
+    /// §5.4).
     RastreadorSemSync,
     /// Volume de um ambiente ou do hub com pouco espaço livre (#380).
     DiscoBaixo,
@@ -727,7 +728,7 @@ impl Hub {
                 s.threshold = format!("{} issues", t.untriaged_info);
                 out.push(s);
             }
-            if p.tracker.kind() == TrackerKind::Jira {
+            if p.tracker.kind().synced_by_env() {
                 if let Some(s) = self.tracker_signal(t, &p, now, signal)? {
                     out.push(s);
                 }
@@ -757,7 +758,8 @@ impl Hub {
         Ok(())
     }
 
-    /// `rastreador_sem_sync` do projeto Jira: sem ambiente de sync, último
+    /// `rastreador_sem_sync` do projeto Jira ou GitLab (#466): sem ambiente
+    /// de sync, último
     /// sync bem-sucedido velho (aviso a partir de `tracker_sync_minutes`,
     /// crítico a partir de `tracker_sync_critical_hours`) ou último ciclo com
     /// erro. O detalhe cita o ambiente e o erro.
@@ -802,9 +804,14 @@ impl Hub {
         };
         s.threshold = fmt_age(threshold);
         let mut detail = match &env {
-            None => "sem ambiente de sync: atribua o projeto a um ambiente que alcance o Jira e o \
-                     GitLab, ou escolha o ambiente de sync em Hub › Projetos"
-                .to_string(),
+            None => format!(
+                "sem ambiente de sync: atribua o projeto a um ambiente que alcance {}, ou escolha \
+                 o ambiente de sync em Hub › Projetos",
+                match p.tracker.kind() {
+                    TrackerKind::Jira => "o Jira e o GitLab",
+                    _ => "o GitLab",
+                }
+            ),
             Some((name, seen)) => {
                 let mut d = format!("ambiente de sync {name}");
                 match seen {

@@ -931,7 +931,7 @@ fn call_tool(
                     "url": if i.url.is_empty() {
                         let (conns, _) =
                             creds.resolve(&p.gh_owner, &p.gh_repo, &p.tracker, &p.forge);
-                        ct_core::item_url(&p.tracker_ref(), &conns.jira_url(), wi.gh_number)
+                        ct_core::item_url(&p.tracker_ref(), &conns.tracker_url(), wi.gh_number)
                     } else {
                         i.url.clone()
                     },

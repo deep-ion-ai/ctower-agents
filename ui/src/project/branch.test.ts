@@ -1,5 +1,6 @@
 // Os mesmos casos de crates/ct-core/src/branch.rs.
-import { branchFor, branchFromPattern, patternOf, slugify, worktreeDirName } from "./branch";
+import { gitlabHubProject } from "../test/fixtures";
+import { branchFor, branchFromPattern, patternOf, prefixLabels, slugify, worktreeDirName } from "./branch";
 
 test("slug remove acentos e pontuação", () => {
   expect(slugify("Épico: Autenticação OAuth 2.0!", 60)).toBe("epico-autenticacao-oauth-2-0");
@@ -23,6 +24,16 @@ test("slug só tem caracteres seguros", () => {
 
 test("branch de épico usa wip", () => {
   expect(branchFor("epic", 12, "Autenticação", [])).toBe("wip/12-autenticacao");
+});
+
+test("prefixo pelo papel da label no GitLab (#465)", () => {
+  const tracker = { ...gitlabHubProject().tracker, label_map: { defeito: "bug", Manutenção: "chore", interno: "ignore" } } as never;
+  expect(prefixLabels(tracker, ["Defeito", "time-a"])).toEqual(["bug"]);
+  expect(prefixLabels(tracker, ["MANUTENÇÃO"])).toEqual(["chore"]);
+  // O nome cru `bug` fora do mapa não faz `fix/`.
+  expect(prefixLabels(tracker, ["bug", "interno"])).toEqual([]);
+  expect(prefixLabels({ kind: "github" }, ["bug"])).toEqual(["bug"]);
+  expect(prefixLabels(undefined, ["bug"])).toEqual(["bug"]);
 });
 
 test("branch de issue por label", () => {

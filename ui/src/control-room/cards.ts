@@ -20,7 +20,7 @@ import type {
 import type { ProjectRow } from "../project/rows";
 import { syncFailures, SYNC_FAIL_ALERT } from "../project/sync-health";
 import { clock } from "../hub/epicRun";
-import { isGitlabProject, isJiraProject, itemShort, itemTitle, noIssue, trackerLabel } from "../util/item";
+import { isEnvSyncedProject, isGitlabProject, itemShort, itemTitle, noIssue, trackerLabel } from "../util/item";
 import { ago, duration } from "../util/time";
 import {
   FAILED_WINDOW_MS,
@@ -341,7 +341,8 @@ export function syncLine(s: SyncState | null | undefined, project: ProjectRow["p
   if (failures >= SYNC_FAIL_ALERT) return { text: `${t} · sync falhando há ${failures} ciclos`, warn: true };
   if (s.last_error) return { text: `${t} · sincronização com erro ${ago(s.last_attempt_at, now)}`, warn: true };
   if (s.last_ok_at === null) return { text: `${t} · ainda não sincronizado`, warn: false };
-  const interval = isJiraProject(project) ? JIRA_SYNC_INTERVAL_MS : SYNC_INTERVAL_MS;
+  // O ambiente lê Jira e GitLab no mesmo laço (`jira_sync_interval_secs`, #466).
+  const interval = isEnvSyncedProject(project) ? JIRA_SYNC_INTERVAL_MS : SYNC_INTERVAL_MS;
   if (now - s.last_ok_at > SYNC_LATE_FACTOR * interval) {
     return { text: `${t} · sync atrasado (último há ${duration(now - s.last_ok_at)})`, warn: true };
   }
