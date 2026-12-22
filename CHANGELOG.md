@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.18.0](https://github.com/deep-ion-ai/ctower-agents/compare/v1.17.0...v1.18.0) (2026-12-22)
+
+
+### Features
+
+* **core:** rastreador GitLab no modelo e no cadastro do projeto ([f29103e](https://github.com/deep-ion-ai/ctower-agents/commit/f29103e3cf35db8469a9ac1595ab01d450ee5f6b)), closes [#461](https://github.com/deep-ion-ai/ctower-agents/issues/461)
+* GitLab como rastreador de issues (épico [#460](https://github.com/deep-ion-ai/ctower-agents/issues/460)) ([7b85f75](https://github.com/deep-ion-ai/ctower-agents/commit/7b85f751793eea6c14100da20ccee491b9ccdc78))
+* **gitlab:** leitura de issues pelo glab para o espelho ([02cf055](https://github.com/deep-ion-ai/ctower-agents/commit/02cf055db12351dddba0377e745f5ab3aa1f8f37)), closes [#462](https://github.com/deep-ion-ai/ctower-agents/issues/462)
+* **hub:** add_issue, prontidão, saúde e release com rastreador GitLab ([ea57b1f](https://github.com/deep-ion-ai/ctower-agents/commit/ea57b1f485ac66d92ff0ce3b1c686eecb13b2dd9)), closes [#466](https://github.com/deep-ion-ai/ctower-agents/issues/466)
+* **sessions:** sessões de projetos GitLab (variáveis, instruções e hook) ([56fb90f](https://github.com/deep-ion-ai/ctower-agents/commit/56fb90f479cb497962f512100910c19af5c5a69b)), closes [#465](https://github.com/deep-ion-ai/ctower-agents/issues/465)
+* **sync:** épicos e sub-issues do GitLab por label e itens filhos ([4ec91d8](https://github.com/deep-ion-ai/ctower-agents/commit/4ec91d827d41c658fde6fe1a00b47e5c59f3a8c2)), closes [#464](https://github.com/deep-ion-ai/ctower-agents/issues/464)
+* **sync:** sync do rastreador GitLab no ambiente ([c193672](https://github.com/deep-ion-ai/ctower-agents/commit/c1936724fe435213fe6048da88a7ee4764002bfe)), closes [#463](https://github.com/deep-ion-ai/ctower-agents/issues/463)
+* **web:** cadastro e telas de projeto com rastreador GitLab ([33684dd](https://github.com/deep-ion-ai/ctower-agents/commit/33684ddd5f982288561cd0ab8a9b8d91ad85fd74)), closes [#467](https://github.com/deep-ion-ai/ctower-agents/issues/467)
+
+
+### Bug Fixes
+
+* ajustes da integração do rastreador GitLab ([f6b8b3c](https://github.com/deep-ion-ai/ctower-agents/commit/f6b8b3c303fe3907da00adcb63096ca714336012)), closes [#460](https://github.com/deep-ion-ai/ctower-agents/issues/460)
+
 ## [1.17.0](https://github.com/deep-ion-ai/ctower-agents/compare/v1.16.0...v1.17.0) (2026-12-19)
 
 
