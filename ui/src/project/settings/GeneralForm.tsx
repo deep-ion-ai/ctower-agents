@@ -1,9 +1,17 @@
 import { useTower } from "../../state/tower";
 import { useHubConnections } from "../../hub/useConnections";
-import { JIRA_PROTOCOL, hubSupportsJira, kindOf, type CodeHostForm, type IssueHostForm } from "../../hub/tracker";
+import {
+  GITLAB_TRACKER_PROTOCOL,
+  JIRA_PROTOCOL,
+  hubSupportsGitlabTracker,
+  hubSupportsJira,
+  kindOf,
+  type CodeHostForm,
+  type IssueHostForm,
+} from "../../hub/tracker";
 import type { JiraFieldInfo } from "../../protocol/hub-gen";
 import type { ProjectForm } from "./form";
-import { GithubFields, GitlabFields, JiraFields } from "./TrackerForm";
+import { GithubFields, GitlabFields, GitlabTrackerFields, JiraFields } from "./TrackerForm";
 
 /**
  * Os dois repositórios do projeto, cada um com os campos dele. Na edição o
@@ -28,6 +36,8 @@ export function GeneralForm({
   // Hub anterior ao protocolo 1.5 (épico #353) não cadastra Jira + GitLab (ignora `tracker` e `forge`).
   const protocol = hub.info?.protocol ?? null;
   const jiraOk = hubSupportsJira(protocol);
+  // O rastreador GitLab (épico #460) é do protocolo 1.39.
+  const gitlabTrackerOk = hubSupportsGitlabTracker(protocol);
   const kind = kindOf(f.code, f.issues);
   // As conexões do cadastro (#238): o projeto escolhe a dele, sem URL nem credencial.
   const { connections } = useHubConnections();
@@ -59,6 +69,9 @@ export function GeneralForm({
           <option value="jira" disabled={withUrl && !jiraOk}>
             Jira
           </option>
+          <option value="gitlab" disabled={withUrl && !gitlabTrackerOk}>
+            GitLab
+          </option>
         </select>
       </div>
       {withUrl && !jiraOk && (
@@ -68,7 +81,8 @@ export function GeneralForm({
       )}
       {withUrl && !kind && (
         <p className="start-error hub-wide" role="note">
-          Combinação ainda não suportada: use GitHub + GitHub ou GitLab + Jira.
+          Combinação ainda não suportada: use GitHub + GitHub, GitLab + Jira ou GitLab + GitLab.
+          {!gitlabTrackerOk && ` Issues no GitLab pedem o hub ${GITLAB_TRACKER_PROTOCOL}+ (este é o ${protocol}).`}
         </p>
       )}
       {withUrl && f.code === "github" && (
@@ -85,6 +99,7 @@ export function GeneralForm({
       )}
       {kind === "github" && <GithubFields form={f} onChange={onChange} prefix={prefix} connections={connections} />}
       {f.code === "gitlab" && <GitlabFields form={f} onChange={onChange} prefix={prefix} connections={connections} />}
+      {kind === "gitlab" && <GitlabTrackerFields form={f} onChange={onChange} prefix={prefix} />}
       {f.issues === "jira" && (
         <JiraFields form={f} onChange={onChange} prefix={prefix} catalog={jiraCatalog} connections={connections} />
       )}

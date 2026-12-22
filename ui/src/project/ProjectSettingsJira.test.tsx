@@ -14,6 +14,7 @@ import {
   hubInfo,
   hubProjectView,
   hubStatus,
+  gitlabHubProject,
   jiraHubProject,
 } from "../test/fixtures";
 import type { Screen } from "../state/nav";
@@ -345,7 +346,7 @@ test("cadastro: combinação não suportada avisa e não deixa cadastrar", async
   expect(within(form).getByLabelText("Conexão do Jira")).toBeInTheDocument();
   expect(within(form).queryByLabelText("Conexão do GitLab")).not.toBeInTheDocument();
   expect(within(form).getByRole("note")).toHaveTextContent(
-    "Combinação ainda não suportada: use GitHub + GitHub ou GitLab + Jira.",
+    "Combinação ainda não suportada: use GitHub + GitHub, GitLab + Jira ou GitLab + GitLab.",
   );
   await user.type(within(form).getByLabelText("URL do GitHub"), "https://github.com/o/r");
   await user.selectOptions(within(form).getByLabelText("Conexão do Jira"), "7");
@@ -367,7 +368,10 @@ test("cadastro num hub anterior ao protocolo 1.3: GitLab e Jira desabilitados, c
       "O hub (protocolo 1.4) não suporta Jira/GitLab; atualize o hub para 1.5+.",
     ),
   );
-  expect(within(form).getByRole("option", { name: "GitLab" })).toBeDisabled();
+  // GitLab é opção do código-fonte e das demandas (#460): só a do código é a primeira.
+  const gitlabOptions = within(form).getAllByRole("option", { name: "GitLab" });
+  expect(gitlabOptions).toHaveLength(2);
+  expect(gitlabOptions.every((o) => (o as HTMLOptionElement).disabled)).toBe(true);
   expect(within(form).getByRole("option", { name: "Jira" })).toBeDisabled();
   expect(within(form).getAllByRole("option", { name: "GitHub" }).every((o) => !(o as HTMLOptionElement).disabled)).toBe(
     true,
@@ -524,6 +528,58 @@ test("Visão geral mostra o último sync ou o erro de cada projeto Jira", async 
   const item = await screen.findByRole("listitem", { name: "Sync de app" });
   expect(item).toHaveTextContent(/sincronização com erro/);
   expect(item).toHaveTextContent(/pelo ambiente de sync wsl-pc: o Jira recusou a senha \(401\)/);
+});
+
+// GitLab + GitLab (#466): as issues vêm do ambiente de sync, como no Jira.
+const GITLAB = gitlabHubProject({ sync_env_id: "daemon-wsl" });
+const GITLAB_ASSIGNMENTS = ASSIGNMENTS.map((a) => ({ ...a, project_id: GITLAB.id }));
+
+test("prontidão do projeto GitLab: só o GitLab, com o escopo api do token", async () => {
+  const st = status();
+  st.readiness.jira = { ...st.readiness.jira, cli: null, config_present: false, server_matches: false, credential_ok: false, me_ok: false };
+  st.readiness.gitlab = { ...st.readiness.gitlab, api_scope: false, error: "o token do GitLab não tem o escopo api (tem: read_api)" };
+  const { user } = setup({
+    at: settingsAt("tracker"),
+    projects: [{ ...hubProjectView(GITLAB, GITLAB_ASSIGNMENTS), tracker_status: st }],
+  });
+  const g = await screen.findByRole("group", { name: "Repositório e rastreador" });
+  const card = within(g).getByRole("heading", { name: "Ambiente de sync" }).closest("section")!;
+  expect(card).toHaveTextContent(/wsl-pc busca o GitLab e envia o espelho ao hub/);
+  expect(card).not.toHaveTextContent(/Jira/);
+  const r = within(g).getByLabelText("Prontidão de wsl-pc");
+  expect(r).toHaveTextContent(/1 item\(ns\) a configurar/);
+  expect(within(r).queryByRole("list", { name: "Jira" })).not.toBeInTheDocument();
+  const gl = within(r).getByRole("list", { name: "GitLab" });
+  expect(gl).toHaveTextContent("token do GitLab com o escopo api");
+  expect(gl).toHaveTextContent(/gere um token com o escopo api/);
+  expect(r).toHaveTextContent(/tem: read_api/);
+  // O GitLab do cadastro continua no cartão de cima.
+  expect(within(g).getByRole("heading", { name: "GitLab", level: 3 })).toBeInTheDocument();
+
+  const nav = screen.getByRole("navigation", { name: "Seções das configurações do projeto" });
+  await user.click(within(nav).getByRole("button", { name: "Ambientes e atribuições" }));
+  const envs = await screen.findByRole("group", { name: "Ambientes e atribuições" });
+  expect(within(envs).getByText("sync")).toBeInTheDocument();
+});
+
+test("projeto GitLab sem ambiente de sync orienta a escolher", async () => {
+  setup({
+    at: settingsAt("tracker"),
+    projects: [{ ...hubProjectView(gitlabHubProject({ sync_env_id: null }), GITLAB_ASSIGNMENTS), tracker_status: null }],
+  });
+  const g = await screen.findByRole("group", { name: "Repositório e rastreador" });
+  expect(g).toHaveTextContent(/Sem ambiente de sync: o hub não recebe o espelho do GitLab/);
+  expect(within(g).getByRole("button", { name: "Escolher ambiente de sync" })).toBeInTheDocument();
+});
+
+test("Visão geral lista o sync do projeto GitLab", async () => {
+  setup({
+    at: { name: "hub" },
+    projects: [{ ...hubProjectView(GITLAB, GITLAB_ASSIGNMENTS), tracker_status: null }],
+  });
+  const item = await screen.findByRole("listitem", { name: "Sync de app" });
+  expect(item).toHaveTextContent(/pelo ambiente de sync wsl-pc/);
+  expect(screen.getByText(/Sync dos projetos GitLab · 1/)).toBeInTheDocument();
 });
 
 test("Configurações › Regras do projeto Jira: regras do agente do projeto no hub, com a versão", async () => {

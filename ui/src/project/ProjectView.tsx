@@ -183,6 +183,7 @@ export function ProjectView<T extends ProjectNode>(p: ProjectViewProps<T>) {
   // Sprints só no projeto Jira: as conhecidas vêm das issues do espelho, e
   // a sprint guardada que não existe mais vale como "todas".
   const jira = p.project?.tracker?.kind === "jira";
+  const gitlabTracker = p.project?.tracker?.kind === "gitlab";
   const sprints = jira ? projectSprints(all.map((x) => x.issue)) : null;
   // Espelho carregado sem nenhuma sprint: o sync ainda não as leu (ou o
   // projeto não usa sprints).
@@ -194,9 +195,10 @@ export function ProjectView<T extends ProjectNode>(p: ProjectViewProps<T>) {
   const me = p.me?.trim() || null;
   const filters = mineFilters({ ...ui.filters, sprint: sprints ? effectiveSprint(chosen, sprints) : ALL_SPRINTS }, me);
   const focus = p.item?.ghNumber ?? null;
-  // "Adicionar issue pelo ID" (#150), só no projeto Jira: pelo botão do
-  // cabeçalho ou pela paleta (o pedido espera a tela do projeto montar).
-  const addAt = jira && p.sync && p.syncAddr ? { info: p.sync, addr: p.syncAddr, ...addIssueState(p.sync) } : null;
+  // "Adicionar issue pelo ID" (#150), no projeto Jira e no GitLab (#460):
+  // pelo botão do cabeçalho ou pela paleta (o pedido espera a tela do
+  // projeto montar).
+  const addAt = (jira || gitlabTracker) && p.sync && p.syncAddr ? { info: p.sync, addr: p.syncAddr, ...addIssueState(p.sync) } : null;
   const [adding, setAdding] = useState(false);
   const addKey = addAt?.info.key ?? null;
   const addRequested = useAddIssueRequest(addKey);

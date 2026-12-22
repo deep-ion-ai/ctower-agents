@@ -423,7 +423,8 @@ pub const METHODS: &[MethodSpec] = &[
         scopes: UI,
     },
     MethodSpec { name: "hub.secrets.rotate_pending_dismiss", params: "null", result: "{}", scopes: UI },
-    // "Adicionar issue pelo ID" (#148): escreve só no espelho do Jira.
+    // "Adicionar issue pelo ID" (#148; GitLab, #466): escreve só no espelho
+    // do Jira ou do GitLab, pelo ambiente de sync.
     MethodSpec {
         name: "hub.tracker.add_issue",
         params: "{ owner: string; repo: string; key: string | number }",

@@ -22,7 +22,7 @@ import {
   jiraProject,
   sync,
 } from "../test/fixtures";
-import { ADD_ISSUE_PRUNE_NOTE, checkIssueKey, resetAddIssueRequests } from "./add-issue";
+import { ADD_ISSUE_PRUNE_NOTE, checkGitlabIssueRef, checkIssueKey, resetAddIssueRequests } from "./add-issue";
 import { resetProjectUi } from "./ui-store";
 
 const NOW = Date.now();
@@ -129,6 +129,37 @@ describe("checkIssueKey", () => {
     const r = checkIssueKey(input, "PROJ");
     expect(r).toHaveProperty("error");
     expect((r as { error: string }).error).toContain("PROJ-123");
+  });
+});
+
+describe("checkGitlabIssueRef", () => {
+  test.each([
+    ["grupo/projeto/app#5", "5"],
+    [" Grupo/Projeto/App#5 ", "5"],
+    ["#5", "5"],
+    ["5", "5"],
+    ["https://gitlab.example.com/grupo/projeto/app/-/issues/5", "5"],
+    ["https://gitlab.example.com/grupo/projeto/app/-/issues/5?x=1#note_2", "5"],
+    ["https://gitlab.example.com/grupo/projeto/app/-/work_items/5", "5"],
+  ])("aceita %j", (input, key) => {
+    expect(checkGitlabIssueRef(input, "grupo/projeto/app")).toEqual({ key });
+  });
+
+  test.each(["", "app", "grupo/projeto/app#", "#5a", "PROJ-5", "grupo/projeto/app 5"])(
+    "recusa %j com o exemplo do projeto",
+    (input) => {
+      const r = checkGitlabIssueRef(input, "grupo/projeto/app");
+      expect((r as { error: string }).error).toContain("grupo/projeto/app#123");
+    },
+  );
+
+  test.each([
+    "outro/projeto#5",
+    "https://gitlab.example.com/outro/projeto/-/issues/5",
+    "https://gitlab.example.com/grupo/projeto/-/work_items/5",
+  ])("recusa a issue de outro projeto: %j", (input) => {
+    const r = checkGitlabIssueRef(input, "grupo/projeto/app");
+    expect((r as { error: string }).error).toContain("outro projeto");
   });
 });
 

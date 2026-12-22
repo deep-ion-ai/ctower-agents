@@ -963,14 +963,15 @@ impl Conn {
                 .map_err(from_sessions)?;
                 Ok(json!(v))
             }
-            // "Ver issue" de projeto Jira (#434), pedido pelo hub pelo canal:
-            // a descrição crua do jira-cli, sem gravar nada.
+            // "Ver issue" de projeto Jira (#434) ou GitLab (#466), pedido pelo
+            // hub pelo canal: a descrição crua do jira-cli (no GitLab, já em
+            // Markdown), sem gravar nada.
             "tracker.issue_body" => {
                 let tracker = self
                     .st
                     .tracker
                     .clone()
-                    .ok_or_else(|| (-32000, "leitura do Jira desativada".into()))?;
+                    .ok_or_else(|| (-32000, "leitura do Jira e do GitLab desativada".into()))?;
                 let project_id = project_param(&sessions, self.linked(), p).await?;
                 let number = i64_param(p, "number")?;
                 tokio::task::spawn_blocking(move || tracker.issue_description(project_id, number))
@@ -1025,8 +1026,8 @@ impl Conn {
                     "text": text,
                 }))
             }
-            // "Adicionar issue pelo ID" (#148): a issue fora do JQL e os pais
-            // dela entram no espelho deste ambiente. Pedido pelo hub
+            // "Adicionar issue pelo ID" (#148; GitLab, #466): a issue fora do
+            // JQL (ou do filtro) e os pais dela entram no espelho deste ambiente. Pedido pelo hub
             // (`hub.tracker.add_issue`, ao ambiente de sync) ou direto. Com
             // algo gravado, o outbox vai ao hub antes da resposta (melhor
             // esforço), para a árvore do hub já trazer a issue.
@@ -1035,7 +1036,7 @@ impl Conn {
                     .st
                     .tracker
                     .clone()
-                    .ok_or_else(|| (-32000, "leitura do Jira desativada".into()))?;
+                    .ok_or_else(|| (-32000, "leitura do Jira e do GitLab desativada".into()))?;
                 let project_id = project_param(&sessions, self.linked(), p).await?;
                 let key =
                     match p.get("key") {
@@ -1049,7 +1050,7 @@ impl Conn {
                 tokio::task::spawn_blocking(move || {
                     if !tracker.handles(project_id) {
                         return Err(ct_sessions::SessionsError::Invalid(
-                            "projeto sem rastreador Jira".into(),
+                            "projeto sem rastreador Jira ou GitLab".into(),
                         ));
                     }
                     let r = tracker.add_issue(project_id, &key)?;

@@ -18,6 +18,17 @@
 //!   (sem o arquivo, `[]`), `members/<user>.json` (`members/all/<user>`; sem
 //!   o arquivo, 404) e `trace/<job>.txt` (`jobs/<id>/trace`; sem o arquivo,
 //!   404). A query (`?per_page=`) e o `--paginate` são ignorados;
+//! - issues do rastreador (#462): `issues/<página>.json`
+//!   (`projects/<p>/issues?…&page=<n>`, 100 por página, sem o arquivo `[]`;
+//!   os filtros da query só ficam em `glab-calls`), `issue/<iid>.json`
+//!   (`projects/<p>/issues/<iid>`; sem o arquivo, 404) e
+//!   `hierarchy/<iid>.json` (a resposta do `api graphql` com o `workItems(iid:
+//!   "<iid>")`; com `after: "<cursor>"`, `hierarchy/<iid>.after-<cursor>.json`;
+//!   sem o arquivo, nenhum item);
+//! - escopos do token (#463): `scopes.json` (`personal_access_tokens/self`;
+//!   sem o arquivo, `["api"]`; com `scopes-404`, 404);
+//! - falha de uma issue (#463): `hierarchy/<iid>.fail` e `issue/<iid>.fail`
+//!   dão o 500 do GitLab na leitura da hierarquia e da issue;
 //! - falhas por arquivo: `fail-401` (o GitLab recusa o token),
 //!   `echo-token` (o erro ecoa o token, para conferir a redação) e `sleep`
 //!   (segundos antes de responder, para o prazo).
@@ -50,6 +61,9 @@ impl FakeGlab {
             "reviewers",
             "members",
             "trace",
+            "issues",
+            "issue",
+            "hierarchy",
         ] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }
@@ -79,6 +93,105 @@ impl FakeGlab {
             mr.to_string(),
         )
         .unwrap();
+    }
+
+    /// As issues do projeto, na ordem em que a listagem as devolve, em
+    /// páginas de [`crate::PAGE_SIZE`]. Os filtros da query não valem aqui.
+    pub fn set_issues(&self, issues: &[Value]) {
+        let dir = self.dir.join("issues");
+        for e in std::fs::read_dir(&dir).unwrap() {
+            std::fs::remove_file(e.unwrap().path()).unwrap();
+        }
+        for (i, page) in issues.chunks(crate::PAGE_SIZE).enumerate() {
+            std::fs::write(
+                dir.join(format!("{}.json", i + 1)),
+                Value::Array(page.to_vec()).to_string(),
+            )
+            .unwrap();
+        }
+    }
+
+    /// A issue no `glab api projects/<p>/issues/<iid>`.
+    pub fn set_issue(&self, issue: &Value) {
+        let iid = issue["iid"].as_i64().expect("issue sem iid");
+        std::fs::write(
+            self.dir.join("issue").join(format!("{iid}.json")),
+            issue.to_string(),
+        )
+        .unwrap();
+    }
+
+    /// Pai e filhos da issue `iid` na hierarquia de work items.
+    pub fn set_hierarchy(
+        &self,
+        host: &str,
+        path: &str,
+        iid: i64,
+        parent: Option<i64>,
+        children: &[i64],
+    ) {
+        let url = |n: i64| format!("https://{host}/{path}/-/work_items/{n}");
+        let widget = json!({
+            "type": "HIERARCHY",
+            "parent": parent.map(|p| json!({ "iid": p.to_string(), "webUrl": url(p) })),
+            "children": {
+                "nodes": children
+                    .iter()
+                    .map(|c| json!({ "iid": c.to_string(), "webUrl": url(*c) }))
+                    .collect::<Vec<_>>(),
+                "pageInfo": { "hasNextPage": false, "endCursor": null },
+            },
+        });
+        self.set_hierarchy_raw(
+            iid,
+            json!({ "data": { "project": { "workItems": { "nodes": [{ "widgets": [widget] }] } } } }),
+        );
+    }
+
+    /// A resposta GraphQL da issue `iid`, como o GitLab a devolveria.
+    pub fn set_hierarchy_raw(&self, iid: i64, response: Value) {
+        std::fs::write(
+            self.dir.join("hierarchy").join(format!("{iid}.json")),
+            response.to_string(),
+        )
+        .unwrap();
+    }
+
+    /// Os filhos em várias páginas: a primeira sem cursor e cada seguinte
+    /// pedida pelo `endCursor` da anterior.
+    pub fn set_hierarchy_pages(&self, iid: i64, pages: &[Value]) {
+        let mut cursor: Option<String> = None;
+        for page in pages {
+            let name = match &cursor {
+                None => format!("{iid}.json"),
+                Some(c) => format!("{iid}.after-{c}.json"),
+            };
+            std::fs::write(self.dir.join("hierarchy").join(name), page.to_string()).unwrap();
+            cursor = page
+                .pointer("/data/project/workItems/nodes/0/widgets/0/children/pageInfo/endCursor")
+                .and_then(Value::as_str)
+                .map(String::from);
+        }
+    }
+
+    /// Escopos do token no `personal_access_tokens/self`; `None` = o
+    /// endpoint dá 404 (GitLab antigo).
+    pub fn set_scopes(&self, scopes: Option<&[&str]>) {
+        let _ = std::fs::remove_file(self.dir.join("scopes.json"));
+        self.flag("scopes-404", scopes.is_none());
+        if let Some(s) = scopes {
+            std::fs::write(self.dir.join("scopes.json"), json!(s).to_string()).unwrap();
+        }
+    }
+
+    /// A leitura da hierarquia da issue `iid` falha (500) enquanto `on`.
+    pub fn fail_hierarchy(&self, iid: i64, on: bool) {
+        self.flag(&format!("hierarchy/{iid}.fail"), on);
+    }
+
+    /// A leitura da issue `iid` (`issues/<iid>`) falha (500) enquanto `on`.
+    pub fn fail_issue(&self, iid: i64, on: bool) {
+        self.flag(&format!("issue/{iid}.fail"), on);
     }
 
     fn write_list(&self, dir: &str, id: i64, items: &[Value]) {
@@ -209,6 +322,24 @@ pub fn api_mr(host: &str, path: &str, iid: i64, branch: &str, state: &str, sha: 
     })
 }
 
+/// Issue da API v4 com os campos que o sync lê. `state` é o do GitLab
+/// (`opened`, `closed`); `labels` são os nomes.
+pub fn api_issue(host: &str, path: &str, iid: i64, state: &str, labels: &[&str]) -> Value {
+    json!({
+        "id": 80_000 + iid,
+        "iid": iid,
+        "project_id": 42,
+        "title": format!("Issue {iid}"),
+        "description": null,
+        "state": state,
+        "labels": labels,
+        "milestone": null,
+        "assignees": [],
+        "web_url": format!("https://{host}/{path}/-/issues/{iid}"),
+        "updated_at": "2026-10-28T13:15:30.123Z",
+    })
+}
+
 /// Job da API (`pipelines/<id>/jobs`). `status` é o do GitLab (`success`,
 /// `failed`, `running`, `manual`...).
 pub fn api_job(host: &str, path: &str, id: i64, name: &str, status: &str) -> Value {
@@ -300,6 +431,24 @@ case "$1" in
       prev="$a"
     done
     case "$ep" in
+      graphql)
+        iid=; after=
+        for a in "$@"; do
+          case "$a" in
+            query=*)
+              x="${{a#*workItems(iid: \"}}"; iid="${{x%%\"*}}"
+              case "$a" in
+                *'after: "'*) x="${{a#*after: \"}}"; after="${{x%%\"*}}" ;;
+              esac ;;
+          esac
+        done
+        if [ -f "$d/hierarchy/$iid.fail" ]; then
+          echo 'glab: 500 Internal Server Error (HTTP 500)' >&2; exit 1
+        fi
+        f="$d/hierarchy/$iid.json"
+        if [ -n "$after" ]; then f="$d/hierarchy/$iid.after-$after.json"; fi
+        if [ -f "$f" ]; then cat "$f"; else echo '{{"data":{{"project":{{"workItems":{{"nodes":[]}}}}}}}}'; fi
+        exit 0 ;;
       version)
         echo '{{"version":"17.5.0","revision":"fake"}}'; exit 0 ;;
       projects/*/repository/branches/*)
@@ -326,6 +475,23 @@ case "$1" in
         echo 'glab: 404 Not found (HTTP 404)' >&2; exit 1 ;;
       projects/*/jobs/*/trace)
         x="${{ep%/trace}}"; f="$d/trace/${{x##*/}}.txt"
+        if [ -f "$f" ]; then cat "$f"; exit 0; fi
+        echo 'glab: 404 Not found (HTTP 404)' >&2; exit 1 ;;
+      projects/*/issues)
+        q="&${{2#*\?}}"; p="${{q#*&page=}}"; p="${{p%%&*}}"
+        f="$d/issues/$p.json"
+        if [ -f "$f" ]; then cat "$f"; else echo '[]'; fi
+        exit 0 ;;
+      personal_access_tokens/self)
+        if [ -f "$d/scopes-404" ]; then echo 'glab: 404 Not found (HTTP 404)' >&2; exit 1; fi
+        s='["api"]'
+        if [ -f "$d/scopes.json" ]; then s="$(cat "$d/scopes.json")"; fi
+        echo "{{\"id\":1,\"name\":\"ctower\",\"active\":true,\"scopes\":$s}}"; exit 0 ;;
+      projects/*/issues/*)
+        if [ -f "$d/issue/${{ep##*/}}.fail" ]; then
+          echo 'glab: 500 Internal Server Error (HTTP 500)' >&2; exit 1
+        fi
+        f="$d/issue/${{ep##*/}}.json"
         if [ -f "$f" ]; then cat "$f"; exit 0; fi
         echo 'glab: 404 Not found (HTTP 404)' >&2; exit 1 ;;
       projects/*/merge_requests/*)

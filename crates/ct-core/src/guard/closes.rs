@@ -1,6 +1,7 @@
-//! `gh pr create` numa sessão de issue sem `Closes #n` (#375). O GitHub só
-//! fecha a issue ao mesclar o PR com as palavras-chave em inglês; "Fecha #n"
-//! deixa a issue aberta. Como o resto do guarda-corpo, é uma barreira contra
+//! `gh pr create` (e, no rastreador GitLab, `glab mr create`, #465) numa
+//! sessão de issue sem `Closes #n` (#375). O GitHub e o GitLab só fecham a
+//! issue ao mesclar com as palavras-chave em inglês; "Fecha #n" deixa a issue
+//! aberta. Como o resto do guarda-corpo, é uma barreira contra
 //! erro, não contra adversário: corpo que o hook não consegue ler passa.
 
 use super::tokenize::split_segments;
@@ -52,6 +53,7 @@ fn check_segment(
     };
     match first.rsplit('/').next().unwrap_or(first) {
         "gh" => check_gh(&words[1..], raw, issue, read_file),
+        "glab" => check_glab(&words[1..], raw, issue),
         "bash" | "sh" | "zsh" | "dash" if depth < MAX_DEPTH => {
             match words
                 .iter()
@@ -115,6 +117,42 @@ fn check_gh(
              no corpo do PR (`--body` ou `--body-file`) e rode de novo"
         )),
     }
+}
+
+/// `glab mr create`: a descrição do MR precisa do `Closes #n` (ou do
+/// `--related-issue n`, com que o glab mesmo o acrescenta). Sem como ler a
+/// descrição do editor ou de `--fill`, esses casos bloqueiam como no `gh`.
+fn check_glab(args: &[String], raw: &str, issue: i64) -> Verdict {
+    let mut pos: Vec<&str> = Vec::new();
+    let mut related: Option<&str> = None;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(a) = it.next() {
+        match a {
+            "-i" | "--related-issue" => related = it.next(),
+            _ if a.starts_with("--related-issue=") => related = a.split_once('=').map(|(_, v)| v),
+            // Opções de `glab` e de `glab mr create` que recebem valor.
+            "-R" | "--repo" | "-g" | "--group" | "-d" | "--description" | "-t" | "--title"
+            | "-b" | "--target-branch" | "-s" | "--source-branch" | "-a" | "--assignee" | "-l"
+            | "--label" | "-m" | "--milestone" | "-r" | "--reviewer" => {
+                it.next();
+            }
+            _ if a.starts_with('-') => {}
+            _ => pos.push(a),
+        }
+    }
+    if pos.get(..2) != Some(&["mr", "create"][..]) && pos.get(..2) != Some(&["mr", "new"][..]) {
+        return Verdict::Allow;
+    }
+    let n = issue.to_string();
+    let related = related.map(|r| r.trim_start_matches('#'));
+    if related == Some(n.as_str()) || closes(raw, issue) {
+        return Verdict::Allow;
+    }
+    Verdict::Block(format!(
+        "`glab mr create` sem `Closes #{issue}` na descrição: o GitLab só fecha a issue com \
+         Closes, Fixes ou Resolves (\"Fecha #{issue}\" não fecha). Ponha `Closes #{issue}` na \
+         descrição do MR (`-d`) e rode de novo"
+    ))
 }
 
 /// O texto tem `<palavra-chave> #n` (ou `owner/repo#n`, ou a URL da issue)
@@ -249,6 +287,57 @@ mod tests {
             "gh pr list",
             "git commit -m 'pr create'",
             "echo gh pr create",
+        ] {
+            assert_eq!(check(cmd), Verdict::Allow, "{cmd}");
+        }
+    }
+
+    /// GitLab (#465): `glab mr create` numa sessão de issue também exige o
+    /// `Closes #n`.
+    #[test]
+    fn mr_create_sem_closes_bloqueia() {
+        for cmd in [
+            "glab mr create -t 'fix: x' -d 'Fecha #375'",
+            "glab mr create --fill",
+            "glab mr create -R acme/web -t x -d 'Closes #37'",
+            "glab mr new -t x",
+            "GITLAB_HOST=gitlab.example.com GITLAB_TOKEN=\"$(pass show gitlab)\" glab mr create -t x",
+            "git push -u origin HEAD && glab mr create --fill",
+            "bash -c \"glab mr create -d 'Fecha #375'\"",
+            "glab mr create -i 376 -t x",
+        ] {
+            assert!(blocked(&check(cmd)), "{cmd}");
+        }
+        let Verdict::Block(r) = check("glab mr create -t x") else {
+            unreachable!()
+        };
+        assert!(r.contains("Closes #375"), "{r}");
+    }
+
+    #[test]
+    fn mr_create_com_closes_passa() {
+        for cmd in [
+            "glab mr create -t x -d 'Closes #375'",
+            "glab mr create --description=\"Corrige.\n\nFixes #375\" -t x",
+            "glab mr create -t x -d \"$(cat <<'EOF'\n## Resumo\n\nCloses #375\nEOF\n)\"",
+            "glab mr create -t x -d 'Resolves acme/web#375'",
+            "glab mr create -i 375 -t x",
+            "glab mr create --related-issue=#375",
+            "GITLAB_TOKEN=\"$(pass show gitlab)\" glab mr create -t x -d 'Closes #375'",
+        ] {
+            assert_eq!(check(cmd), Verdict::Allow, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn outros_comandos_glab_passam() {
+        for cmd in [
+            "glab mr view 5",
+            "glab mr list",
+            "glab mr update 5 -d x",
+            "glab issue create -t x -d y",
+            "glab mr note 5 -m 'mr create'",
+            "echo glab mr create",
         ] {
             assert_eq!(check(cmd), Verdict::Allow, "{cmd}");
         }

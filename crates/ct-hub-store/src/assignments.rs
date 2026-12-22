@@ -301,11 +301,12 @@ impl Hub {
                 (true, false)
             }
         };
-        // Projeto Jira sem ambiente de sync: a atribuição nova (ou de volta)
+        // Projeto Jira ou GitLab sem ambiente de sync: a atribuição nova (ou de volta)
         // vira o ambiente de sync (spec do Jira e GitLab §5.1), com o mesmo
         // `rev`, para o ambiente receber `sync: true` no pull.
         let jira_sem_sync: bool = self.conn.query_row(
-            "SELECT tracker_kind = 'jira' AND sync_env_id IS NULL FROM project WHERE id = ?1",
+            "SELECT tracker_kind IN ('jira', 'gitlab') AND sync_env_id IS NULL
+             FROM project WHERE id = ?1",
             [pid],
             |r| r.get(0),
         )?;
@@ -317,7 +318,7 @@ impl Hub {
             && self.conn.execute(
                 "UPDATE project SET sync_env_id = ?2,
                         rev = (SELECT rev FROM assignment WHERE project_id = ?1 AND env_id = ?2)
-                 WHERE id = ?1 AND tracker_kind = 'jira' AND sync_env_id IS NULL",
+                 WHERE id = ?1 AND tracker_kind IN ('jira', 'gitlab') AND sync_env_id IS NULL",
                 params![pid, env_id],
             )? > 0;
         let assignment = self

@@ -13,14 +13,20 @@ import {
   githubConnOf,
   githubParams,
   gitlabOf,
+  gitlabParams,
+  gitlabTrackerFormOf,
+  gitlabTrackerOf,
   hostsOf,
+  isGitlabTracker,
   isJira,
   jiraFormOf,
   jiraOf,
+  labelMapText,
   providerParams,
   DEFAULT_MAX_ISSUES,
   extraFieldsChanged,
   jiraFieldCatalog,
+  type GitlabTrackerForm,
   type JiraForm,
 } from "../../hub/tracker";
 import { docsDirName, docsFormOf, docsPatch, docsText } from "../../hub/docs";
@@ -34,12 +40,13 @@ import { syncText } from "./sync";
 export function projectEditForm(p: HubProjectView): ProjectForm {
   const pr = p.project;
   return {
-    ...hostsOf(isJira(pr) ? "jira" : "github"),
+    ...hostsOf(isJira(pr) ? "jira" : isGitlabTracker(pr) ? "gitlab" : "github"),
     url: "",
     name: pr.name,
     base_branch: pr.base_branch,
     protected: pr.protected_branches.join(", "),
     jira: jiraFormOf(pr),
+    gitlab: gitlabTrackerFormOf(pr),
     github_conn: String(githubConnOf(pr) ?? ""),
     docs: docsFormOf(pr),
   };
@@ -73,6 +80,7 @@ export function RepositoryCard({
   const pr = p.project;
   const jira = jiraOf(pr);
   const gitlab = gitlabOf(pr);
+  const glTracker = gitlabTrackerOf(pr);
   const sync = syncText(p.sync, now);
   const { connections } = useHubConnections();
   const syncName = pr.sync_env_id ? (p.assignments.find((a) => a.env_id === pr.sync_env_id)?.env_name ?? pr.sync_env_id) : null;
@@ -137,7 +145,55 @@ export function RepositoryCard({
               </div>
             </>
           )}
-          {!jira && (
+          {glTracker && (
+            <>
+              <div>
+                <dt>GitLab</dt>
+                <dd>
+                  <span className="mono">{gitlab ? gitlab.clone_url || gitlab.path : "—"}</span>
+                  <span className="hub-card-sub">
+                    Issues de <span className="mono">{glTracker.path || gitlab?.path || `${pr.gh_owner}/${pr.gh_repo}`}</span>
+                  </span>
+                </dd>
+              </div>
+              <div>
+                <dt>Conexão do GitLab</dt>
+                <dd>{connText(gitlab?.connection ?? glTracker.connection, connections)}</dd>
+              </div>
+              <div>
+                <dt>Épicos</dt>
+                <dd>
+                  issues com a label <span className="mono">{glTracker.epic_label}</span>
+                  <span className="hub-card-sub">
+                    Mapa de labels: {Object.keys(glTracker.label_map).length ? (
+                      <span className="mono">{labelMapText(glTracker.label_map)}</span>
+                    ) : (
+                      "nenhuma"
+                    )}
+                  </span>
+                </dd>
+              </div>
+              <div>
+                <dt>Filtro do sync</dt>
+                <dd>
+                  {glTracker.labels.length || glTracker.milestone ? (
+                    <span className="mono">
+                      {[
+                        glTracker.labels.length ? `labels: ${glTracker.labels.join(", ")}` : "",
+                        glTracker.milestone ? `milestone: ${glTracker.milestone}` : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                  ) : (
+                    "todas as issues"
+                  )}
+                  <span className="hub-card-sub">{`até ${glTracker.max_issues ?? DEFAULT_MAX_ISSUES} issues`}</span>
+                </dd>
+              </div>
+            </>
+          )}
+          {!jira && !glTracker && (
             <div>
               <dt>Conexão do GitHub</dt>
               <dd>{githubConnText(githubConnOf(pr), connections)}</dd>
@@ -249,6 +305,25 @@ function RepositoryEdit({
       }
       if (j.branch_pattern.trim() !== was.branch_pattern.trim()) patch.branch_pattern = j.branch_pattern.trim();
       if (j.attribution !== was.attribution) patch.attribution = j.attribution;
+    } else if (isGitlabTracker(cur)) {
+      // GitLab + GitLab (#460): rastreador e forja vão inteiros quando algo
+      // deles mudou; o tipo e o repositório não mudam (o hub recusa).
+      const was = gitlabTrackerFormOf(cur);
+      const wasJ = jiraFormOf(cur);
+      const g = f.gitlab;
+      const same = (keys: (keyof GitlabTrackerForm)[]) => keys.every((k) => g[k].trim() === was[k].trim());
+      if (
+        !same(["path", "epic_label", "label_map", "labels", "milestone", "max_issues"]) ||
+        f.jira.gitlab_url.trim() !== wasJ.gitlab_url.trim() ||
+        f.jira.gitlab_conn.trim() !== wasJ.gitlab_conn.trim()
+      ) {
+        const gv = gitlabParams(g, f.jira.gitlab_url, f.jira.gitlab_conn);
+        if ("error" in gv) {
+          settings.fail(gv.error);
+          return;
+        }
+        Object.assign(patch, gv);
+      }
     } else if (connectionId(f.github_conn) !== githubConnOf(cur)) {
       // GitHub (#275): a conexão vai no rastreador e na forja.
       Object.assign(patch, githubParams(f.github_conn));

@@ -1277,6 +1277,52 @@ mod tests {
         assert_eq!(demo.item_ref(7), "deep-ion-ai/demo#7");
     }
 
+    /// Projeto GitLab + GitLab (épico #460): o rastreador vem do pull, é
+    /// gravado no ledger e volta igual, com as referências do GitLab.
+    #[test]
+    fn pull_traz_rastreador_gitlab() {
+        let l = Ledger::open_in_memory().unwrap();
+        let tracker = TrackerConfig::Gitlab(ct_core::GitlabTrackerConfig {
+            path: "grupo/projeto/app".into(),
+            epic_label: "épico".into(),
+            label_map: ct_core::default_label_map(),
+            labels: vec!["time-a".into()],
+            milestone: "v1.0".into(),
+            max_issues: 200,
+            connection: Some(2),
+        });
+        let forge = ForgeConfig::Gitlab(ct_core::GitlabConfig {
+            path: "grupo/projeto/app".into(),
+            connection: Some(2),
+            ..Default::default()
+        });
+        let p = ConfigProject {
+            owner: "grupo/projeto".into(),
+            tracker: tracker.clone(),
+            forge: forge.clone(),
+            sync: true,
+            rules: Default::default(),
+            ..cp("app", 1)
+        };
+        // Pelo fio, como o hub manda.
+        let p: ConfigProject = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+        l.apply_hub_config(&resp(1, vec![p]), path).unwrap();
+        let got = &l.list_projects().unwrap()[0];
+        assert_eq!((&got.tracker, &got.forge), (&tracker, &forge));
+        assert!(got.sync_role);
+        assert_eq!(got.item_ref(12), "grupo/projeto/app#12");
+        assert_eq!(got.effective_branch_pattern(), "{prefix}/{n}-{slug}");
+        let kind: String = l
+            .conn
+            .query_row(
+                "SELECT tracker_kind FROM project WHERE id = ?1",
+                [got.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, "gitlab");
+    }
+
     /// Templates do prompt inicial (#166): vêm no pull e mudam com ele
     /// (inclusive voltando ao global); um hub anterior (sem o campo) dá
     /// nenhum override, e o JSON sem override não leva o campo.

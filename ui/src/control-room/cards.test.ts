@@ -1,7 +1,7 @@
 // Cards por projeto (#358): regras puras do card, com dados fictícios.
 import type { ControlRoomEpicRun, ControlRoomPr, ControlRoomProject, ProjectRelease } from "../protocol/hub-gen";
 import type { ProjectRow } from "../project/rows";
-import { dashboard, hubProject, MIN, project, session, sync, workItem } from "../test/fixtures";
+import { dashboard, gitlabHubProject, hubProject, MIN, project, session, sync, workItem } from "../test/fixtures";
 import type { AttentionItem, HubRoom } from "./attention";
 import {
   decisionsOf,
@@ -220,6 +220,15 @@ test("sync: sincronizado, atrasado, com erro e falhando", () => {
   expect(syncLine(sync({ last_error: "rede", last_attempt_at: NOW - 2 * MIN }), acme, NOW).warn).toBe(true);
   expect(syncLine(sync({ failures: 3 }), acme, NOW).text).toBe("GitHub · sync falhando há 3 ciclos");
   expect(syncLine(null, acme, NOW)).toEqual({ text: "GitHub · ainda não sincronizado", warn: false });
+});
+
+test("sync do rastreador GitLab: o intervalo é o do ambiente, como no Jira (#466)", () => {
+  const gl = gitlabHubProject();
+  const p = { ...acme, tracker: gl.tracker, forge: gl.forge };
+  // 12 min: atrasado no GitHub (3 × 3 min), em dia no laço do ambiente (3 × 5 min).
+  expect(syncLine(sync({ last_ok_at: NOW - 12 * MIN }), acme, NOW).warn).toBe(true);
+  expect(syncLine(sync({ last_ok_at: NOW - 12 * MIN }), p, NOW)).toEqual({ text: "GitLab · sincronizado há 12 min", warn: false });
+  expect(syncLine(sync({ last_ok_at: NOW - 16 * MIN }), p, NOW).warn).toBe(true);
 });
 
 test("cards: ordem pelo que pede você, badge, sessões e filtros; sem hub, sem PRs, release e épicos", () => {

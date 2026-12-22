@@ -3,7 +3,7 @@ import { useTower } from "../../state/tower";
 import { assignmentText, repoPathText } from "../../util/hub";
 import type { AssignmentAdded, AssignmentRemoved, HubAssignment, HubProjectView, HubSession } from "../../protocol/hub-gen";
 import { needsConfirm } from "../../hub/calls";
-import { isJira } from "../../hub/tracker";
+import { syncedByEnv } from "../../hub/tracker";
 import { keyOf, plural } from "./form";
 import type { SettingsRun } from "./run";
 import { DesktopOnly } from "../../web/DesktopOnly";
@@ -35,7 +35,8 @@ export function AssignmentsCard({
 }) {
   const { hub, api } = useTower();
   const pr = p.project;
-  const jira = isJira(pr);
+  // Jira e GitLab (#466): o ambiente de sync leva a marca.
+  const jira = syncedByEnv(pr);
   const assigned = new Set(p.assignments.map((a) => a.env_id));
   const free = hub.envs.filter((e) => !assigned.has(e.env_id));
   const [assign, setAssign] = useState<{ env: string; repo_path: string } | null>(null);

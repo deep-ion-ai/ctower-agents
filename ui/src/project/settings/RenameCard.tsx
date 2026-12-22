@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useTower } from "../../state/tower";
 import type { HubProjectView, ProjectRenamed } from "../../protocol/hub-gen";
 import { versionNewer } from "../../util/version";
-import { isJira } from "../../hub/tracker";
+import { isGitlabTracker, isJira } from "../../hub/tracker";
 import { DesktopOnly } from "../../web/DesktopOnly";
 import { keyOf } from "./form";
 import type { SettingsRun } from "./run";
@@ -38,7 +38,7 @@ export function RenameCard({
   const { api, hub } = useTower();
   const pr = p.project;
   const [target, setTarget] = useState<string | null>(null);
-  if (isJira(pr) || !hub.info || versionNewer(RENAME_PROTOCOL, hub.info.protocol)) return null;
+  if (isJira(pr) || isGitlabTracker(pr) || !hub.info || versionNewer(RENAME_PROTOCOL, hub.info.protocol)) return null;
 
   const key = keyOf(pr.gh_owner, pr.gh_repo);
   const moved = (hub.health?.moved ?? []).find((m) => keyOf(m.owner, m.repo) === key);
