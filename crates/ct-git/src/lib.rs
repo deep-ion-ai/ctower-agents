@@ -9,8 +9,11 @@ use std::time::Duration;
 
 use ct_proc::process::{Job, Output, RunError};
 
+mod auth;
 pub mod diff;
 pub mod integration;
+
+pub use auth::RemoteAuth;
 
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
@@ -23,6 +26,10 @@ pub enum GitError {
         secs: u64,
         hint: &'static str,
     },
+    /// O remoto recusou a credencial do ambiente e a da conexão do projeto
+    /// (ou esta não pôde ser lida, #481). `hint` diz qual conexão conferir.
+    #[error("{cause}. {hint}")]
+    Credential { cause: Box<GitError>, hint: String },
     #[error("worktree em {path:?} está na branch `{actual}`, esperado `{expected}`")]
     BranchMismatch {
         path: PathBuf,
@@ -37,6 +44,31 @@ pub enum GitError {
     RepoMissing { path: PathBuf },
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+impl GitError {
+    /// O remoto HTTPS recusou a credencial, ou o git não tinha nenhuma: vale
+    /// tentar com o token da conexão (#481). O texto é o do git em inglês
+    /// ([`network_envs`]) e o do GitLab para o repositório que o usuário não
+    /// enxerga (ele responde 404, e não 403).
+    pub fn is_auth(&self) -> bool {
+        const MARKS: [&str; 6] = [
+            "could not read username",
+            "could not read password",
+            "authentication failed",
+            "returned error: 401",
+            "returned error: 403",
+            "or you don't have permission to view it",
+        ];
+        match self {
+            GitError::Failed { stderr, .. } => {
+                let text = stderr.to_lowercase();
+                MARKS.iter().any(|m| text.contains(m))
+            }
+            GitError::Credential { .. } => true,
+            _ => false,
+        }
+    }
 }
 
 pub struct WorktreeSpec<'a> {
@@ -158,9 +190,13 @@ fn git_failure(prog: &str, args: &[OsString], e: RunError, limit: Limit) -> GitE
 /// Ambiente de quem fala com o remoto: o git nunca pede senha no terminal,
 /// e o `ssh` não pergunta nada (`BatchMode`). Um `GIT_SSH_COMMAND`, `GIT_SSH`
 /// ou `core.sshCommand` que o usuário já tenha é mantido; nesse caso o `stdin`
-/// nulo e o prazo continuam valendo.
+/// nulo e o prazo continuam valendo. As mensagens saem sem tradução
+/// (`LANGUAGE=C`), para o [`GitError::is_auth`] reconhecê-las.
 fn network_envs(config_dir: &Path) -> Vec<(OsString, OsString)> {
-    let mut envs = vec![(OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("0"))];
+    let mut envs = vec![
+        (OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("0")),
+        (OsString::from("LANGUAGE"), OsString::from("C")),
+    ];
     let custom_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
         || std::env::var_os("GIT_SSH").is_some()
         || run(config_dir, ["config", "--get", "core.sshCommand"])
@@ -224,13 +260,29 @@ where
 }
 
 /// `git -C dir args` que fala com o remoto: prazo de rede e ambiente não
-/// interativo (ver [`network_envs`]).
-pub(crate) fn run_net<I, S>(dir: &Path, args: I) -> Result<String, GitError>
+/// interativo (ver [`network_envs`]), com a credencial `auth`.
+pub(crate) fn run_net<I, S>(dir: &Path, args: I, auth: &RemoteAuth) -> Result<String, GitError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_limit(dir, args, network_envs(dir), Limit::network())
+    run_net_limit(dir, args, auth, Limit::network())
+}
+
+/// [`run_net`] com prazo explícito.
+fn run_net_limit<I, S>(
+    dir: &Path,
+    args: I,
+    auth: &RemoteAuth,
+    limit: Limit,
+) -> Result<String, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut envs = network_envs(dir);
+    envs.extend(auth.envs());
+    run_limit(dir, args, envs, limit).map_err(|e| auth.redact(e))
 }
 
 /// `git -C dir <args>` só pelo status: `true` se saiu com 0. Erro só se o
@@ -317,6 +369,15 @@ pub fn https_host(url: &str) -> Option<&str> {
 /// o mesmo de [`token_auth_envs`].
 pub const TOKEN_USER: &str = "oauth2";
 
+/// Entradas do `GIT_CONFIG_COUNT` que este processo herdou: as nossas entram
+/// depois delas, para não as apagar.
+pub fn inherited_config_count() -> usize {
+    std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// Credential helper do git só para o host de `url`, só neste processo e nos
 /// filhos dele (`GIT_CONFIG_COUNT`, sem `argv` nem `.git/config`): `helper` é
 /// o comando que o git chama (`<helper> get`). `base` é o `GIT_CONFIG_COUNT`
@@ -349,20 +410,24 @@ pub fn credential_helper_envs(
 /// Cabeçalho de autenticação do token do GitLab no `git` por HTTPS, só para
 /// o host da URL e só neste processo (`GIT_CONFIG_COUNT`, sem `argv` nem
 /// `.git/config`): `Authorization: Basic base64(oauth2:<token>)`, a forma
-/// que o GitLab aceita para token pessoal, de projeto ou de grupo. `None` =
-/// URL que não é HTTPS (SSH usa a chave) ou sem host.
-pub fn token_auth_envs(url: &str, token: &str) -> Option<Vec<(OsString, OsString)>> {
+/// que o GitLab aceita para token pessoal, de projeto ou de grupo. `base` é
+/// o `GIT_CONFIG_COUNT` herdado ([`inherited_config_count`]). `None` = URL que
+/// não é HTTPS (SSH usa a chave) ou sem host.
+pub fn token_auth_envs(url: &str, token: &str, base: usize) -> Option<Vec<(OsString, OsString)>> {
     use base64::Engine;
     let host = https_host(url)?;
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("oauth2:{token}"));
     Some(vec![
-        (OsString::from("GIT_CONFIG_COUNT"), OsString::from("1")),
         (
-            OsString::from("GIT_CONFIG_KEY_0"),
+            OsString::from("GIT_CONFIG_COUNT"),
+            OsString::from((base + 1).to_string()),
+        ),
+        (
+            OsString::from(format!("GIT_CONFIG_KEY_{base}")),
             OsString::from(format!("http.https://{host}/.extraHeader")),
         ),
         (
-            OsString::from("GIT_CONFIG_VALUE_0"),
+            OsString::from(format!("GIT_CONFIG_VALUE_{base}")),
             OsString::from(format!("Authorization: Basic {basic}")),
         ),
     ])
@@ -409,7 +474,7 @@ pub fn clone_url(url: &str, dest: &Path, token: Option<&str>) -> Result<(), GitE
                 envs.extend(
                     token
                         .filter(|t| !t.trim().is_empty())
-                        .and_then(|t| token_auth_envs(url, t.trim()))
+                        .and_then(|t| token_auth_envs(url, t.trim(), inherited_config_count()))
                         .unwrap_or_default(),
                 );
                 envs
@@ -884,22 +949,27 @@ pub fn delete_branch(repo_path: &Path, branch: &str, expected_sha: &str) -> Resu
 }
 
 /// `git fetch --prune <remote>`: tira as referências remotas locais das
-/// branches que já não existem no remoto.
-pub fn fetch_prune(repo_path: &Path, remote: &str) -> Result<(), GitError> {
-    fetch_prune_com_prazo(repo_path, remote, deadlines().network)
+/// branches que já não existem no remoto. `auth` é a credencial do remoto.
+pub fn fetch_prune(repo_path: &Path, remote: &str, auth: &RemoteAuth) -> Result<(), GitError> {
+    fetch_prune_com_prazo(repo_path, remote, auth, deadlines().network)
 }
 
 /// [`fetch_prune`] com prazo explícito (os testes usam um prazo curto).
-fn fetch_prune_com_prazo(repo_path: &Path, remote: &str, prazo: Duration) -> Result<(), GitError> {
+fn fetch_prune_com_prazo(
+    repo_path: &Path,
+    remote: &str,
+    auth: &RemoteAuth,
+    prazo: Duration,
+) -> Result<(), GitError> {
     valid_remote(remote)?;
     let limit = Limit {
         after: prazo,
         network: true,
     };
-    run_limit(
+    run_net_limit(
         repo_path,
         ["fetch", "--prune", "--quiet", remote],
-        network_envs(repo_path),
+        auth,
         limit,
     )?;
     Ok(())
@@ -956,7 +1026,13 @@ mod tests {
         git(&repo, &["config", "core.sshCommand", "sleep 30 #"]);
 
         let start = Instant::now();
-        let err = fetch_prune_com_prazo(&repo, "origin", Duration::from_secs(1)).unwrap_err();
+        let err = fetch_prune_com_prazo(
+            &repo,
+            "origin",
+            &RemoteAuth::default(),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
         assert!(
             start.elapsed() < Duration::from_secs(15),
             "o prazo não matou o fetch: {:?}",

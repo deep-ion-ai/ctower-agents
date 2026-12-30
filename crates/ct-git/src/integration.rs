@@ -5,8 +5,11 @@
 //! Nada aqui mexe na árvore de trabalho do clone principal (onde pode haver
 //! uma sessão do projeto): o alinhamento roda num worktree temporário,
 //! destacado, removido no fim mesmo em caso de erro.
+//!
+//! Cada função recebe a credencial do remoto (`auth`, #481) e pode ser
+//! chamada de novo do começo depois de uma recusa de autenticação.
 
-use crate::{ref_exists, run, run_env, run_net, valid_branch, GitError};
+use crate::{ref_exists, run, run_env, run_net, valid_branch, GitError, RemoteAuth};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,7 +36,7 @@ const REMOTE: &str = "origin";
 
 /// Busca `base` e `branch` do `origin` para `refs/remotes/origin/*`. A
 /// branch pode não existir no remoto (não é erro).
-fn fetch(repo: &Path, branch: &str, base: &str) -> Result<(), GitError> {
+fn fetch(repo: &Path, branch: &str, base: &str, auth: &RemoteAuth) -> Result<(), GitError> {
     run_net(
         repo,
         [
@@ -42,40 +45,45 @@ fn fetch(repo: &Path, branch: &str, base: &str) -> Result<(), GitError> {
             REMOTE,
             &format!("+refs/heads/{base}:refs/remotes/{REMOTE}/{base}"),
         ],
+        auth,
     )?;
-    // Sem a branch no remoto o fetch falha: só some a referência local. Um
-    // estouro de prazo não quer dizer isso: sai como erro.
-    match run_net(
+    let Err(e) = fetch_branch(repo, branch, auth) else {
+        return Ok(());
+    };
+    // Sem a branch no remoto o fetch falha: só some a referência local. Prazo,
+    // rede e autenticação não querem dizer isso (#481): quem diz é o remoto,
+    // que responde ao `ls-remote` sem a branch.
+    if matches!(e, GitError::Timeout { .. }) || remote_has(repo, branch, auth)? {
+        return Err(e);
+    }
+    let _ = run(
         repo,
         [
-            "fetch",
-            "--quiet",
-            REMOTE,
-            &format!("+refs/heads/{branch}:refs/remotes/{REMOTE}/{branch}"),
+            "update-ref",
+            "-d",
+            &format!("refs/remotes/{REMOTE}/{branch}"),
         ],
-    ) {
-        Ok(_) => {}
-        Err(e @ GitError::Timeout { .. }) => return Err(e),
-        Err(_) => {
-            let _ = run(
-                repo,
-                [
-                    "update-ref",
-                    "-d",
-                    &format!("refs/remotes/{REMOTE}/{branch}"),
-                ],
-            );
-        }
-    }
+    );
     Ok(())
+}
+
+/// A branch existe no `origin` agora. Erro se o remoto não respondeu.
+fn remote_has(repo: &Path, branch: &str, auth: &RemoteAuth) -> Result<bool, GitError> {
+    let reference = format!("refs/heads/{branch}");
+    run_net(repo, ["ls-remote", "--quiet", REMOTE, &reference], auth).map(|o| !o.is_empty())
 }
 
 /// Cria `branch` no `origin` a partir de `origin/<base>`, se ela ainda não
 /// existe lá. `true` = criou. A base precisa existir no remoto.
-pub fn ensure_remote_branch(repo: &Path, branch: &str, base: &str) -> Result<bool, GitError> {
+pub fn ensure_remote_branch(
+    repo: &Path,
+    branch: &str,
+    base: &str,
+    auth: &RemoteAuth,
+) -> Result<bool, GitError> {
     valid_branch(branch)?;
     valid_branch(base)?;
-    fetch(repo, branch, base)?;
+    fetch(repo, branch, base, auth)?;
     if ref_exists(repo, &format!("refs/remotes/{REMOTE}/{branch}"))? {
         return Ok(false);
     }
@@ -87,15 +95,16 @@ pub fn ensure_remote_branch(repo: &Path, branch: &str, base: &str) -> Result<boo
             REMOTE,
             &format!("refs/remotes/{REMOTE}/{base}:refs/heads/{branch}"),
         ],
+        auth,
     )?;
-    fetch(repo, branch, base)?;
+    fetch(repo, branch, base, auth)?;
     Ok(true)
 }
 
 /// Atualiza `refs/remotes/origin/<branch>` com a branch do `origin` (a
 /// `wip` do épico antes do worktree de uma sub-issue, #341). Branch que não
 /// existe no remoto é erro.
-pub fn fetch_branch(repo: &Path, branch: &str) -> Result<(), GitError> {
+pub fn fetch_branch(repo: &Path, branch: &str, auth: &RemoteAuth) -> Result<(), GitError> {
     valid_branch(branch)?;
     run_net(
         repo,
@@ -105,6 +114,7 @@ pub fn fetch_branch(repo: &Path, branch: &str) -> Result<(), GitError> {
             REMOTE,
             &format!("+refs/heads/{branch}:refs/remotes/{REMOTE}/{branch}"),
         ],
+        auth,
     )?;
     Ok(())
 }
@@ -124,10 +134,15 @@ pub enum Published {
 /// ela já está lá, nada muda; se existe só no clone (uma sessão antiga do
 /// épico a criou sem push), sobe a local; senão, cria a partir de
 /// `origin/<base>`. Não mexe em árvore de trabalho nenhuma.
-pub fn publish_branch(repo: &Path, branch: &str, base: &str) -> Result<Published, GitError> {
+pub fn publish_branch(
+    repo: &Path,
+    branch: &str,
+    base: &str,
+    auth: &RemoteAuth,
+) -> Result<Published, GitError> {
     valid_branch(branch)?;
     valid_branch(base)?;
-    fetch(repo, branch, base)?;
+    fetch(repo, branch, base, auth)?;
     if ref_exists(repo, &format!("refs/remotes/{REMOTE}/{branch}"))? {
         return Ok(Published::Existing);
     }
@@ -140,11 +155,12 @@ pub fn publish_branch(repo: &Path, branch: &str, base: &str) -> Result<Published
                 REMOTE,
                 &format!("refs/heads/{branch}:refs/heads/{branch}"),
             ],
+            auth,
         )?;
-        fetch(repo, branch, base)?;
+        fetch(repo, branch, base, auth)?;
         return Ok(Published::FromLocal);
     }
-    ensure_remote_branch(repo, branch, base)?;
+    ensure_remote_branch(repo, branch, base, auth)?;
     Ok(Published::FromBase)
 }
 
@@ -176,10 +192,11 @@ pub fn refresh_branch(
     branch: &str,
     base: &str,
     integrated: bool,
+    auth: &RemoteAuth,
 ) -> Result<Refreshed, GitError> {
     valid_branch(branch)?;
     valid_branch(base)?;
-    fetch(repo, branch, base)?;
+    fetch(repo, branch, base, auth)?;
     let remote_branch = format!("{REMOTE}/{branch}");
     let remote_base = format!("{REMOTE}/{base}");
     let local = format!("refs/heads/{branch}");
@@ -192,11 +209,12 @@ pub fn refresh_branch(
         run_net(
             repo,
             ["push", "--quiet", REMOTE, &format!("{local}:{local}")],
+            auth,
         )?;
-        fetch(repo, branch, base)?;
+        fetch(repo, branch, base, auth)?;
         Published::FromLocal
     } else {
-        ensure_remote_branch(repo, branch, base)?;
+        ensure_remote_branch(repo, branch, base, auth)?;
         if ref_exists(repo, &local)? && crate::worktree_with_branch(repo, branch)?.is_none() {
             run(
                 repo,
@@ -221,14 +239,15 @@ pub fn refresh_branch(
                 REMOTE,
                 &format!("refs/remotes/{remote_base}:refs/heads/{branch}"),
             ],
+            auth,
         )?;
-        fetch(repo, branch, base)?;
+        fetch(repo, branch, base, auth)?;
         return Ok(Refreshed {
             published,
             aligned: AlignOutcome::Updated,
         });
     }
-    let aligned = align_branch(repo, branch, base, Strategy::Merge)?;
+    let aligned = align_branch(repo, branch, base, Strategy::Merge, auth)?;
     Ok(Refreshed { published, aligned })
 }
 
@@ -320,10 +339,11 @@ pub fn align_branch(
     branch: &str,
     base: &str,
     strategy: Strategy,
+    auth: &RemoteAuth,
 ) -> Result<AlignOutcome, GitError> {
     valid_branch(branch)?;
     valid_branch(base)?;
-    fetch(repo, branch, base)?;
+    fetch(repo, branch, base, auth)?;
     let remote_branch = format!("{REMOTE}/{branch}");
     let remote_base = format!("{REMOTE}/{base}");
     if !ref_exists(repo, &format!("refs/remotes/{remote_branch}"))? {
@@ -368,7 +388,7 @@ pub fn align_branch(
     }
     let target = format!("HEAD:refs/heads/{branch}");
     match strategy {
-        Strategy::Merge => run_net(&wt.path, ["push", "--quiet", REMOTE, &target])?,
+        Strategy::Merge => run_net(&wt.path, ["push", "--quiet", REMOTE, &target], auth)?,
         Strategy::Rebase => run_net(
             &wt.path,
             [
@@ -378,10 +398,11 @@ pub fn align_branch(
                 REMOTE,
                 &target,
             ],
+            auth,
         )?,
     };
     drop(wt);
-    fetch(repo, branch, base)?;
+    fetch(repo, branch, base, auth)?;
     Ok(AlignOutcome::Updated)
 }
 
@@ -389,6 +410,11 @@ pub fn align_branch(
 mod tests {
     use super::*;
     use std::process::Command;
+
+    /// Só a credencial do ambiente.
+    fn env_auth() -> RemoteAuth {
+        RemoteAuth::default()
+    }
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
@@ -475,15 +501,15 @@ mod tests {
     #[test]
     fn cria_a_branch_no_remoto_a_partir_da_base_uma_vez() {
         let (_t, seed, clone) = setup();
-        assert!(ensure_remote_branch(&clone, "wip/autonoma", "develop").unwrap());
+        assert!(ensure_remote_branch(&clone, "wip/autonoma", "develop", &env_auth()).unwrap());
         assert_eq!(
             remote_sha(&seed, "wip/autonoma"),
             remote_sha(&seed, "develop")
         );
-        assert!(!ensure_remote_branch(&clone, "wip/autonoma", "develop").unwrap());
+        assert!(!ensure_remote_branch(&clone, "wip/autonoma", "develop", &env_auth()).unwrap());
         // A base precisa existir.
-        assert!(ensure_remote_branch(&clone, "wip/outra", "inexistente").is_err());
-        assert!(ensure_remote_branch(&clone, "-x", "develop").is_err());
+        assert!(ensure_remote_branch(&clone, "wip/outra", "inexistente", &env_auth()).is_err());
+        assert!(ensure_remote_branch(&clone, "-x", "develop", &env_auth()).is_err());
     }
 
     #[test]
@@ -491,12 +517,12 @@ mod tests {
         let (_t, seed, clone) = setup();
         // Nem no remoto nem no clone: nasce da base.
         assert_eq!(
-            publish_branch(&clone, "wip/10-x", "develop").unwrap(),
+            publish_branch(&clone, "wip/10-x", "develop", &env_auth()).unwrap(),
             Published::FromBase
         );
         assert_eq!(remote_sha(&seed, "wip/10-x"), remote_sha(&seed, "develop"));
         assert_eq!(
-            publish_branch(&clone, "wip/10-x", "develop").unwrap(),
+            publish_branch(&clone, "wip/10-x", "develop", &env_auth()).unwrap(),
             Published::Existing
         );
         // Só no clone, com um commit: sobe a local, não a base.
@@ -508,12 +534,12 @@ mod tests {
         let local = git(&clone, &["rev-parse", "wip/20-y"]).trim().to_string();
         git(&clone, &["checkout", "--quiet", "--detach"]);
         assert_eq!(
-            publish_branch(&clone, "wip/20-y", "develop").unwrap(),
+            publish_branch(&clone, "wip/20-y", "develop", &env_auth()).unwrap(),
             Published::FromLocal
         );
         assert_eq!(remote_sha(&seed, "wip/20-y"), local);
-        assert!(publish_branch(&clone, "wip/30-z", "inexistente").is_err());
-        assert!(publish_branch(&clone, "-x", "develop").is_err());
+        assert!(publish_branch(&clone, "wip/30-z", "inexistente", &env_auth()).is_err());
+        assert!(publish_branch(&clone, "-x", "develop", &env_auth()).is_err());
     }
 
     /// #396: a `wip` apagada depois do merge do épico nasce de novo da base,
@@ -525,7 +551,7 @@ mod tests {
         // Execução 1: a wip/10-x no clone e no origin, mesclada na develop
         // (merge commit) e apagada no origin.
         commit(&seed, "develop", "base.txt", "base\n");
-        ensure_remote_branch(&clone, "wip/10-x", "develop").unwrap();
+        ensure_remote_branch(&clone, "wip/10-x", "develop", &env_auth()).unwrap();
         commit(&seed, "wip/10-x", "acme-10.txt", "execução 1\n");
         git(&clone, &["fetch", "--quiet", "origin"]);
         git(&clone, &["branch", "wip/10-x", "origin/wip/10-x"]);
@@ -555,7 +581,7 @@ mod tests {
         git(&clone, &["add", "squash.txt"]);
         git(&clone, &["commit", "--quiet", "-m", "fora da base"]);
         git(&clone, &["checkout", "--quiet", "--detach"]);
-        let r = refresh_branch(&clone, "wip/10-x", "develop", true).unwrap();
+        let r = refresh_branch(&clone, "wip/10-x", "develop", true, &env_auth()).unwrap();
         assert_eq!(
             r,
             Refreshed {
@@ -571,7 +597,7 @@ mod tests {
         );
 
         // Já no origin e em dia: nada muda.
-        let r = refresh_branch(&clone, "wip/10-x", "develop", true).unwrap();
+        let r = refresh_branch(&clone, "wip/10-x", "develop", true, &env_auth()).unwrap();
         assert_eq!(
             (r.published, r.aligned),
             (Published::Existing, AlignOutcome::UpToDate)
@@ -579,7 +605,7 @@ mod tests {
 
         // A base anda: a wip, toda contida nela, avança sem merge.
         commit(&seed, "develop", "outra.txt", "outra\n");
-        let r = refresh_branch(&clone, "wip/10-x", "develop", false).unwrap();
+        let r = refresh_branch(&clone, "wip/10-x", "develop", false, &env_auth()).unwrap();
         assert_eq!(
             (r.published, r.aligned),
             (Published::Existing, AlignOutcome::Updated)
@@ -590,7 +616,7 @@ mod tests {
         commit(&seed, "wip/10-x", "acme-11.txt", "execução 2\n");
         let work = remote_sha(&seed, "wip/10-x");
         commit(&seed, "develop", "mais.txt", "mais\n");
-        let r = refresh_branch(&clone, "wip/10-x", "develop", false).unwrap();
+        let r = refresh_branch(&clone, "wip/10-x", "develop", false, &env_auth()).unwrap();
         assert_eq!(r.aligned, AlignOutcome::Updated);
         git(&seed, &["fetch", "--quiet", "origin"]);
         git(
@@ -611,7 +637,7 @@ mod tests {
         commit(&seed, "wip/10-x", "app.txt", "da wip\n");
         commit(&seed, "develop", "app.txt", "da base\n");
         let before = remote_sha(&seed, "wip/10-x");
-        let r = refresh_branch(&clone, "wip/10-x", "develop", false).unwrap();
+        let r = refresh_branch(&clone, "wip/10-x", "develop", false, &env_auth()).unwrap();
         assert_eq!(
             r.aligned,
             AlignOutcome::Conflict {
@@ -634,7 +660,7 @@ mod tests {
         git(&clone, &["commit", "--quiet", "-m", "trabalho local"]);
         git(&clone, &["checkout", "--quiet", "--detach"]);
         commit(&seed, "develop", "base.txt", "base\n");
-        let r = refresh_branch(&clone, "wip/20-y", "develop", false).unwrap();
+        let r = refresh_branch(&clone, "wip/20-y", "develop", false, &env_auth()).unwrap();
         assert_eq!(
             (r.published, r.aligned),
             (Published::FromLocal, AlignOutcome::Updated)
@@ -649,20 +675,20 @@ mod tests {
 
         // Local contida na base, sem nada no origin: nasce da base.
         git(&clone, &["branch", "wip/30-z", "origin/develop~1"]);
-        let r = refresh_branch(&clone, "wip/30-z", "develop", false).unwrap();
+        let r = refresh_branch(&clone, "wip/30-z", "develop", false, &env_auth()).unwrap();
         assert_eq!(r.published, Published::FromBase);
         assert_eq!(remote_sha(&seed, "wip/30-z"), remote_sha(&seed, "develop"));
-        assert!(refresh_branch(&clone, "-x", "develop", false).is_err());
+        assert!(refresh_branch(&clone, "-x", "develop", false, &env_auth()).is_err());
     }
 
     #[test]
     fn alinhamento_por_merge_e_por_rebase() {
         for strategy in [Strategy::Merge, Strategy::Rebase] {
             let (_t, seed, clone) = setup();
-            ensure_remote_branch(&clone, "wip/autonoma", "develop").unwrap();
+            ensure_remote_branch(&clone, "wip/autonoma", "develop", &env_auth()).unwrap();
             git(&seed, &["fetch", "--quiet", "origin"]);
             assert_eq!(
-                align_branch(&clone, "wip/autonoma", "develop", strategy).unwrap(),
+                align_branch(&clone, "wip/autonoma", "develop", strategy, &env_auth()).unwrap(),
                 AlignOutcome::UpToDate
             );
             // Trabalho na wip (ACME-123) e na base, em arquivos diferentes.
@@ -670,7 +696,7 @@ mod tests {
             commit(&seed, "develop", "base.txt", "base\n");
             let head_clone = git(&clone, &["rev-parse", "HEAD"]);
             assert_eq!(
-                align_branch(&clone, "wip/autonoma", "develop", strategy).unwrap(),
+                align_branch(&clone, "wip/autonoma", "develop", strategy, &env_auth()).unwrap(),
                 AlignOutcome::Updated,
                 "{strategy:?}"
             );
@@ -701,13 +727,13 @@ mod tests {
     fn conflito_nao_envia_nada_e_lista_os_arquivos() {
         for strategy in [Strategy::Merge, Strategy::Rebase] {
             let (_t, seed, clone) = setup();
-            ensure_remote_branch(&clone, "wip/autonoma", "develop").unwrap();
+            ensure_remote_branch(&clone, "wip/autonoma", "develop", &env_auth()).unwrap();
             git(&seed, &["fetch", "--quiet", "origin"]);
             commit(&seed, "wip/autonoma", "app.txt", "da wip\n");
             commit(&seed, "develop", "app.txt", "da base\n");
             let before = remote_sha(&seed, "wip/autonoma");
             assert_eq!(
-                align_branch(&clone, "wip/autonoma", "develop", strategy).unwrap(),
+                align_branch(&clone, "wip/autonoma", "develop", strategy, &env_auth()).unwrap(),
                 AlignOutcome::Conflict {
                     files: vec!["app.txt".into()]
                 },
@@ -721,7 +747,41 @@ mod tests {
     #[test]
     fn sem_a_branch_no_remoto_e_erro() {
         let (_t, _seed, clone) = setup();
-        let e = align_branch(&clone, "wip/autonoma", "develop", Strategy::Merge).unwrap_err();
+        let e = align_branch(
+            &clone,
+            "wip/autonoma",
+            "develop",
+            Strategy::Merge,
+            &env_auth(),
+        )
+        .unwrap_err();
         assert!(e.to_string().contains("não existe no remoto"), "{e}");
+    }
+
+    /// #481: a recusa de autenticação no fetch da branch sai como erro, e a
+    /// referência local fica; não é "a branch não existe".
+    #[test]
+    fn autenticacao_recusada_nao_e_branch_inexistente() {
+        let (t, _seed, clone) = setup();
+        ensure_remote_branch(&clone, "wip/10-x", "develop", &env_auth()).unwrap();
+        let tracking = "refs/remotes/origin/wip/10-x";
+        assert!(ref_exists(&clone, tracking).unwrap());
+        // Remoto que atende o primeiro acesso (a base) e recusa os outros.
+        let script = t.path().join("remoto.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "[ -e '{dir}/visto' ] && {{ echo \"fatal: Authentication failed for 'https://gitlab.example.com/'\" >&2; exit 1; }}\n\
+                 : > '{dir}/visto'\nunset GIT_DIR\nexec git \"${{1#git-}}\" '{dir}/acme-web.git'\n",
+                dir = t.path().display()
+            ),
+        )
+        .unwrap();
+        git(&clone, &["config", "protocol.ext.allow", "always"]);
+        let url = format!("ext::sh {} %S", script.display());
+        git(&clone, &["remote", "set-url", "origin", &url]);
+        let e = ensure_remote_branch(&clone, "wip/10-x", "develop", &env_auth()).unwrap_err();
+        assert!(e.is_auth(), "{e}");
+        assert!(ref_exists(&clone, tracking).unwrap());
     }
 }

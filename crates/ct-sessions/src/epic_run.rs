@@ -215,12 +215,15 @@ impl Sessions {
             )
             .map_err(|e| SessionsError::Invalid(e.to_string()))?,
         };
-        let r = refresh_branch(
-            Path::new(&project.repo_path),
-            &branch,
-            &project.base_branch,
-            integrated,
-        )?;
+        let r = self.with_remote_auth(&project, |auth| {
+            refresh_branch(
+                Path::new(&project.repo_path),
+                &branch,
+                &project.base_branch,
+                integrated,
+                auth,
+            )
+        })?;
         if r.published != Published::Existing || r.aligned != AlignOutcome::UpToDate {
             tracing::info!(
                 "execução de épico: {branch} preparada em {}/{} ({:?}, {:?})",

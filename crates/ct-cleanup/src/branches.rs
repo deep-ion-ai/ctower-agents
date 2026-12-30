@@ -433,7 +433,10 @@ impl CleanupStep for BranchRemoteStep {
                 o.removed.push(target);
             }
         }
-        if let Err(e) = ct_git::fetch_prune(repo, REMOTE) {
+        let pruned = ctx
+            .sessions
+            .with_remote_auth(project, |auth| ct_git::fetch_prune(repo, REMOTE, auth));
+        if let Err(e) = pruned {
             o.kept
                 .push(format!("git fetch --prune {REMOTE} falhou: {e}"));
         }
@@ -1113,6 +1116,62 @@ mod tests {
                 .all(|c| c.contains(&format!("host={GL_HOST}")) && !c.contains("tok-gl")),
             "{calls:?}"
         );
+    }
+
+    /// #481: sem credencial do git no ambiente, o `fetch --prune` da limpeza
+    /// usa o token da conexão do GitLab.
+    #[test]
+    fn prune_no_gitlab_usa_o_token_da_conexao() {
+        use ct_core::provider::{CredentialSource, ProviderKind};
+        use ct_sessions::test_support::{connection, GitlabOrigin};
+        for (token, falha) in [(GitlabOrigin::TOKEN, false), ("tok-errado", true)] {
+            let g = setup_gitlab();
+            let e = &g.e;
+            let (wi, tip) = e.branch(9, "PROJ-9");
+            e.pr(90, wi, "PROJ-9", PrState::Merged, Some(&tip));
+            // A branch já saiu do GitLab: só falta podar a referência local.
+            git_in(&e.origin, &["branch", "-D", "PROJ-9"]);
+            let origin = GitlabOrigin::new(e.repo(), &e.origin);
+            e.env.assign_config(2, |p| {
+                p.forge = ct_core::ForgeConfig::Gitlab(ct_core::GitlabConfig {
+                    connection: Some(8),
+                    path: "acme/acme-web".into(),
+                    clone_url: GitlabOrigin::URL.into(),
+                });
+            });
+            // O glab falso atende por outro host e token: a limpeza fala com
+            // ele por credenciais à parte.
+            let remote = ct_sync::gitlab::GitlabRemote::new(g.glab.bin().to_str().unwrap())
+                .with_credentials(Default::default());
+            remote.credentials.set_connections(
+                vec![connection(
+                    8,
+                    ProviderKind::Gitlab,
+                    GL_HOST,
+                    CredentialSource::Command {
+                        cmd: "printf 'tok-gl\\n'".into(),
+                    },
+                )],
+                Default::default(),
+            );
+            e.env.connect(vec![connection(
+                8,
+                ProviderKind::Gitlab,
+                GitlabOrigin::HOST,
+                CredentialSource::Command {
+                    cmd: format!("printf '{token}\\n'"),
+                },
+            )]);
+            let c = Cleaner::standard(cfg()).with_gitlab(Some(Arc::new(remote)));
+            let r = e.run(&c, false);
+            assert_eq!(e.remote("PROJ-9").is_some(), falha, "{r:?}");
+            let texto = format!("{r:?}");
+            assert_eq!(texto.contains("fetch --prune origin falhou"), falha);
+            assert_eq!(texto.contains("gitlab-acme"), falha, "{texto}");
+            assert!(!texto.contains(token), "{texto}");
+            let ultimo = origin.accesses().pop();
+            assert_eq!(ultimo.as_deref() == Some("token"), !falha);
+        }
     }
 
     /// No GitLab, push depois do MR segura a remota, na execução também.

@@ -144,9 +144,12 @@ fn clona_pela_url_do_cadastro() {
 #[test]
 fn token_do_gitlab_vira_cabecalho_do_host() {
     use std::ffi::OsString;
-    let envs =
-        ct_git::token_auth_envs("https://usuario@gitlab.example.com/g/r.git", "tok-ficticio")
-            .unwrap();
+    let envs = ct_git::token_auth_envs(
+        "https://usuario@gitlab.example.com/g/r.git",
+        "tok-ficticio",
+        0,
+    )
+    .unwrap();
     let get = |k: &str| {
         envs.iter()
             .find(|(n, _)| n == &OsString::from(k))
@@ -162,8 +165,13 @@ fn token_do_gitlab_vira_cabecalho_do_host() {
         get("GIT_CONFIG_VALUE_0").as_deref(),
         Some("Authorization: Basic b2F1dGgyOnRvay1maWN0aWNpbw==")
     );
-    assert!(ct_git::token_auth_envs("git@gitlab.example.com:g/r.git", "t").is_none());
-    assert!(ct_git::token_auth_envs("http://gitlab.example.com/g/r.git", "t").is_none());
+    assert!(ct_git::token_auth_envs("git@gitlab.example.com:g/r.git", "t", 0).is_none());
+    assert!(ct_git::token_auth_envs("http://gitlab.example.com/g/r.git", "t", 0).is_none());
+
+    // As entradas herdadas do `GIT_CONFIG_COUNT` ficam (#481).
+    let depois = ct_git::token_auth_envs("https://gitlab.example.com/g/r.git", "t", 2).unwrap();
+    assert_eq!(depois[0].1, OsString::from("3"));
+    assert_eq!(depois[1].0, OsString::from("GIT_CONFIG_KEY_2"));
 
     // O erro do clone com token não leva o token.
     let d = TempDir::new().unwrap();

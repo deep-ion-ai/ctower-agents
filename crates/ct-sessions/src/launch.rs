@@ -361,7 +361,10 @@ impl Sessions {
         // está agora, com os bloqueantes já mesclados, mesmo num ambiente
         // que nunca a buscou. Sem rede, segue com a que o clone tem.
         if let StartBase::EpicRun(base) = how {
-            if let Err(e) = ct_git::integration::fetch_branch(Path::new(&project.repo_path), base) {
+            let repo = Path::new(&project.repo_path);
+            if let Err(e) = self.with_remote_auth(&project, |auth| {
+                ct_git::integration::fetch_branch(repo, base, auth)
+            }) {
                 tracing::warn!("execução de épico: fetch de {base} falhou: {e}");
             }
         }
@@ -1009,10 +1012,7 @@ fn provider_env(
         if !host.is_empty() {
             env.push(("GITLAB_HOST".to_string(), host));
         }
-        let inherited = std::env::var("GIT_CONFIG_COUNT")
-            .ok()
-            .and_then(|n| n.trim().parse::<usize>().ok())
-            .unwrap_or(0);
+        let inherited = ct_git::inherited_config_count();
         let helper = format!("{} git-credential", shell_quote(ctower_bin));
         if let Some(envs) = ct_git::credential_helper_envs(&g.clone_url, &helper, inherited) {
             env.extend(envs.into_iter().map(|(k, v)| {
