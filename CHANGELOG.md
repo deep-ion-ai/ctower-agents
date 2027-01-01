@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.18.1](https://github.com/deep-ion-ai/ctower-agents/compare/v1.18.0...v1.18.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **sessions:** fetch e push do próprio daemon no GitLab usam o token da conexão ([2b2360f](https://github.com/deep-ion-ai/ctower-agents/commit/2b2360f6e250c127193a73ad47b840ee1159c123))
+* **sessions:** fetch e push do próprio daemon no GitLab usam o token da conexão ([ec82a21](https://github.com/deep-ion-ai/ctower-agents/commit/ec82a2149816dbaf5e493fe3676d4732c747cc95)), closes [#481](https://github.com/deep-ion-ai/ctower-agents/issues/481)
+
 ## [1.18.0](https://github.com/deep-ion-ai/ctower-agents/compare/v1.17.0...v1.18.0) (2026-12-22)
 
 
