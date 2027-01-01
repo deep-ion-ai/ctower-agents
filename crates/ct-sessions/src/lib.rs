@@ -341,6 +341,16 @@ impl Sessions {
         self.inner.connections.connection_token(project, kind)
     }
 
+    /// Operação do daemon com o remoto do projeto: a credencial do ambiente
+    /// e, recusada, o token da conexão ([`Connections::with_remote_auth`]).
+    pub fn with_remote_auth<T>(
+        &self,
+        project: &ct_ledger::Project,
+        op: impl Fn(&ct_git::RemoteAuth) -> std::result::Result<T, ct_git::GitError>,
+    ) -> std::result::Result<T, ct_git::GitError> {
+        self.inner.connections.with_remote_auth(project, op)
+    }
+
     /// Fonte do token do GitHub do projeto ([`Connections::github_source`]).
     pub fn github_source(&self, project: &ct_ledger::Project) -> Option<ct_core::EnvSource> {
         self.inner.connections.github_source(project)

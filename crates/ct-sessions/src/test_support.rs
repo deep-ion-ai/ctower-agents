@@ -529,3 +529,83 @@ pub fn git_in(dir: &Path, args: &[&str]) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// `origin` por HTTPS num GitLab que só aceita [`GitlabOrigin::TOKEN`]
+/// (#481), sem rede nem TLS: a URL do clone vira, pelo `insteadOf` do
+/// repositório, um script que confere o cabeçalho que o git recebeu, no lugar
+/// do servidor, e serve um repositório bare.
+pub struct GitlabOrigin {
+    dir: PathBuf,
+    pub bare: PathBuf,
+}
+
+impl GitlabOrigin {
+    pub const HOST: &str = "gitlab.example.com";
+    pub const URL: &str = "https://gitlab.example.com/acme/acme-web.git";
+    pub const TOKEN: &str = "tok-ficticio";
+    /// base64 de `oauth2:<TOKEN>`.
+    pub const BASIC: &str = "b2F1dGgyOnRvay1maWN0aWNpbw==";
+
+    /// Troca o `origin` de `repo` pelo GitLab falso, com o que `bare` já tem.
+    pub fn new(repo: &Path, bare: &Path) -> Self {
+        let dir = bare.with_extension("gitlab");
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("remoto.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+quem=recusado
+motivo="could not read Username for 'https://{host}': terminal prompts disabled"
+i=0
+while [ "$i" -lt "${{GIT_CONFIG_COUNT:-0}}" ]; do
+  eval "k=\$GIT_CONFIG_KEY_$i v=\$GIT_CONFIG_VALUE_$i"
+  if [ "$k" = 'http.https://{host}/.extraHeader' ]; then
+    motivo="Authentication failed for '{url}/' ($v)"
+    [ "$v" = 'Authorization: Basic {basic}' ] && quem=token
+  fi
+  i=$((i + 1))
+done
+[ -e '{dir}/ambiente' ] && quem=ambiente
+echo "$quem" >> '{dir}/acessos'
+if [ "$quem" = recusado ]; then
+  echo "fatal: $motivo" >&2
+  exit 1
+fi
+unset GIT_DIR GIT_CONFIG_COUNT
+exec git "${{1#git-}}" '{bare}'
+"#,
+                host = Self::HOST,
+                url = Self::URL,
+                basic = Self::BASIC,
+                dir = dir.display(),
+                bare = bare.display(),
+            ),
+        )
+        .unwrap();
+        // Pelo `sh`, e não direto: outro teste em `fork` seguraria o script
+        // aberto para escrita ("Text file busy").
+        let to = format!("url.ext::sh {} %S.insteadOf", script.display());
+        git_in(repo, &["config", &to, Self::URL]);
+        git_in(repo, &["config", "protocol.ext.allow", "always"]);
+        git_in(repo, &["remote", "set-url", "origin", Self::URL]);
+        GitlabOrigin {
+            dir,
+            bare: bare.to_path_buf(),
+        }
+    }
+
+    /// O git do ambiente passa a ter credencial para o host.
+    pub fn env_credential(&self) {
+        std::fs::write(self.dir.join("ambiente"), "").unwrap();
+    }
+
+    /// Com que credencial cada acesso chegou: `ambiente`, `token` ou
+    /// `recusado`. Zera a lista.
+    pub fn accesses(&self) -> Vec<String> {
+        let f = self.dir.join("acessos");
+        let text = std::fs::read_to_string(&f).unwrap_or_default();
+        let _ = std::fs::remove_file(f);
+        text.lines().map(String::from).collect()
+    }
+}
