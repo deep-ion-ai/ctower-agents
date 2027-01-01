@@ -4,7 +4,7 @@
 
 use ct_git::{
     branch_sha, commits_not_on_remotes, delete_branch, fetch_prune, is_ancestor, remote_branch_sha,
-    worktree_with_branch, GitError,
+    worktree_with_branch, GitError, RemoteAuth,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -156,7 +156,7 @@ fn fetch_prune_tira_a_remota_apagada() {
     assert!(remote_branch_sha(&c.repo, "origin", "feat/1-x")
         .unwrap()
         .is_some());
-    fetch_prune(&c.repo, "origin").unwrap();
+    fetch_prune(&c.repo, "origin", &RemoteAuth::default()).unwrap();
     assert_eq!(
         remote_branch_sha(&c.repo, "origin", "feat/1-x").unwrap(),
         None
@@ -165,7 +165,7 @@ fn fetch_prune_tira_a_remota_apagada() {
         .unwrap()
         .is_some());
     assert!(matches!(
-        fetch_prune(&c.repo, "--all"),
+        fetch_prune(&c.repo, "--all", &RemoteAuth::default()),
         Err(GitError::InvalidRef { .. })
     ));
 }

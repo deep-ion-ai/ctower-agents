@@ -230,8 +230,11 @@ impl Sessions {
     ) -> Result<AutonomyReport> {
         let m = self.autonomy_mode(project_id)?;
         let _one = ALIGN.lock().unwrap_or_else(|e| e.into_inner());
-        let report = match ensure_remote_branch(Path::new(&m.project.repo_path), &m.branch, &m.base)
-        {
+        let repo = Path::new(&m.project.repo_path);
+        let created = self.with_remote_auth(&m.project, |auth| {
+            ensure_remote_branch(repo, &m.branch, &m.base, auth)
+        });
+        let report = match created {
             Ok(created) => {
                 if created {
                     tracing::info!(
@@ -263,8 +266,10 @@ impl Sessions {
         let m = self.autonomy_mode(project_id)?;
         let _one = ALIGN.lock().unwrap_or_else(|e| e.into_inner());
         let repo = Path::new(&m.project.repo_path);
-        let aligned = ensure_remote_branch(repo, &m.branch, &m.base)
-            .and_then(|_| align_branch(repo, &m.branch, &m.base, m.strategy));
+        let aligned = self.with_remote_auth(&m.project, |auth| {
+            ensure_remote_branch(repo, &m.branch, &m.base, auth)?;
+            align_branch(repo, &m.branch, &m.base, m.strategy, auth)
+        });
         match aligned {
             Ok(AlignOutcome::UpToDate | AlignOutcome::Updated) => {
                 let report = self.report_ok(&m, pr);
